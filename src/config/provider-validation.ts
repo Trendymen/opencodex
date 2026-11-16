@@ -1,3 +1,4 @@
+export { codexPassthroughCandidateError, configCodexPassthroughCandidateError } from "../fork/codex-passthrough-contract";
 import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers";
 import { CODEX_FORWARD_BASE_URL } from "../providers/openai-forward-destination";
 import { assertWorkBuddyDestination } from "../providers/workbuddy";

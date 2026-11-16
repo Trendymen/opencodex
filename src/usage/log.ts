@@ -117,6 +117,7 @@ export function isKnownCacheTelemetryProvenance(value: unknown): value is CacheT
 }
 
 export interface PersistedUsageAttempt {
+  upstreamHttpStatus?: number;
   ordinal: number;
   provider: string;
   /** Absent on historic attempts and routes whose subscription attribution is unknown. */
@@ -284,6 +285,7 @@ export function normalizeRequestSpend(value: unknown): PersistedRequestSpend | u
 }
 
 export interface PersistedUsageEntry extends LinkRequestLogCarrier, DaybreakProgramFields {
+  upstreamHttpStatus?: number;
   requestedAlias?: string;
   requestId: string;
   /** Best-effort classified client; absent only for records predating attribution. */
@@ -506,6 +508,10 @@ const KNOWN_TERMINAL_SOURCES = new Set<NonNullable<PersistedUsageEntry["terminal
 
 export function isKnownTerminalSource(value: unknown): value is NonNullable<PersistedUsageEntry["terminalSource"]> {
   return typeof value === "string" && KNOWN_TERMINAL_SOURCES.has(value as NonNullable<PersistedUsageEntry["terminalSource"]>);
+}
+
+export function isUpstreamHttpStatus(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599;
 }
 
 /**
@@ -786,6 +792,7 @@ function normalizeUsageAttempt(raw: unknown): PersistedUsageAttempt | null {
     model: attempt.model,
     adapter: attempt.adapter,
     status: attempt.status,
+    ...(isUpstreamHttpStatus(attempt.upstreamHttpStatus) ? { upstreamHttpStatus: attempt.upstreamHttpStatus } : {}),
     durationMs: attempt.durationMs,
     // Absent by default; only the literal `true` marker survives the round trip.
     ...(attempt.streamAborted === true ? { streamAborted: true } : {}),
@@ -1115,6 +1122,7 @@ function normalizeUsageEntry(entry: PersistedUsageEntry): PersistedUsageEntry {
     ...(responseServiceTier ? { responseServiceTier } : {}),
     ...(tierOutcome ? { tierOutcome } : {}),
     status: entry.status,
+    ...(isUpstreamHttpStatus(entry.upstreamHttpStatus) ? { upstreamHttpStatus: entry.upstreamHttpStatus } : {}),
     durationMs: entry.durationMs,
     ...(isNonNegativeFiniteNumber(entry.firstOutputMs)
       ? { firstOutputMs: entry.firstOutputMs }
