@@ -18,6 +18,7 @@ import { isCodexAccountCooldownResponse } from "../../codex/account-cooldown-res
 import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { parseSyntheticRowId } from "../fast-row";
 import { resolveOpenAiVirtualModel } from "../../providers/openai-virtual-models";
+import { isCommandCodeDecisionRoute } from "../../providers/command-code-decision-models";
 import { comboCooldownRetryAfterSeconds, isDefiniteContextOverflow, type CodexAccountModelRefusal } from "../../combos/failover";
 import { fallbackTriggerForStatus, guardFallbackHop } from "../../routing/fallback-policy";
 import {
@@ -209,7 +210,6 @@ export function comboExecutionBudgetPolicy(declaredTargets: number): RequestExec
   };
 }
 
-
 /**
  * The ladder one combo target may run, expressed as an allowance on the request-wide counter.
  *
@@ -285,7 +285,6 @@ function eligibleJevComboChoices(
   }
   return choices;
 }
-
 
 /** Dispatch a Responses combo within its shared send budget and preserve terminal child failures. */
 export async function executeComboResponses(
@@ -612,6 +611,15 @@ export async function executeComboResponses(
   const recovery = agentTaskRecoveryConfig(config);
   const encryptedTaskRecoveryAdmitted = (options.inboundWire ?? "responses") === "responses"
     && isThreadSpawnRequest(req.headers) && !!recovery && !options.comboAttempt;
+  const recoveryAttemptEligible = (target: (typeof combo.targets)[number]): boolean => {
+    if (!recoveryEligible(target)) return false;
+    if (!encryptedTaskRecoveryAdmitted) return true;
+    try {
+      const selector = `${target.provider}/${target.model}`, { fastRow, effortRow } = parseSyntheticRowId(selector, config);
+      const route = routeConcreteModel(config, fastRow?.baseId ?? effortRow?.baseId ?? selector);
+      return !isCommandCodeDecisionRoute(route.provider, route.modelId);
+    } catch { return true; }
+  };
   const recoverUnreadableEncryptedTask = async (): Promise<boolean> => {
     if (encryptedTaskRecoveryAttempted) return false;
     encryptedTaskRecoveryAttempted = true;
@@ -737,7 +745,7 @@ export async function executeComboResponses(
 
   if (unreadableEncryptedAgentTask && !pick) {
     pick = await pickWithWait({
-      eligible: recoveryEligible,
+      eligible: recoveryAttemptEligible,
       allowCooldownReprobe: encryptedTaskRecoveryAdmitted,
       now: initialNow,
     });
@@ -755,7 +763,7 @@ export async function executeComboResponses(
       return options.abortSignal?.aborted
         ? clientCancelledResponse()
         : comboUnavailable(comboId, undefined,
-          comboExclusion(config, comboId, recoveryEligible));
+          comboExclusion(config, comboId, recoveryAttemptEligible));
     }
     if (!(await recoverUnreadableEncryptedTask())) {
       return options.abortSignal?.aborted
@@ -1119,6 +1127,7 @@ export async function executeComboResponses(
     // The physical destination after provider aliases and blockedModelRedirects: hops are
     // classified by where the request really goes, not by the selector the combo names.
     const targetRoute = routeConcreteModel(config, `${pick.target.provider}/${pick.target.model}`);
+    let accountRoute = targetRoute;
     // Every child send rechecks live metered consent and the key's current scope; a member that
     // fails either is skipped and an eligible sibling may still run.
     const dispatchScope = currentAdmissionScope();
@@ -1437,6 +1446,12 @@ export async function executeComboResponses(
           && !isComboTargetInCooldown(comboId, target),
         );
       const nativeChild = protocolLanes?.nativeChild(pick.target, targetRoute, targetSendBudget, turnEffort, jevEffortApplies);
+      if (!nativeChild) {
+        const selector = `${pick.target.provider}/${pick.target.model}`;
+        const { fastRow, effortRow } = parseSyntheticRowId(selector, config);
+        const baseId = fastRow?.baseId ?? effortRow?.baseId;
+        try { if (baseId) accountRoute = routeConcreteModel(config, baseId); } catch { /* The child handles an unresolved route. */ }
+      }
       // The child still waits on preparation and provider pacing, so its physical send checks the
       // key's live scope and paid consent again. The live Combo rule, target and destination row count as
       // well as the admitted ones, so a target marked paid, a quota-only rule turned on or a destination that
@@ -1757,7 +1772,7 @@ export async function executeComboResponses(
         const recoveredTarget = await pickWithWait({
           exclude: pick.attempted,
           eligible: target => {
-            if (!recoveryEligible(target)) return false;
+            if (!recoveryAttemptEligible(target)) return false;
             try {
               const route = routeConcreteModel(config, `${target.provider}/${target.model}`);
               return route.codexAccountMode === undefined
@@ -1837,19 +1852,22 @@ export async function executeComboResponses(
     // account label, which is stamped for pool and main-pool contexts alone (#8880).
     const poolAccountLabel = poolAccountProviderLabel(childLog.provider, pick.target.provider)
       ?? (childLog.accountLogLabel === "main" ? `${pick.target.provider}-main` : undefined);
+    const failedAccountRoute = childRoute.route ?? accountRoute;
+    const actualPoolAccountLabel = poolAccountProviderLabel(childLog.provider, failedAccountRoute.providerName)
+      ?? (childLog.accountLogLabel === "main" ? `${failedAccountRoute.providerName}-main` : undefined);
     // On 400 and 402 only a credit-balance refusal names an account, and the helper checks the body.
     const failedAccount = failure.response.status === 400 || failure.response.status === 402
       ? creditRefusedAnthropicAccountLabel(
         config, pick.target.provider, pick.target.model, poolAccountLabel, failure.classificationText, failure.upstreamCode,
         failure.response,
       )
-      : cooledPoolAccountLabel(config, pick.target.provider, pick.target.model, poolAccountLabel)
+      : cooledPoolAccountLabel(config, failedAccountRoute.providerName, failedAccountRoute.modelId, actualPoolAccountLabel)
       ?? (failure.response.status === 429 && failureCooldownScope === "target"
       ? cooledGenericOAuthAccountLabel(config, pick.target.provider, pick.target.model, childLog.accountLogLabel, failure.retryAfter,
         confirmedComboExhaustion(failure))
       : undefined);
     if (combo.quotaOnlyFallback
-      && !comboAccountExhaustionCanAdvance(config, childRoute.route ?? targetRoute, failure.response, childLog.accountLogLabel, failureNow, resolvedAuth)) {
+      && !comboAccountExhaustionCanAdvance(config, failedAccountRoute, failure.response, childLog.accountLogLabel, failureNow, resolvedAuth)) {
       adoptFailedChildLog(childLog);
       return lastFailure;
     }
@@ -1936,7 +1954,7 @@ export async function executeComboResponses(
       if (unreadableEncryptedAgentTask && !comboPayloadReadable) {
         const recoveredTarget = await pickWithWait({
           exclude: attemptedTargets,
-          eligible: recoveryEligible,
+          eligible: recoveryAttemptEligible,
           cooldownReprobeTargets: carriedReprobe ? Object.entries(carriedReprobe) : undefined,
           now: failureNow,
         });
