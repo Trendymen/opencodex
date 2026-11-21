@@ -1775,8 +1775,7 @@ export async function executeComboResponses(
         openRouterOpaque400: failure.openRouterOpaque400,
         unofferedToolCallRefusal: failure.unofferedToolCallRefusal,
         undeclaredToolCallRefusal: failure.undeclaredToolCallRefusal,
-        providerModerationRefusal: failure.providerModerationRefusal,
-        providerIntakeRefusal: failure.providerIntakeRefusal,
+        providerModerationRefusal: failure.providerModerationRefusal, providerIntakeRefusal: failure.providerIntakeRefusal,
         // The adapter the failed leg actually resolved: a configured `kiro` provider can route a
         // model through another wire via `modelAdapters`, and an unresolved leg grants no hop.
         failedAdapter: childLog.providerAdapter,
