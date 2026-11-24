@@ -65,6 +65,7 @@ export interface WsData {
   readonly usageApiKeyId?: string;
   readonly usageApiKeyPrincipalId?: string;
   readonly filteredBearer?: string;
+  readonly forkModelRecoveryPrincipal?: string | null;
   /** Local-only loopback replay identity; revalidated each turn without retaining its secret. */
   replayPrincipal?: HandleResponsesOptions["replayPrincipal"];
   /** Original loopback shadow scope, when the handshake had no named caller. */
