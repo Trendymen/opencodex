@@ -295,6 +295,8 @@ export interface HandleResponsesOptions {
    * checks paid consent and a pinned continuation's route against the destination the child sends to.
    */
   comboChildRoute?: { route?: RouteResult; identity?: string };
+  /** Check that the combo definition authorizing this encrypted V2 fallback is still current. */
+  officialApiAgentTaskFallbackIsCurrent?: () => boolean;
   /** `union` combo with no member whose window fits: the child keeps the loose direct admission. */
   comboContextDegraded?: boolean;
   /** A union combo admitted this image-bearing child through a dispatchable vision plan. */
