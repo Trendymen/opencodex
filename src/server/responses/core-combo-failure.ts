@@ -45,7 +45,7 @@ import { resolveClientRetryAfter } from "../../lib/retry-after";
 import { formatErrorResponse } from "../../bridge";
 import { upstreamCodeForComboFailure } from "../../bridge/errors";
 import { OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE } from "../../adapters/ollama-native";
-import { applyReplayRefusalClientHeaders, carryReplayRefusal, isNonReplayableResponse, isReplayRefusalResponse, markResponseNonReplayable, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../lib/upstream-retry";
+import { applyTerminalRefusalClientHeaders, carryReplayRefusal, isNonReplayableResponse, isReplayRefusalResponse, markResponseNonReplayable, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../lib/upstream-retry";
 import { MODEL_NOT_ALLOWED_FOR_KEY } from "../admission-model-scope";
 import { usageFromResponsesPayload } from "../request-log";
 import type { ResponsesTerminalStatus } from "../../bridge";
@@ -521,7 +521,7 @@ export async function consumeComboFailure(
   ) : new Response(originalErrorText, { status: response.status, statusText: response.statusText, headers: responseHeaders });
   carryCodexPassthroughResponse(response, failureResponse);
   if (nonReplayable) markResponseNonReplayable(failureResponse);
-  if (kimiRefusal) applyReplayRefusalClientHeaders(failureResponse.headers);
+  if (kimiRefusal) applyTerminalRefusalClientHeaders(failureResponse.headers);
   carryProxyError(response, failureResponse);
   carryWorkflowRefusal(response, failureResponse);
   carryReplayRefusal(response, failureResponse);
