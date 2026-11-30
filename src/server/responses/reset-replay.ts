@@ -71,7 +71,7 @@ export function createPhysicalReplayGuard(providerExecuted: () => boolean) {
 
 /** Input items a client owns end to end: replaying them re-runs nothing but the model. */
 const CLIENT_INPUT_ITEM_TYPES: ReadonlySet<string> = new Set([
-  "message", "agent_message", "reasoning", "compaction",
+  "message", "reasoning", "compaction",
   "function_call", "function_call_output",
   "custom_tool_call", "custom_tool_call_output",
   "local_shell_call", "local_shell_call_output",
