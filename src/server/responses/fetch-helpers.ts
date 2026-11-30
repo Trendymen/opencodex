@@ -529,9 +529,13 @@ export function providerFetch(
       // dispatchOverride rebuilt, so an override never re-expands the outbound history.
       const finalWsInit = (url: Parameters<typeof globalThis.fetch>[0], wsInit: RequestInit): RequestInit =>
         codexWsIncrementalUploadEnabled() ? (slimOutboundCodexHistory(url, wsInit) ?? wsInit) : wsInit;
+      const beforeWsDispatch = options.account ? (headers: Headers): void => {
+        options.account?.();
+        options.beforeDispatch?.(headers);
+      } : options.beforeDispatch;
       const wsSend = codexWsExecutor((url: Parameters<typeof globalThis.fetch>[0], wsInit?: RequestInit) => codexWsUpstreamFetch(String(url),
         { ...finalWsInit(url, wsInit ?? init), [TURN_STATE_BINDING_INIT]: turnStateBinding(providerName, sendHeaders(wsInit ?? init)) } as RequestInit,
-        fallback, runtime, options.onCodexWsQuota, options.beforeDispatch, options.nativeControl,
+        fallback, runtime, options.onCodexWsQuota, beforeWsDispatch, options.nativeControl,
         async () => { (await waitForPacing(init.signal ?? undefined))?.release(); }, notifyOnce, options.preOutputRefusalHold,
         options.onContinuationDispatch, explicitWsProxy, options.codexWsCaller,
         async (send, estimatedInputTokens) => recoverPhysicalSend ? recoverPhysicalSend(async dispatch => {
@@ -539,7 +543,7 @@ export function providerFetch(
           // is claimed first, then the replay guard records the full frame that left (#8453).
           recoveryDispatch = body => { dispatch(); options.onRecoveryPhysicalDispatch?.(body); };
           try { await send(); } finally { recoveryDispatch = undefined; }
-        }, estimatedInputTokens) : false, options.providerName, permissions),
+        }, estimatedInputTokens) : false, options.providerName, permissions, options.account),
         { provider, http: markEgressTransparentExecutor(fallback) });
       // A WS frame is a physical send like any other, so it runs the same override: that is where a
       // key-auth send is committed to its attempt row and the send budget is rebound to the

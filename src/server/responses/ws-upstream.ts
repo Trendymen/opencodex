@@ -178,6 +178,7 @@ export async function codexWsUpstreamFetch(
   recoverPhysicalSend?: (send: () => Promise<void>, estimatedInputTokens: number) => Promise<boolean>,
   providerName?: string,
   permissions?: import("../../fork/codex-passthrough-contract").CodexPassthroughPermissions,
+  validateAccountRoute?: () => void,
 ): Promise<Response> {
   const prepared = prepareCodexWsRequest(url, init, permissions);
   if (!prepared) return sseFallback(url, prepareCodexHttpInit(url, init, permissions));
@@ -264,7 +265,16 @@ export async function codexWsUpstreamFetch(
         : codexWsPool.acquire(identity, dial.url, dial.headers, dial.proxy)
       : null;
     if (reuseAcrossTurns && signal?.aborted) {
+      pooled?.dispose();
       return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+    }
+    if (reuseAcrossTurns && identity) {
+      try {
+        validateAccountRoute?.();
+      } catch (error) {
+        pooled?.dispose();
+        return Promise.reject(error);
+      }
     }
     session = pooled ?? new CodexWsSession(dial.url, dial.headers, false, undefined, dial.proxy);
     if (!session.busy && !session.reserve()) {

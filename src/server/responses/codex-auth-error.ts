@@ -1,6 +1,7 @@
 import { CodexDaybreakSelectionError } from "../../codex/daybreak-model-choice";
 import { markProxyError, markProxyQuotaExhaustion } from "../../lib/client-error-body";
 import { CodexInstallationIdUnavailableError } from "../../codex/installation-id";
+import { CodexAccountRouteUnavailableError } from "../../codex/account-egress-runtime";
 import { formatErrorResponse } from "../../bridge";
 import {
   CodexAccountCooldownError, CodexMainAccountHardLockError, CodexMainAccountCreditsOffError, CodexPoolAccountCreditsOffError, CodexReserveUnavailableError, CodexRecoveryWithheldError,
@@ -81,7 +82,7 @@ export function mapCodexAuthContextErrorToResponse(
   error: unknown,
   options: CodexAuthContextErrorResponseOptions,
 ): Response | undefined {
-  if (error instanceof CodexInstallationIdUnavailableError) {
+  if (error instanceof CodexInstallationIdUnavailableError || error instanceof CodexAccountRouteUnavailableError) {
     return markProxyError(formatErrorResponse(503, "server_busy", error.message));
   }
   if (error instanceof CodexDaybreakSelectionError) {

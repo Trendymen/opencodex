@@ -1,4 +1,5 @@
 import { codexAccountEgressRoute } from "../../codex/account-egress";
+import { CodexAccountRouteUnavailableError, codexAccountRouting } from "../../codex/account-egress-runtime";
 import { conversationStateAccountId, releaseRequestOwnedMainOnOutcome, isKeyedRequestOwnedMain } from "../../codex/request-owned-affinity";
 import { CodexInstallationIdUnavailableError } from "../../codex/installation-id";
 import { captureAccountAutoPauseAttempt, wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
@@ -56,7 +57,8 @@ import {
 import type { TransientSendBudget } from "../../lib/upstream-retry";
 import { resolveAdapter, resolveWireProtocolOverride } from "../adapter-resolve";
 import { routedCodexPassthroughPermissions } from "../../fork/codex-passthrough-routing";
-import { codexAccountSoftPrecheckOptions } from "../../fork/codex-passthrough-local-errors";
+import { codexAccountSoftPrecheckOptions, markCodexPreDispatchFailure } from "../../fork/codex-passthrough-local-errors";
+import { advisorPlanRootConfig } from "./advisor-plan-slot";
 import { codexAccountSelectionForTurn } from "../lifecycle";
 import { isNativeMainTrafficBlocked } from "../../codex/native-profile-startup";
 import { MAIN_CODEX_ACCOUNT_ID } from "../../codex/main-account";
@@ -79,6 +81,7 @@ import {
   applyCodexAuthContextToProvider,
   stripCodexRuntimeProviderFields,
   CodexPoolAccountCreditsOffError,
+  unwrapUpstreamRetryEvidenceError,
 } from "../../codex/auth-context";
 import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS } from "../../codex/catalog/native-models";
 import { createBoundedSameTargetRecovery, hasWorkflowSendObserver, isRequestExecutionBudget } from "../../lib/request-execution-budget";
@@ -130,6 +133,14 @@ export function codexLogAccountId(authCtx: CodexAuthContext): string | null {
 
 /** The route of the pool account this auth context sends with (`codexAccounts[].egress`), if it has one. */
 export function codexPoolAccountEgressRoute(config: OcxConfig, authCtx: CodexAuthContext) {
+  if (authCtx.kind === "pool") {
+    try {
+      return codexAccountRouting(authCtx.accountId, { config: advisorPlanRootConfig(config) })?.account;
+    } catch (error) {
+      if (error instanceof CodexAccountRouteUnavailableError) markCodexPreDispatchFailure(error);
+      throw error;
+    }
+  }
   return codexAccountEgressRoute(config, codexLogAccountId(authCtx));
 }
 
@@ -229,7 +240,8 @@ export class PoolPreOutputRefusals {
     provider: OcxProviderConfig,
     modelId: string,
   ): void {
-    if (!this.last || !(aborted || error instanceof SendBudgetExhaustedError)) return;
+    const cause = unwrapUpstreamRetryEvidenceError(error);
+    if (!this.last || !(aborted || error instanceof SendBudgetExhaustedError || cause instanceof CodexAccountRouteUnavailableError)) return;
     recordCodexPreOutputRefusalOutcome(config, authCtx, provider, this.last, modelId);
   }
 
