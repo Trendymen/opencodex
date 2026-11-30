@@ -17,7 +17,7 @@ import type { RequestLogContext } from "../request-log";
 import type { HandleResponsesOptions } from "./core-options";
 import { prepareEffortNormalization, stripEmptyLadderEffort, supportedLadderFor } from "../effort-policy";
 import { resolveOpenCodeGoTransport } from "../../providers/opencode-go-transport";
-import { getOrAllocateRequestSessionLane } from "../request-log-conversation";
+import { assignNativeLogConversationId, fillHermesLogConversationFallback, getOrAllocateRequestSessionLane, nativeLogConversationIdFromHeaders, reasoningReplayConversationIdFromResponsesRequest, sessionIdHeaderFromRequest } from "../request-log-conversation";
 import { shouldPreparePlaintextV2AgentMessages } from "../../responses/plaintext-v2-agent-messages";
 import { isPlaintextV2AgentMessagesEnabledForModel } from "../../config/multi-agent-surface";
 import { hasValidatedActiveReasoningEffort } from "../../responses/parser";
@@ -40,13 +40,106 @@ import { multiAgentGuidanceText, injectDeveloperMessage, collabSurface } from ".
 import { multiAgentGuidanceEnabled } from "../../config";
 import { isInjectionDebugEnabled } from "../../lib/debug-settings";
 import { injectionDebugLog } from "../../lib/injection-debug-log";
-import { recordAttemptRequestedEffort } from "../request-log";
+import { readConfiguredCodexServiceTier, recordAttemptRequestedEffort, requestLogSpeedLabel } from "../request-log";
 import type { ResolvedFastPolicy } from "../../providers/fastwire";
 import { applyDroidResponsesReasoningDefault } from "../droid-reasoning-default";
 import { applyXaiOauthFastModel, xaiOauthFastModelForDecision } from "../../providers/xai-fast-model";
 import { comboBlocksSpeedTier, routeComboSpeedTiers } from "../../combos/speed";
 import { ultraFastTierEnabled } from "../../config/feature-flags";
 import { NATIVE_ULTRAFAST_MODELS } from "../../codex/catalog/native-ultrafast";
+import { resolveContextPrincipal } from "../auth-cors";
+import type { ResponsesRequestContext } from "./core-options";
+import type { ClientToolCatalogRestriction } from "../../lib/empty-tool-catalog";
+import {
+  collectDeclaredBareCustomWireToolNames,
+  collectDeclaredWireToolNames,
+  collectTranslatedHostedToolNames,
+  currentTurnWireToolCatalogBody,
+  hasExplicitEmptyToolCatalog,
+} from "../responses-undeclared-tool-guard";
+
+export function snapshotCurrentTurnToolCatalog(
+  parsed: OcxParsedRequest,
+  options: Pick<HandleResponsesOptions, "directRequest" | "clientDeclaredEmptyToolCatalog">,
+  inboundWire: InboundWire,
+): ClientToolCatalogRestriction {
+  // Capture before route rewrites or hosted sidecars can add tools; replayed catalogs are history.
+  // Direct decoders already own current function names (including legacy Chat functions).
+  // Project only those names; bridging the conversation would retain its reasoning twice.
+  const catalogBody = options.directRequest && parsed.context.tools?.length
+    ? { tools: parsed.context.tools.map(tool => ({ type: "function", name: tool.name })) } : parsed._rawBody;
+  const currentCatalog = currentTurnWireToolCatalogBody(catalogBody, parsed._replayPrefixLen);
+  // A hosted tool declared this turn authorizes the function name its translation uses.
+  const translatedHostedNames = collectTranslatedHostedToolNames(currentCatalog);
+  return {
+    declaredToolNames: new Set([...collectDeclaredWireToolNames(currentCatalog), ...translatedHostedNames]),
+    bareCustomToolNames: collectDeclaredBareCustomWireToolNames(currentCatalog),
+    canonicalToolNames: new Set([...collectDeclaredWireToolNames(currentCatalog, { canonicalOnly: true }), ...translatedHostedNames]),
+    // Ordinary Responses validation stays with its delivery owner; replay cannot add authority.
+    enforceDeclaredToolNames: (inboundWire === "responses" && (parsed._replayPrefixLen ?? 0) > 0)
+      || options.clientDeclaredEmptyToolCatalog === true
+      || hasExplicitEmptyToolCatalog(currentCatalog),
+  };
+}
+
+export function prepareResponsesReplayContext(
+  parsed: OcxParsedRequest,
+  requestContext: Pick<ResponsesRequestContext, "options" | "config" | "req" | "logCtx">,
+  resolvedConversationId: string | undefined,
+): void {
+  const { options, config, req, logCtx } = requestContext;
+  // _clientThreadId remains the routing/continuation identity supplied by Codex. Replay state uses
+  // a dedicated raw conversation namespace so mixed headers that carry the same identity still
+  // match, and a shared/synthetic session_id cannot coalesce distinct thread/Cursor conversations.
+  // Keep an Anthropic prompt_cache_key scope already bound above (#1735/#1926).
+  if (!parsed._reasoningReplayScope) {
+    const reasoningReplayConversationId = reasoningReplayConversationIdFromResponsesRequest({
+      clientThreadId: parsed._clientThreadId,
+      threadIdHeader: req.headers.get("thread-id"),
+      cursorConversationId: parsed._cursorConversationId,
+      sessionIdHeader: sessionIdHeaderFromRequest(req.headers),
+    });
+    if (reasoningReplayConversationId) {
+      parsed._reasoningReplayScope = { clientThreadId: reasoningReplayConversationId };
+    }
+  }
+  if (parsed._reasoningReplayScope) {
+    // Scope replay cells to the caller principal. On loopback, admission carries no identity,
+    // so resolve it from an opencodex API key the caller volunteered (same rule as context
+    // history ownership). A caller that presents none has no principal, and none is invented:
+    // every keyless local process would otherwise share one bucket, and a client-visible cell id
+    // would become enough to read another caller's retained search result. Without a principal
+    // bridgeSearchReplayScope yields no scope, so nothing is recorded or restored for it. The
+    // field is always rewritten so an absent principal also clears one a reused holder carried.
+    const clientPrincipalId = options.replayPrincipal
+      ? options.replayPrincipal.clientPrincipalId
+      : resolveContextPrincipal(req, config, options.admission);
+    parsed._reasoningReplayScope = { ...parsed._reasoningReplayScope, clientPrincipalId };
+  }
+  // Prefer a pre-populated id (routed Claude) over Responses headers that may be
+  // absent or synthetically injected (session_id from prompt_cache_key). A Hermes-only id
+  // is a log fallback: native resolution replaces it, and it only fills an empty slot.
+  assignNativeLogConversationId(logCtx, resolvedConversationId ?? nativeLogConversationIdFromHeaders(req.headers));
+  fillHermesLogConversationFallback(logCtx, req.headers);
+  // A rewritten turn logs the selector the client asked for, so the usage log never
+  // claims the operator typed the fallback model themselves.
+  logCtx.requestedModel = options.mainHardLockFallbackOverride?.sourceModel
+    ?? options.compactionRoutingOverride?.sourceModel ?? parsed.modelId;
+  logCtx.requestedEffort = parsed.options.reasoning;
+  // What this request may spend beyond its input, for the durable spend reservation (#4707).
+  // Read from the caller rather than from the adapter's serialized body, because the
+  // reservation has to exist before the body does. A caller that omits it leaves the
+  // provider/model default in charge and reserves only the input estimate; settlement then
+  // books the real figure, so the gap is a looser bound up front, never a wrong one after.
+  if (typeof parsed.options.maxOutputTokens === "number" && parsed.options.maxOutputTokens > 0) {
+    logCtx.spendOutputCeilingTokens = Math.trunc(parsed.options.maxOutputTokens);
+  }
+  logCtx.callerServiceTier = sanitizeLogMetadataString(parsed.options.serviceTier);
+  logCtx.requestedServiceTier = parsed.options.serviceTier;
+  logCtx.requestedSpeedLabel = requestLogSpeedLabel(parsed.options.serviceTier);
+  logCtx.configuredServiceTier = readConfiguredCodexServiceTier();
+  logCtx.configuredSpeedLabel = requestLogSpeedLabel(logCtx.configuredServiceTier);
+}
 
 /** Preview the billed xAI lane without mutating request state or resolving credentials. */
 export function previewXaiOauthWireModel(

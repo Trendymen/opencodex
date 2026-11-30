@@ -7,13 +7,12 @@ import { preparedInputRefusal } from "./input-admission-response";
 import { clientFacingModelLabel, clientFacingModelText } from "../../lib/error-destination";
 import { markProxyError } from "../../lib/client-error-body";
 import { completeClaudeBridgePoolIdentity } from "../claude-bridge-pool-session";
-import { prepareCanonicalCodexRequest, CodexContinuationUnavailableError } from "../../fork/codex-passthrough-request";
-import { bindCodexRequestHistory, bindCodexRequestSourceItems, captureParsedCodexRequest, CodexRecoveredInputUnavailableError } from "../../fork/codex-passthrough-source";
+import { captureParsedCodexSource, prepareCanonicalCodexRequest, rewriteCodexAnnotationInstructions, sanitizeCanonicalCodexInput, CodexContinuationUnavailableError } from "../../fork/codex-passthrough-request";
+import { bindCodexRequestHistory, CodexRecoveredInputUnavailableError } from "../../fork/codex-passthrough-source";
 import { codexPassthroughSourceRequired, retainCodexPassthroughTurnSource, codexPassthroughRequestSource, resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
 import { routedCodexPassthroughPermissions } from "../../fork/codex-passthrough-routing";
 import { codexAccountSoftPrecheckOptions } from "../../fork/codex-passthrough-local-errors";
 import type { HandleResponsesOptions, ResponsesRequestContext, ResponsesAdmissionState, ResponsesDispatchers } from "./core-options";
-import type { RequestLogContext } from "../request-log";
 import { addProtocolEntryReason } from "../../protocols/trace";
 import { admitsHostedAdvisor, scopedAnthropicServerTools } from "../messages-native-scope";
 import { advisorServerToolDestination } from "../../adapters/anthropic/advisor-tool";
@@ -40,7 +39,6 @@ import {
   comboMeteredConsentRefused,
 } from "./core-errors";
 import { advisorPlanRootConfig } from "./advisor-plan-slot";
-import { parseResponsesInbound, prepareResponsesReplayContext } from "./request-inbound-context";
 import { requireSendAdmission } from "./send-admission";
 import { parseSyntheticRowId } from "../fast-row";
 import { resolveComboId, comboIdFromRawBody, comboExclusion, getCombo, NoAvailableComboTargetsError, pickComboTarget, targetKey } from "../../combos";
@@ -80,7 +78,6 @@ import {
   stripAgentMessageCiphertextInPlace,
   stripToolCallCiphertextArgumentsInPlace,
 } from "./encrypted-payload";
-import { rewriteAnnotationInstructionsInPlace } from "../../fork/annotation-instructions";
 import {
   codexPoolAffinityKey,
   codexRequestAffinityKey,
@@ -97,6 +94,7 @@ import {
   previousResponseRestoredPrefixLength,
   previousResponseReplayFailure,
   markBodyNonPersistable,
+  previousResponseProviderState,
 } from "../../responses/state";
 import { assertModelNotDenied, modelDeniedResponse, ModelDeniedError, projectModelDeniedLog } from "../../lib/denied-models";
 import { formatErrorResponse } from "../../bridge";
@@ -106,6 +104,7 @@ import type { OcxConfig, OcxParsedRequest } from "../../types";
 import { buildToolBridgeMaps } from "./collaboration";
 import { parseRequest } from "../../responses/parser";
 import { responsesHasFileImage, responsesHasInstructionImage } from "../../adapters/claude-cli/instruction-images";
+import { anthropicSessionKeyFromParts } from "../../oauth/anthropic-routing";
 import { configuredAnthropicInstance } from "../../providers/anthropic-instance";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { bindTurnTerminationScope, rememberDeliveredFinalAnswer } from "../../responses/turn-termination";
@@ -127,6 +126,7 @@ import { comboTargetRequiresConsent, liveComboSendRequiresConsent } from "./comb
 import { resolvePolicyProfileId } from "../../routing/profile";
 import { OPENAI_CODEX_PROVIDER_ID, isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
 import { isOfficialOpenAiComboAgentTaskRoute } from "../../fork/official-openai-combo-agent-task";
+import { resolveNativeReasoningRetention } from "../../config/schema/native-reasoning-retention";
 import { isThreadSpawnRequest } from "../effort-policy";
 import {
   resolveSubagentFallbackChain,
@@ -152,6 +152,8 @@ import {
   canPassThroughEncryptedV2AgentTask,
   applyFinalRouteRequestNormalization,
   previewXaiOauthWireModel,
+  prepareResponsesReplayContext,
+  snapshotCurrentTurnToolCatalog,
 } from "./core-normalize";
 import {
   cachedDeniedCodexAccountIdsForModel,
@@ -185,6 +187,7 @@ import {
   resolveAdmissionModelScope,
   routeAllowedByScope,
 } from "../admission-model-scope";
+import type { ClientToolCatalogRestriction } from "../../lib/empty-tool-catalog";
 import {
   preAuthUpstreamHostCircuitKey,
   upstreamHostCircuitOpenResponse,
@@ -204,6 +207,7 @@ import {
 
 import { redactHostedImageDisplayPaths } from "../responses-hosted-image-display";
 import { eagerCodexToolCatalogSurface, warnEagerCodexToolCatalog } from "./codex-tool-catalog";
+import { codexTurnStartsNewHistory } from "../../adapters/anthropic/per-message-effort";
 
 /** Parses, selects, and admits one request without changing the dispatch policy. */
 export async function prepareResponsesRequest(
@@ -227,15 +231,7 @@ export async function prepareResponsesRequest(
     if (attached) {
       body = admitParsedJsonRequestBody(attached.body, limit, translatorBudget);
       if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
-      if (codexPassthroughSourceRequired(options.codexPassthroughTurn)) {
-        const source = codexPassthroughRequestSource(options.codexPassthroughTurn);
-        if (source) bindCodexRequestSourceItems(source, body, req);
-        else {
-          const capture = captureParsedCodexRequest(body, translatorBudget);
-          try { retainCodexPassthroughTurnSource(options.codexPassthroughTurn, capture, translatorBudget, req); }
-          finally { capture.release(); }
-        }
-      }
+      captureParsedCodexSource(options.codexPassthroughTurn, body, translatorBudget, req);
     } else {
       body = await readJsonRequestBody(req, translatorBudget, limit, {
         onDecodedJson: codexPassthroughSourceRequired(options.codexPassthroughTurn)
@@ -537,30 +533,113 @@ export async function prepareResponsesRequest(
   });
   // Substitutes a known snapshot now; a new catalog is only stored once the request is prepared.
   const commitSkillsSnapshot = snapshotSkillsCatalogInBody(body, skillsSnapshotScopeKey, config);
-  {
-    const instructions = rewriteAnnotationInstructionsInPlace(
-      (body as { input?: unknown } | undefined)?.input,
-    );
-    if (instructions.rewritten > 0) {
-      console.warn(
-        `[opencodex] rewrote ${instructions.rewritten} annotation instruction block(s) to require a bare directive`,
-      );
-    } else if (instructions.unrecognized > 0) {
-      console.warn("[opencodex] annotation instruction block does not match the known client template; left unchanged");
-    }
-  }
+  rewriteCodexAnnotationInstructions(body);
 
   const turnMembership = responseTurnMembership(req, config, options.admission);
   if (turnMembership && body && typeof body === "object" && "input" in body && Array.isArray(body.input)) {
     body.input = turnMembership.normalize(body.input);
   }
 
-  let preparedInbound: ReturnType<typeof parseResponsesInbound>;
+  let parsed: OcxParsedRequest;
+  let toolBridgeMaps: ReturnType<typeof buildToolBridgeMaps>;
+  let clientToolCatalogRestriction: ClientToolCatalogRestriction | undefined;
+  let toolBridgeRetainedBytes = 0;
   try {
-    preparedInbound = parseResponsesInbound(requestContext, body, {
-      inboundOwnThreadId, inboundClientThreadId, cursorClientThreadId, previousResponseInputExpanded,
-    });
-    preparedInbound.parsed._admissionPrincipalId = replayPrincipal;
+    parsed = parseRequest(body);
+    // Antigravity direct lane: the body carried only the request settings, so the parse above
+    // produced them with an empty conversation; the conversation itself comes straight from the
+    // client body. Inside this try so a decode error answers exactly like a parse error.
+    if (options.directRequest) parsed = options.directRequest.decode(parsed);
+    parsed._nativeReasoningRetention = resolveNativeReasoningRetention(config);
+    parsed._admissionPrincipalId = replayPrincipal;
+    clientToolCatalogRestriction = snapshotCurrentTurnToolCatalog(parsed, options, inboundWire);
+    if (options.inboundWire === "anthropic") {
+      parsed._nativeReasoningReplay = options.nativeReasoningReplay;
+      parsed._nativeReasoningMint = options.nativeReasoningMint;
+      parsed._anthropicServerTools = options.anthropicServerTools;
+      // The lowered named choice serves the wire builder but grants no client or synthetic tool permission.
+      if (options.anthropicHostedAdvisorSelection) {
+        parsed.options.explicitRootFunctionChoices = [];
+        parsed.options.explicitClientToolChoices = [];
+      }
+      parsed._anthropicServerReplay = options.anthropicServerReplay;
+      parsed._anthropicSystemCachePrefix = options.anthropicSystemCachePrefix;
+      parsed._anthropicInbound = true;
+      if (parsed.options.textFormat?.type === "json_schema") parsed._structuredOutputConformance = true;
+    }
+    if (options.advisorInternal || options.internalSidecarCall || options.internalDecisionCall) {
+      parsed._proxyOwnedSystemPrompt = true;
+    }
+    // Codex's own "new" turn metadata, for the experimental Anthropic perMessageEffort option (#6895).
+    parsed._codexNewHistory = codexTurnStartsNewHistory(body, req.headers, options.inboundTransport);
+    parsed._promptCacheKeyIsSharedCohort = options.promptCacheKeyIsSharedCohort;
+    // The body may have been rebuilt since the inbound observation (previous-response
+    // expansion); alias the parsed raw body to the same draft so the outbound
+    // observation at the adapter seam still finds it.
+    rebindCacheDiagnosticBody(parsed._rawBody, logCtx.cacheDiagnosticDraft);
+    // Captured before any parser mutates it, so both grammars see the client's id.
+    const { fastRow, effortRow } = parseSyntheticRowId(parsed.modelId, config);
+    if (fastRow) {
+      parsed.modelId = fastRow.baseId;
+      parsed.options.serviceTier = "priority";
+      const raw = parsed._rawBody as Record<string, unknown>;
+      raw.model = fastRow.baseId;
+      raw.service_tier = "priority";
+    }
+    if (effortRow) {
+      parsed.modelId = effortRow.baseId;
+      parsed.options.reasoning = effortRow.effort;
+      const raw = parsed._rawBody as Record<string, unknown>;
+      const rawReasoning = raw.reasoning;
+      raw.model = effortRow.baseId;
+      raw.reasoning = {
+        ...(rawReasoning && typeof rawReasoning === "object" && !Array.isArray(rawReasoning)
+          ? rawReasoning as Record<string, unknown>
+          : {}),
+        effort: effortRow.effort,
+      };
+    }
+    if (options.comboReplaySnapshot?.recoveredPlaintext) {
+      markBodyNonPersistable(parsed._rawBody);
+    }
+    const beforeToolMaps = translatorBudget.snapshot().currentBytes;
+    toolBridgeMaps = buildToolBridgeMaps(parsed, translatorBudget);
+    toolBridgeRetainedBytes = translatorBudget.snapshot().currentBytes - beforeToolMaps;
+    if (previousResponseInputExpanded) parsed._previousResponseInputExpanded = true;
+    const providerContinuationCandidate = options.comboReplaySnapshot
+      ? options.comboReplaySnapshot.providerContinuation
+      : previousResponseProviderState(parsed.previousResponseId);
+    if (providerContinuationCandidate) parsed._providerContinuationCandidate = providerContinuationCandidate;
+    if (inboundOwnThreadId) parsed._codexOwnThreadId = inboundOwnThreadId;
+    if (inboundClientThreadId) {
+      parsed._clientThreadId = inboundClientThreadId;
+    } else if (
+      options.inboundWire === "anthropic"
+      && options.promptCacheKeyIsSharedCohort !== true
+      && typeof parsed.options.promptCacheKey === "string"
+      && parsed.options.promptCacheKey.trim().length > 0
+    ) {
+      // Claude Code has no Codex parent-thread header, but its metadata.user_id is
+      // translated into a stable per-session prompt_cache_key. Use it as the replay
+      // thread identity so Gemini thought signatures are remembered by call_id for
+      // Anthropic Messages clients too (#1735/#1926). Keep `_clientThreadId` unset so
+      // existing provider session-id derivation (first-user-text fallback) is unchanged.
+      // Normalize through anthropicSessionKeyFromParts so overlong keys are hashed and
+      // trimming matches the affinity/session-key path exactly (no raw >128-char ids).
+      const normalizedCacheKey = anthropicSessionKeyFromParts({
+        promptCacheKey: parsed.options.promptCacheKey,
+        // The enclosing branch already proves this is not the shared cohort.
+        promptCacheKeyIsSharedCohort: false,
+      });
+      if (normalizedCacheKey) parsed._reasoningReplayScope = { clientThreadId: normalizedCacheKey };
+    }
+    if (cursorClientThreadId) parsed._cursorClientThreadId = cursorClientThreadId;
+    if (options.shadowCallIntercepted === true) parsed._cursorIsolateConversation = true;
+    if (options.memoryModelPhase !== undefined) {
+      parsed._memoryModelPhase = options.memoryModelPhase;
+      parsed._cursorIsolateConversation = true;
+    }
+    if (options.advisorSessionIdentity) parsed._advisorSessionIdentity = options.advisorSessionIdentity;
   } catch (err) {
     if (isTranslatorBudgetExceededError(err)) {
       return markProxyError(formatErrorResponse(413, "request_too_large", "request translation buffer exceeded the safe limit", {
@@ -569,8 +648,6 @@ export async function prepareResponsesRequest(
     }
     return formatErrorResponse(400, "invalid_request_error", err instanceof Error ? err.message : String(err));
   }
-  let { parsed, toolBridgeMaps } = preparedInbound;
-  const { clientToolCatalogRestriction, toolBridgeRetainedBytes } = preparedInbound;
   parsed._plaintextV2Decision = strictReplay;
   options.onRequestBodyRead?.();
   const responseStateOptions = (force = false) => ({
@@ -1435,20 +1512,7 @@ export async function prepareResponsesRequest(
     inboundWire === "responses"
     && isCanonicalOpenAiForwardProvider(route.provider)
   ) {
-    const rewritten = sanitizeEncryptedContentInPlace(
-      (body as { input?: unknown } | undefined)?.input,
-      // Preserve only the validated current-task ciphertext until the native transient path
-      // decides whether it needs one bounded plaintext recovery. Older unknown slots still
-      // receive the official canonical sanitization.
-      finalRouteStrictBackendEncryptedTaskPart
-        ? { preserveEncryptedContentParts: new Set([finalRouteStrictBackendEncryptedTaskPart]) }
-        : undefined,
-    );
-    if (rewritten > 0) {
-      console.warn(
-        `[opencodex] rewrote ${rewritten} non-Fernet encrypted_content part(s) before canonical native replay`,
-      );
-    }
+    sanitizeCanonicalCodexInput(body, finalRouteStrictBackendEncryptedTaskPart);
   }
 
   const officialApiComboAgentTask = options.comboAttempt === true && options.officialApiAgentTaskFallbackIsCurrent !== undefined
@@ -1560,34 +1624,11 @@ export async function prepareResponsesRequest(
     if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
     const source = codexPassthroughRequestSource(options.codexPassthroughTurn);
     if (!source || !codexPermissions) return formatErrorResponse(503, "codex_request_source_unavailable", "Original Codex request source is unavailable; retry the request.");
-    const previous = parsed;
     try {
       const prepared = await prepareCanonicalCodexRequest(source, codexPermissions, { req, config, route, logCtx, translatorBudget, replayThreadId, replayOwnerKey,
-        skillsScopeKey: skillsSnapshotScopeKey ?? undefined, modelOverride: parsed._wireModelOverride ?? route.modelId, deferredGuidanceReasoning,
+        skillsScopeKey: skillsSnapshotScopeKey ?? undefined, previousParsed: parsed,
+        modelOverride: parsed._wireModelOverride ?? route.modelId, deferredGuidanceReasoning,
         adoptParsedRequest(next) {
-          Object.assign(next, { _plaintextV2Decision: previous._plaintextV2Decision, _plaintextV2EverPrepared: previous._plaintextV2EverPrepared,
-            _clientThreadId: previous._clientThreadId, _codexOwnThreadId: previous._codexOwnThreadId,
-            _cursorClientThreadId: previous._cursorClientThreadId, _cursorConversationId: previous._cursorConversationId,
-            _reasoningReplayScope: previous._reasoningReplayScope, _promptCacheKeyIsSharedCohort: previous._promptCacheKeyIsSharedCohort,
-            _nativeReasoningRetention: previous._nativeReasoningRetention,
-            _cursorIsolateConversation: previous._cursorIsolateConversation, _memoryModelPhase: previous._memoryModelPhase,
-            _stripReasoningEncryptedContent: previous._stripReasoningEncryptedContent, _dropForeignReasoningItemIds: previous._dropForeignReasoningItemIds,
-            _reasoningReplayExplicitRejection: previous._reasoningReplayExplicitRejection,
-            _providerContinuationCandidate: previous._providerContinuationCandidate, _providerContinuationOwner: previous._providerContinuationOwner,
-            _responseModelId: previous._responseModelId, _wireModelOverride: previous._wireModelOverride,
-            _openAiVirtualSelectedModelId: previous._openAiVirtualSelectedModelId, _portableCompaction: previous._portableCompaction });
-          next.options.tierDecision = previous.options.tierDecision;
-          next.options.tierObservation = previous.options.tierObservation;
-          next.options.hideThinkingSummary = previous.options.hideThinkingSummary;
-          next.options.hideRawReasoning = previous.options.hideRawReasoning;
-          const raw = next._rawBody as Record<string, unknown>;
-          const normalized = previous._rawBody as Record<string, unknown>;
-          if (codexPermissions.normalizeRequestParameters) {
-            if (raw.store === undefined && normalized.store !== undefined) raw.store = normalized.store;
-            if (normalized.reasoning !== undefined) raw.reasoning = normalized.reasoning;
-            next.options.reasoning = previous.options.reasoning;
-          }
-          if (codexPermissions.normalizeRequestParameters && route.staticPolicy.model.responsesUpstreamStreaming === false) { raw.stream = false; next.stream = false; }
           adoptParsedRequest(next);
           body = next._rawBody;
           translatorBudget.releaseRetained(toolBridgeRetainedBytes, { kind: "retained_collectors" });
