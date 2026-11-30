@@ -1,7 +1,7 @@
 # Trendymen Fork 差异
 
 记录当前代码相对 [lidge-jun/opencodex](https://github.com/lidge-jun/opencodex) 已 rebase 基线的剩余能力。
-当前基线为 `v2.100.11`（`5c350d013261e84fd1b2d965c5b08976a8b7da24`）。包版本见 [package.json](package.json)，CLI 与桌面包的版本源由[版本同步工具](scripts/release-version-sources.ts)统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。
+当前基线为 `v2.100.12`（`740109d34e36dbc3feba27fb30d427f240e9075d`）。CLI 与桌面包的版本源由仓库工具统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。[包版本](package.json) · [版本同步工具](scripts/release-version-sources.ts)
 
 官方文档保留上游原文。Fork 结构约束见 [structure/fork-extensions.md](structure/fork-extensions.md)，配置用法见 [Fork reference](docs-site/src/content/docs/reference/fork-extensions.md)，发布补充见 [FORK_MAINTAINERS.md](FORK_MAINTAINERS.md)。
 能力变化时原地更新本文；历史设计、执行步骤、冲突和验证流水从 Git 历史、任务材料及 Release Notes 查阅。
@@ -73,6 +73,10 @@ Pool 安装身份改写后的 turn metadata 将超出 U+00FF 的字符转为 JSO
 - Codex Pool 主账号因额度返回 429 时，Combo 按实际请求模型的额度组查询账号冷却，池内可用账号仍可接手。Direct 模式按原 Combo 目标处理冷却。[Combo](src/server/responses/core-combo.ts)
 - Combo 沿用官方的按额度回退、模型锁和发出请求前的权限及付费同意复验。工具目录守卫的本地拒绝沿用官方归因，Fork 同时释放嵌套调用修复的缓存。Pool 直通重试按实际账号读取网络出口，并按当前目的地计算订阅许可。加入已有 ChatGPT 语音通话时保留原调用方账号检查，官方公开 GPT-Live 会话继续用创建时的 API Key 绑定。[Combo](src/server/responses/core-combo.ts) · [直通发送](src/server/responses/passthrough-dispatch.ts) · [实时语音](src/server/audio-live.ts)
 - Responses、Compact 和换号重试在发送前确认选中的 Pool 账号仍在当前配置中。账号已移除时返回本地错误，未配置独立出口的账号可继承 Provider 出口。[账号出口](src/server/responses/core-codex-account.ts) · [WebSocket 发送](src/server/responses/ws-upstream.ts)
+- 原生 Responses 使用标准重放拒绝格式时，默认返回 `429` 和 `x-should-retry: false`。启用官方 `replayRefusalRetryable` 后返回 `502` 和 `x-should-retry: true`。canonical 路径关闭 `localErrorPolicies.resetReplayRefusal` 时，重置和超时分别返回 `502` 和 `504` 网关错误。Fork 继续映射 Ark 额度错误，已判为重放拒绝的响应保留原正文和标记。[错误交付](src/server/responses/passthrough-error.ts) · [网关错误](src/fork/codex-passthrough-local-errors.ts)
+- 自包含请求中的 `agent_message` 和 `configuration_update` 可按官方规则同源重放。跨 Provider 压缩恢复仍由官方守卫拒绝这两类历史，已删除 Fork 在两条路径上的重复条件。[同源重放](src/server/responses/reset-replay.ts) · [对应测试](tests/responses/responses-reset-replay.test.ts) · [压缩恢复](src/server/responses/compaction-recovery.ts) · [对应测试](tests/responses/responses-compaction-recovery.test.ts)
+- 第三方 Responses 的外部任务历史在修复孤儿工具输出前按上游规则标注。Vertex 压缩摘要沿用官方校验，其他流式路径继续修复已声明的嵌套调用，再检查工具目录。自定义模型的上游 AGY reasoning 档位投影与 Fork 的 `pricingStatus` 缺省继承都保留。[原生请求](src/adapters/openai-responses/passthrough.ts) · [流式交付](src/server/responses/adapter-delivery.ts) · [目录](src/codex/catalog/routed-gather.ts)
+- AGY 当前 profile 收窄推理档位时，直接应用模型设置或只改上下文仍保留已保存的默认推理档位。修改推理开关、档位或默认值会按提交内容更新配置。[模型设置](gui/src/components/ModelSettingsDialog.tsx)
 - 旧版日志记录缺少细分原因时，尝试详情根据 HTTP 状态显示结果，并保留已有的恢复说明。[日志页](gui/src/pages/Logs.tsx)
 - 关闭终态合成时，原始 `response.done` 的工具快照仍进入官方 [activity](src/codex/websocket-activity.ts) 观察层；客户端工具结果回传前不按 idle 回收，回传后允许回收，Provider 工具继续按实际所有权分类。原始 WS payload 保持不变。
 - 关闭终态合成时，Codex 客户端的 [ChatGPT Responses HTTP SSE](src/server/responses/passthrough-delivery.ts) 遇到输出前确认的上游过载，会在上游正常结束且缺少有效终态时追加带 `Retry-After` 的 `response.failed`，并保留原始错误帧。等待时间优先沿用有效的上游建议，缺省为 1 秒，由 Codex 发起重试。
@@ -91,7 +95,7 @@ Pool 安装身份改写后的 turn metadata 将超出 U+00FF 的字符转为 JSO
 - 官方 [生命周期重放标记](src/lib/upstream-retry.ts)、same-target retry hold、模型计划拒绝与本地账号冷却身份通过 Fork 的预算和账号 lease 两层包装保留，并继续携带实际订阅许可和本地失败身份；EOF、reader error 与取消仍释放资源。官方 `x-should-retry: false` 的原响应直返、JEV committed stream 失败解 pin 及 SSE 分片扫描优化分别保留；Fork 的日志字段和 EOF flush 继续有效。
 - 官方 Chat 空 assistant 配对、[Kimi 原生端点清理](src/adapters/openai-responses/empty-assistant.ts) 和 [V1 协作面识别](src/server/responses/code-mode-collab-surface.ts) 继续采用上游实现。Ark 的端点与空白处理、Console Go 重复输出合并、出站工具提示和 nested exec 调用修复仍有不同消费者，不能用上述分类覆盖替代。
 - 裸上游错误采用官方 [recognizedUpstreamError](src/lib/errors.ts) 分类：未知 vendor type/code 归一化为 `upstream_error` / `upstream_server_error`。Messages/count 错误采用官方固定文案并保留受支持的状态与类型，模型 API 辅助入口复用同一合同。日志沿用官方闭集投影，不持久化任意 `upstreamError`；[本地保护分类](src/usage/error-detail.ts)保留八个 private 错误码、原始上游状态及本地归因。真实 `response.failed` 的业务终态保持保真；关闭相应许可的原生 Responses 与官方 Messages 错误合同分别维护。
-- Chat Completions 和 Messages 的共享错误词表跟随官方。原生 Responses 仍保留由 Fork 本地生成的 Kimi 专用错误及禁止重放标记。[错误词表](src/lib/client-error-body.ts) · [Kimi 守卫](src/fork/kimi-plaintext-agent-guard.ts)
+- Chat Completions 和 Messages 的共享错误词表跟随官方。原生 Responses 仍保留由 Fork 本地生成的 Kimi 专用错误及禁止重放标记。启用重放重试选项时，Kimi 的确定性 JSON 拒绝仍返回 `x-should-retry: false`，Combo 转交时沿用该标记。[错误词表](src/lib/client-error-body.ts) · [Kimi 守卫](src/fork/kimi-plaintext-agent-guard.ts) · [Combo 交付](src/server/responses/core-combo-failure.ts)
 - 已上游化的通用消息转换、Fernet multipart recovery、direct MCP 归一化、custom tool item type 及分别配置的 Bun runtime/test-runner 角色继续采用官方实现。删除剩余补丁须证明代码与测试等价；旧 allowlist、Spark 专属规则、动态 Fork runner 和旧全局滚动 CSS 补丁不恢复。
 - Provider/App 端到端、真实 backend ciphertext、Windows 全局替换与服务恢复仍有验收缺口。官方测试、文档构建和审查不替代这些验收。
 - `opencode-go` 的 Provider 级 reasoning 保留尚未逐模型验证；DeepSeek 400 与清空正文的因果关系未做 live 复现。原生 reasoning 合成事件未统一重分配 `sequence_number`。
