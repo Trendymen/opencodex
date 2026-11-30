@@ -3,6 +3,8 @@ import { responsesCompletionError } from "../../lib/errors";
 import { isStructuredCodexOverload, markCodexWebsocketSafety, safeCodexOverloadMetadata } from "../../fork/codex-overload-provenance";
 import { NativeSteeringError } from "./native-steering";
 import { NativeContinuationRefusalError } from "./native-continuation-refusal";
+import { CodexAccountRouteUnavailableError } from "../../codex/account-egress-runtime";
+import { mapCodexAuthContextErrorToResponse } from "./codex-auth-error";
 import { mergeSteeringContinuation } from "./native-steering-settings";
 import { markNativeControlResponse } from "./native-response-control";
 import type { NativeResponseControl } from "./native-response-control";
@@ -589,8 +591,10 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
               // the unknown-delivery wording.
               // Keep known refusals on this stream even when no pacing hook is installed.
               void Promise.resolve().then(beforeContinuation).then(sendControl).catch(error => failStream(
-                error instanceof NativeSteeringError || error instanceof NativeContinuationRefusalError ? error
-                  : new Error("Native steering continuation could not be dispatched; do not automatically replay queued input"),
+                error instanceof CodexAccountRouteUnavailableError
+                  ? new NativeContinuationRefusalError(mapCodexAuthContextErrorToResponse(error, { now: Date.now() })!)
+                  : error instanceof NativeSteeringError || error instanceof NativeContinuationRefusalError ? error
+                    : new Error("Native steering continuation could not be dispatched; do not automatically replay queued input"),
               ));
             } else sendControl();
           }, error => failStream(error));
@@ -785,7 +789,16 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
               markCodexWsPreludeProjection(rejection);
               resolve(rejection);
             }
-          })().catch(error => { if (terminal && !responseCommitted) reject(error); else failStream(error); });
+          })().catch(error => {
+            if (error instanceof CodexAccountRouteUnavailableError && !responseCommitted) {
+              terminal = true;
+              cleanup();
+              session.dispose();
+              try { controller?.close(); } catch { /* unused stream already closed */ }
+              reject(error);
+            } else if (terminal && !responseCommitted) reject(error);
+            else failStream(error);
+          });
           return;
         }
         const holdOpen = refusalEligible && sent && !responseCommitted;
