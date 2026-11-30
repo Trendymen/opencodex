@@ -1,7 +1,6 @@
 import { recordUpstreamProviderErrorDetail, recordUpstreamValidationDetail, type FailureDetail } from "../request-log-failure-detail";
-import { carryProxyErrorPresentation, isProxyError, isProxyQuotaExhaustion } from "../../lib/client-error-body";
+import { carryProxyError, carryProxyErrorPresentation, comboFailureEvidence, isProxyError, isProxyQuotaExhaustion } from "../../lib/client-error-body";
 import { carryPolicyCandidateRefusal } from "./policy-request-scope";
-import { comboFailureEvidence, carryProxyError, isProxyError } from "../../lib/client-error-body";
 import { KIMI_PLAINTEXT_AGENT_ERROR_CODE } from "../../fork/spawn-agent-compat";
 import { carryWorkflowRefusal } from "../workflow-refusal";
 import {

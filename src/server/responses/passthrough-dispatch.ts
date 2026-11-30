@@ -8,7 +8,7 @@ import { continuationReplayRequiredResponse, passthroughBuildErrorResponse } fro
 import { recoverAutoPausedAccount, rotatePassthroughKeyOn429 } from "./passthrough-key-rotation";
 import { createAutoPauseRefreshErrorMapper } from "./account-auto-pause-recovery";
 import { physicalSendAccounting } from "./deferred-send-reporter";
-import { adoptCodexWsStage, capturePassthroughAffinity } from "./passthrough-observations";
+import { adoptCodexWsStage, capturePassthroughAffinity, terminalAllowsRecall } from "./passthrough-observations";
 import { codexPassthroughStreamPolicy, resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
 import { codexPassthroughProviderFetch as providerFetch } from "../../fork/codex-passthrough-fetch";
 import { codexPrivateRetryBodyReader } from "../../fork/codex-passthrough-secrets";
@@ -517,14 +517,7 @@ export async function preparePassthroughExchange(
       const terminal = inspectedTerminalStatus(payload);
       if (inspectedTerminal === null && terminal !== null) {
         inspectedTerminal = terminal;
-        // The client boundary accepts a terminal by event type, even without a
-        // response object. Such a terminal must permanently decline recall.
-        if (terminal === "completed" && payload && typeof payload === "object"
-          && "response" in payload && payload.response && typeof payload.response === "object"
-          && !Array.isArray(payload.response) && "model" in payload.response) {
-          firstTerminalAllowsRecall = typeof payload.response.model === "string"
-            && payload.response.model.trim().length > 0;
-        }
+        firstTerminalAllowsRecall = terminalAllowsRecall(terminal, payload);
       }
       // Meta reports subscription usage ONLY as an in-stream event; there is no endpoint
       // to poll (003 §E probed 17 paths, all 404). Observed here rather than behind a

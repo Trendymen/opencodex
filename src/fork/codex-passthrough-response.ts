@@ -43,6 +43,22 @@ export function codexDoneTerminalLogEvent(
   return { ...event, type: `response.${type}` };
 }
 
+/** Replay retained SSE in small views so the rewrite decoder never receives one 32 MiB chunk. */
+export function replayBufferedSse(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  let offset = 0;
+  return new ReadableStream({
+    pull(controller) {
+      if (offset >= bytes.byteLength) {
+        controller.close();
+        return;
+      }
+      const end = Math.min(bytes.byteLength, offset + 64 * 1024);
+      controller.enqueue(bytes.subarray(offset, end));
+      offset = end;
+    },
+  });
+}
+
 export function relayUnmodifiedCodexSse(body: ReadableStream<Uint8Array>, upstream: AbortController,
   inspector: SseInspector, onClientGone?: (reason?: unknown) => void): ReadableStream<Uint8Array> {
   const reader = body.getReader(); let closed = false;
