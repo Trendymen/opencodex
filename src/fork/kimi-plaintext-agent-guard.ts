@@ -2,7 +2,7 @@ import { formatErrorResponse } from "../bridge";
 import { Buffer } from "node:buffer";
 import { markProxyError } from "../lib/client-error-body";
 import { TRANSLATOR_MAX_TURN_BYTES, TranslatorBudgetExceededError, type TranslatorBudget } from "../lib/translator-budget";
-import { applyReplayRefusalClientHeaders, markResponseNonReplayable } from "../lib/upstream-retry";
+import { applyTerminalRefusalClientHeaders, markResponseNonReplayable } from "../lib/upstream-retry";
 import type { FunctionCallRepairSchemas } from "../responses/function-call-compat";
 import type { RoutedNamespaceToolAliases } from "../responses/namespace-tool-compat";
 import { isBackendTaskCiphertext } from "../lib/agent-task-ciphertext";
@@ -168,7 +168,7 @@ export function createKimiPlaintextAgentGuard(options: {
       code: KIMI_PLAINTEXT_AGENT_ERROR_CODE, classified: true,
     }));
     markResponseNonReplayable(response);
-    applyReplayRefusalClientHeaders(response.headers);
+    applyTerminalRefusalClientHeaders(response.headers);
     return response;
   };
   type BufferedBlock = { block: string; deltaKey?: Identity; addedKey?: Identity };

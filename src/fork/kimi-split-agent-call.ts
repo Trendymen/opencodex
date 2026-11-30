@@ -3,7 +3,7 @@ import { stripResponsesOnlyEncryptedMarker } from "../adapters/responses-tool-sc
 import { formatErrorResponse } from "../bridge";
 import { markProxyError } from "../lib/client-error-body";
 import { TRANSLATOR_MAX_CALL_ARGUMENT_BYTES, TRANSLATOR_MAX_TURN_BYTES, TranslatorBudgetExceededError, type TranslatorBudget } from "../lib/translator-budget";
-import { applyReplayRefusalClientHeaders, markResponseNonReplayable } from "../lib/upstream-retry";
+import { applyTerminalRefusalClientHeaders, markResponseNonReplayable } from "../lib/upstream-retry";
 import { isOpenAiOperatedResponsesDestination } from "../providers/openai-tiers-destination";
 import type { FunctionCallRepairSchema, FunctionCallRepairSchemas } from "../responses/function-call-compat";
 import { replaceSseDataPayload, sseDataPayload, type SseBlockRewrite } from "../server/sse-payload-rewrite";
@@ -571,7 +571,7 @@ export function createKimiSplitAgentCallRepair(options: {
     errorResponse: () => {
       const response = markProxyError(formatErrorResponse(502, "upstream_error", FAILURE_MESSAGE, { code: KIMI_PLAINTEXT_AGENT_ERROR_CODE, classified: true }));
       markResponseNonReplayable(response);
-      applyReplayRefusalClientHeaders(response.headers);
+      applyTerminalRefusalClientHeaders(response.headers);
       return response;
     },
   };
