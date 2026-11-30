@@ -211,7 +211,7 @@ import {
 import { repairNestedExecCallsInJson } from "../../responses/nested-exec-call-repair";
 import { createInboundResponsesDebugObserver, observeClientBoundResponsesSse, persistInboundResponsesDebugSummary } from "../../fork/inbound-response-debug";
 import { resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
-import { codexRawJsonSse, relayUnmodifiedCodexSse } from "../../fork/codex-passthrough-response";
+import { codexRawJsonSse, relayUnmodifiedCodexSse, replayBufferedSse } from "../../fork/codex-passthrough-response";
 import { codexWebsocketSafety, markCodexOverloadSource } from "../../fork/codex-overload-provenance";
 import { codexPrivateCredentialSources, createCodexPrivateCredentialGuard, readCodexPrivateErrorText,
   protectCodexPrivateSse, codexPrivateProtectionFailure, CodexPrivateCredentialProtectionError, codexPrivateErrorBodyReadDeadlines } from "../../fork/codex-passthrough-secrets";
@@ -220,22 +220,6 @@ import { createKimiSplitAgentCallRepair } from "../../fork/kimi-split-agent-call
 import { isDebugEnabled } from "../../lib/debug-settings";
 
 const PLAINTEXT_V2_SSE_PREFIX_LIMIT = 4096;
-
-/** Replay retained SSE in small views so the rewrite decoder never receives one 32 MiB chunk. */
-function replayBufferedSse(bytes: Uint8Array): ReadableStream<Uint8Array> {
-  let offset = 0;
-  return new ReadableStream({
-    pull(controller) {
-      if (offset >= bytes.byteLength) {
-        controller.close();
-        return;
-      }
-      const end = Math.min(bytes.byteLength, offset + 64 * 1024);
-      controller.enqueue(bytes.subarray(offset, end));
-      offset = end;
-    },
-  });
-}
 
 const BUFFERED_CONTEXT_ERROR_CODES = new Set([
   "context_length_exceeded", "context_window_exceeded", "input_too_long",
