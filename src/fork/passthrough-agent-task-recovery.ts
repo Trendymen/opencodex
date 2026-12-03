@@ -4,7 +4,13 @@ import { isNonReplayableResponse, isTransientUpstreamStatus } from "../lib/upstr
 import { markBodyNonPersistable } from "../responses/state";
 import { parseRequest } from "../responses/parser";
 import { agentTaskRecoveryConfig, recoverEncryptedAgentTask } from "../server/responses/agent-task-recovery";
-import { hasStrictBackendEncryptedAgentTask } from "../server/responses/encrypted-payload";
+import { hasStrictBackendEncryptedAgentTask, hasUnreadableEncryptedAgentTask } from "../server/responses/encrypted-payload";
+
+export function hasUnreadableOrStrictEncryptedAgentTask(body: unknown, includeStrict: boolean): boolean {
+  const unreadable = hasUnreadableEncryptedAgentTask((body as { input?: unknown } | undefined)?.input);
+  const strict = includeStrict && hasStrictBackendEncryptedAgentTask((body as { input?: unknown } | undefined)?.input);
+  return unreadable || strict;
+}
 
 interface NativeEncryptedTaskRecoveryInput<TFailure> {
   transientRetryExhausted: boolean;
