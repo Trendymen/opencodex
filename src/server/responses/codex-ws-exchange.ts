@@ -368,8 +368,9 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
           ? { code: payload.code, message: payload.message, type: "server_error" } : undefined))
         : record(payload.response) ? payload.response.error : undefined;
       const projection = new Response(JSON.stringify({ error: refusalErrorBody(source) }), { status, headers });
+      const refusalHeaders = [payload.headers, record(source) ? source.headers : undefined];
       if (payload.retryable === false || (record(source) && source.retryable === false)
-        || (record(payload.headers) && Object.entries(payload.headers).some(([name, value]) =>
+        || refusalHeaders.some(candidate => record(candidate) && Object.entries(candidate).some(([name, value]) =>
           name.toLowerCase() === REPLAY_REFUSAL_NO_RETRY_HEADER
           && (value === false || value === REPLAY_REFUSAL_NO_RETRY_VALUE)))) {
         markResponseNonReplayable(projection);
