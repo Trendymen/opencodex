@@ -96,6 +96,7 @@ Pool 安装身份改写后的 turn metadata 将超出 U+00FF 的字符转为 JSO
 - [Responses 转译](src/server/responses/request-transport.ts)在解析上游响应时按官方规则记录 Anthropic 实际返回的已知模型，忽略客户端选择器的回显。日志观察在 forward 分支返回前注册，该分支继续按实际目的地计算订阅透传许可。
 - 启用会话跟随后，标题、摘要等[辅助请求](src/server/responses/shadow-follow-conversation.ts)按入站调用方的会话选择 Provider。主回环与辅助模型入口采用同一已认证 Relay 主体。调用方身份无法确认的桥接请求和凭据已撤销的连接走固定辅助目标。
 - [Windows 桌面路由解锁](src/codex/desktop-compatibility/routed-capacity.ts)以其他可用 Provider 的推理额度为准。只有显示数据或配额未知时，保留原生额度限制。
+- Windows [原生账号协调](src/codex/native-main-claim.ts)在打开 SQLite 文件前等待进程中已登记的重叠 ACL 操作结束，避免父目录更新覆盖文件权限。等待失败时仍按协调不可用处理。
 - 官方 Chat 空 assistant 配对、[Kimi 原生端点清理](src/adapters/openai-responses/empty-assistant.ts) 和 [V1 协作面识别](src/server/responses/code-mode-collab-surface.ts) 继续采用上游实现。Ark 的端点与空白处理、Console Go 重复输出合并、出站工具提示和 nested exec 调用修复仍有不同消费者，不能用上述分类覆盖替代。
 - 裸上游错误采用官方 [recognizedUpstreamError](src/lib/errors.ts) 分类：未知 vendor type/code 归一化为 `upstream_error` / `upstream_server_error`。Messages/count 错误采用官方固定文案并保留受支持的状态与类型，模型 API 辅助入口复用同一合同。日志沿用官方闭集投影，不持久化任意 `upstreamError`；[本地保护分类](src/usage/error-detail.ts)保留八个 private 错误码、原始上游状态及本地归因。真实 `response.failed` 的业务终态保持保真；关闭相应许可的原生 Responses 与官方 Messages 错误合同分别维护。
 - Chat Completions 和 Messages 的共享错误词表跟随官方。原生 Responses 仍保留由 Fork 本地生成的 Kimi 专用错误及禁止重放标记。启用重放重试选项时，Kimi 的确定性 JSON 拒绝仍返回 `x-should-retry: false`，Combo 转交时沿用该标记。[错误词表](src/lib/client-error-body.ts) · [Kimi 守卫](src/fork/kimi-plaintext-agent-guard.ts) · [Combo 交付](src/server/responses/core-combo-failure.ts)
