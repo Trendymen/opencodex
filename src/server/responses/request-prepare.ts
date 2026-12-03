@@ -12,6 +12,7 @@ import { bindCodexRequestHistory, CodexRecoveredInputUnavailableError } from "..
 import { codexPassthroughSourceRequired, retainCodexPassthroughTurnSource, codexPassthroughRequestSource, resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
 import { routedCodexPassthroughPermissions } from "../../fork/codex-passthrough-routing";
 import { codexAccountSoftPrecheckOptions } from "../../fork/codex-passthrough-local-errors";
+import { hasUnreadableOrStrictEncryptedAgentTask } from "../../fork/passthrough-agent-task-recovery";
 import type { HandleResponsesOptions, ResponsesRequestContext, ResponsesAdmissionState, ResponsesDispatchers } from "./core-options";
 import { addProtocolEntryReason } from "../../protocols/trace";
 import { admitsHostedAdvisor, scopedAnthropicServerTools } from "../messages-native-scope";
@@ -71,8 +72,6 @@ import {
 import { sanitizeLogMetadataString } from "../../lib/redact";
 import { markFollowedShadowRoute, rememberConversationProvider, refreshConversationProvider, resolveConversationRoutingContext, shadowCallTargetModel } from "./shadow-follow-conversation";
 import {
-  hasStrictBackendEncryptedAgentTask,
-  hasUnreadableEncryptedAgentTask,
   sanitizeEncryptedContentInPlace,
   strictBackendEncryptedAgentTaskContentPart,
   stripAgentMessageCiphertextInPlace,
@@ -424,13 +423,7 @@ export async function prepareResponsesRequest(
       onRequestBodyRead: undefined,
     });
   }
-  let routedUnreadableEncryptedAgentTask = hasUnreadableEncryptedAgentTask(
-    (body as { input?: unknown } | undefined)?.input,
-  );
-  let strictBackendEncryptedAgentTask = agentTaskRecovery !== null
-    && hasStrictBackendEncryptedAgentTask((body as { input?: unknown } | undefined)?.input);
-  let unreadableEncryptedAgentTask = routedUnreadableEncryptedAgentTask
-    || strictBackendEncryptedAgentTask;
+  let unreadableEncryptedAgentTask = hasUnreadableOrStrictEncryptedAgentTask(body, agentTaskRecovery !== null);
   const inboundClientThreadId = req.headers.get("x-codex-parent-thread-id")?.trim() || undefined;
   // The request's OWN thread, which `x-codex-parent-thread-id` is not: parallel children of one
   // parent all present the same parent id. `codexConversationIdentity` already reads this header
@@ -1250,12 +1243,7 @@ export async function prepareResponsesRequest(
     let recovered = restoreCachedEncryptedAgentTasks(
       req, (body as { input?: unknown } | undefined)?.input, config, { parentThreadId },
     ) > 0;
-    routedUnreadableEncryptedAgentTask = hasUnreadableEncryptedAgentTask(
-      (body as { input?: unknown } | undefined)?.input,
-    );
-    strictBackendEncryptedAgentTask = agentTaskRecovery !== null
-      && hasStrictBackendEncryptedAgentTask((body as { input?: unknown } | undefined)?.input);
-    unreadableEncryptedAgentTask = routedUnreadableEncryptedAgentTask || strictBackendEncryptedAgentTask;
+    unreadableEncryptedAgentTask = hasUnreadableOrStrictEncryptedAgentTask(body, agentTaskRecovery !== null);
     if (unreadableEncryptedAgentTask) try {
       const result = await recoverEncryptedAgentTaskWithResult(
         req,
@@ -1297,12 +1285,7 @@ export async function prepareResponsesRequest(
       recoveryFailureReason = undefined;
     }
     if (recovered || recoveryNoticeInjected) {
-      routedUnreadableEncryptedAgentTask = hasUnreadableEncryptedAgentTask(
-        (body as { input?: unknown } | undefined)?.input,
-      );
-      strictBackendEncryptedAgentTask = agentTaskRecovery !== null
-        && hasStrictBackendEncryptedAgentTask((body as { input?: unknown } | undefined)?.input);
-      unreadableEncryptedAgentTask = routedUnreadableEncryptedAgentTask || strictBackendEncryptedAgentTask;
+      unreadableEncryptedAgentTask = hasUnreadableOrStrictEncryptedAgentTask(body, agentTaskRecovery !== null);
       if (!unreadableEncryptedAgentTask) {
         try {
           const reparsed = parseRequest(body);
