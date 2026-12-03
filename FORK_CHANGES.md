@@ -1,7 +1,7 @@
 # Trendymen Fork 差异
 
 记录当前代码相对 [lidge-jun/opencodex](https://github.com/lidge-jun/opencodex) 已 rebase 基线的剩余能力。
-当前基线为 `v2.100.12`（`740109d34e36dbc3feba27fb30d427f240e9075d`）。CLI 与桌面包的版本源由仓库工具统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。[包版本](package.json) · [版本同步工具](scripts/release-version-sources.ts)
+当前基线为 `v2.100.13`（`981765cbae5195a7ac7dc8bdc3b2d194a964ea9b`）。CLI 与桌面包的版本源由仓库工具统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。[包版本](package.json) · [版本同步工具](scripts/release-version-sources.ts)
 
 官方文档保留上游原文。Fork 结构约束见 [structure/fork-extensions.md](structure/fork-extensions.md)，配置用法见 [Fork reference](docs-site/src/content/docs/reference/fork-extensions.md)，发布补充见 [FORK_MAINTAINERS.md](FORK_MAINTAINERS.md)。
 能力变化时原地更新本文；历史设计、执行步骤、冲突和验证流水从 Git 历史、任务材料及 Release Notes 查阅。
@@ -92,7 +92,10 @@ Pool 安装身份改写后的 turn metadata 将超出 U+00FF 的字符转为 JSO
 - Provider 设置继续支持 Fork 的 Codex 透传许可，并保留官方订阅重试与模型发现。每 Provider 的超时覆盖用于官方转译入口，原生直通仍使用全局设置。
 - Antigravity Chat/Messages direct lane、main-account hard-lock 最早 retry 提示及 Qoder keypool 预算继续采用官方实现。启用 `repairResponseToolCalls` 时，工具修复沿用官方的 namespace 规范化与未声明调用拒绝条件；显式空目录仅在原工具守卫适用的入站和目的地执行 deny-all。订阅许可只适用于原生 Responses 的最终官方目的地，不扩大到第三方或转译入站；model-scope `model_not_allowed_for_key` 403 和硬预算始终保留。模型与服务商回退采用官方 [fallback policy](src/routing/fallback-policy.ts)，订阅许可不跳过回退授权。AgentAssertion 采用官方 [认证边界](src/lib/authorization-scheme.ts)，附加断言只随调用方原有 Bearer 发往官方 Direct，Pool 替换凭据不携带该断言。
 - Claude picker 的上传拒绝与有界 linger 采用官方 [listener](src/claude/intercept/picker-listener.ts)。Fork 保留无 body 的 H1 400/503 同 socket 复用、其他上传/H2 sibling 和拒绝后重复 shutdown 的行为。
-- 官方 [生命周期重放标记](src/lib/upstream-retry.ts)、same-target retry hold、模型计划拒绝与本地账号冷却身份通过 Fork 的预算和账号 lease 两层包装保留，并继续携带实际订阅许可和本地失败身份；EOF、reader error 与取消仍释放资源。官方 `x-should-retry: false` 的原响应直返、JEV committed stream 失败解 pin 及 SSE 分片扫描优化分别保留；Fork 的日志字段和 EOF flush 继续有效。
+- 官方 [生命周期重放标记](src/lib/upstream-retry.ts)、same-target retry hold、模型计划拒绝与本地账号冷却身份通过 Fork 的预算和账号 lease 两层包装保留，并继续携带实际订阅许可和本地失败身份。EOF、读取失败与取消都会释放资源。上游在输出前已明确拒绝的 [Codex WebSocket 请求](src/server/responses/codex-ws-wire.ts)可以越过单次慢请求限制，仍受取消和重试预算约束。上游明确禁止重放时，[WebSocket 拒绝投影](src/server/responses/codex-ws-exchange.ts)保留该判定，同账号重试与 Pool 换号均以此为准。JEV committed stream 失败解 pin、SSE 分片扫描以及 Fork 的 EOF flush 保持有效。
+- [Responses 转译](src/server/responses/request-transport.ts)在解析上游响应时按官方规则记录 Anthropic 实际返回的已知模型，忽略客户端选择器的回显。日志观察在 forward 分支返回前注册，该分支继续按实际目的地计算订阅透传许可。
+- 启用会话跟随后，标题、摘要等[辅助请求](src/server/responses/shadow-follow-conversation.ts)按入站调用方的会话选择 Provider。主回环与辅助模型入口采用同一已认证 Relay 主体。调用方身份无法确认的桥接请求和凭据已撤销的连接走固定辅助目标。
+- [Windows 桌面路由解锁](src/codex/desktop-compatibility/routed-capacity.ts)以其他可用 Provider 的推理额度为准。只有显示数据或配额未知时，保留原生额度限制。
 - 官方 Chat 空 assistant 配对、[Kimi 原生端点清理](src/adapters/openai-responses/empty-assistant.ts) 和 [V1 协作面识别](src/server/responses/code-mode-collab-surface.ts) 继续采用上游实现。Ark 的端点与空白处理、Console Go 重复输出合并、出站工具提示和 nested exec 调用修复仍有不同消费者，不能用上述分类覆盖替代。
 - 裸上游错误采用官方 [recognizedUpstreamError](src/lib/errors.ts) 分类：未知 vendor type/code 归一化为 `upstream_error` / `upstream_server_error`。Messages/count 错误采用官方固定文案并保留受支持的状态与类型，模型 API 辅助入口复用同一合同。日志沿用官方闭集投影，不持久化任意 `upstreamError`；[本地保护分类](src/usage/error-detail.ts)保留八个 private 错误码、原始上游状态及本地归因。真实 `response.failed` 的业务终态保持保真；关闭相应许可的原生 Responses 与官方 Messages 错误合同分别维护。
 - Chat Completions 和 Messages 的共享错误词表跟随官方。原生 Responses 仍保留由 Fork 本地生成的 Kimi 专用错误及禁止重放标记。启用重放重试选项时，Kimi 的确定性 JSON 拒绝仍返回 `x-should-retry: false`，Combo 转交时沿用该标记。[错误词表](src/lib/client-error-body.ts) · [Kimi 守卫](src/fork/kimi-plaintext-agent-guard.ts) · [Combo 交付](src/server/responses/core-combo-failure.ts)
