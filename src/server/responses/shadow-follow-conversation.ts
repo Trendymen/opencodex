@@ -1,6 +1,9 @@
-import { codexConversationIdentity } from "../../codex/lineage";
+import { codexConversationIdentity, codexLineageScopeKey } from "../../codex/lineage";
 import type { RouteResult } from "../../router";
 import type { OcxConfig } from "../../types";
+import { isContextPrincipalCurrent, resolveContextPrincipal } from "../auth-cors";
+import { advisorPlanRootConfig } from "./advisor-plan-slot";
+import type { HandleResponsesOptions } from "./core-options";
 import { resolveChosenTarget } from "./shadow-target-availability";
 
 /**
@@ -33,15 +36,72 @@ export const SHADOW_FOLLOW_CONVERSATION_ROUTE_REASON = "shadow-follow-conversati
  * on record falls back to the session's latest turn. A parent-only request (no `thread-id`)
  * belongs to its parent's thread.
  */
-const providerByConversation = new Map<string, { providerName: string; owner: Headers }>();
+export type ShadowFollowConversationScope = Readonly<{ key: string | null; principal?: string }>;
 
-function recordKeys(headers: Headers): { thread: string; session: string } | undefined {
-  const identity = codexConversationIdentity(headers);
-  if (!identity) return undefined;
-  return { thread: `thread:${identity.conversationKey}\0${identity.recordThreadId}`, session: `session:${identity.conversationKey}` };
+type RequestBinding = {
+  scope: ShadowFollowConversationScope;
+  owner: object;
+  config?: OcxConfig;
+  replayPrincipal?: HandleResponsesOptions["replayPrincipal"];
+};
+
+const localScope: ShadowFollowConversationScope = Object.freeze({ key: "local" });
+const disabledScope: ShadowFollowConversationScope = Object.freeze({ key: null });
+const disabledBinding: RequestBinding = { scope: disabledScope, owner: {} };
+const requestBindings = new WeakMap<Headers, RequestBinding>();
+const providerByConversation = new Map<string, { providerName: string; owner: object }>();
+
+export function bindShadowFollowConversation(config: OcxConfig, req: Request, options: HandleResponsesOptions): void {
+  if (!followTargets(config)) {
+    requestBindings.set(req.headers, disabledBinding);
+    return;
+  }
+  const liveConfig = advisorPlanRootConfig(config);
+  let scope = options.shadowFollowConversationScope;
+  if (!scope) {
+    const principal = options.replayPrincipal
+      ? options.replayPrincipal.clientPrincipalId
+      : resolveContextPrincipal(req, liveConfig, options.admission);
+    if (principal) {
+      scope = Object.freeze({ key: `principal:${principal}`, principal });
+    } else if (options.replayPrincipal || (options.admission && options.admission.kind !== "loopback")) {
+      scope = disabledScope;
+    } else if (options.admission?.kind === "loopback") {
+      if (req.headers.has("x-opencodex-api-key") || req.headers.has("x-api-key")) {
+        scope = disabledScope;
+      } else {
+        const caller = codexLineageScopeKey(req.headers);
+        scope = caller === "local" ? localScope : Object.freeze({ key: caller });
+      }
+    } else {
+      scope = localScope;
+    }
+    options.shadowFollowConversationScope = scope;
+  }
+  requestBindings.set(req.headers, { scope, owner: {}, config: liveConfig, replayPrincipal: options.replayPrincipal });
 }
 
-function setRecord(key: string, providerName: string, owner: Headers): void {
+function requestBinding(headers: Headers): RequestBinding {
+  let binding = requestBindings.get(headers);
+  if (!binding) {
+    binding = { scope: localScope, owner: {} };
+    requestBindings.set(headers, binding);
+  }
+  return binding;
+}
+
+function recordKeys(headers: Headers): { thread: string; session: string } | undefined {
+  const binding = requestBinding(headers);
+  const { key, principal } = binding.scope;
+  if (key === null || (principal && (!binding.config || !isContextPrincipalCurrent(principal, binding.config)
+    || (binding.replayPrincipal && binding.replayPrincipal.clientPrincipalId !== principal)))) return undefined;
+  const identity = codexConversationIdentity(headers);
+  if (!identity) return undefined;
+  return { thread: `thread:${key}\0${identity.conversationKey}\0${identity.recordThreadId}`,
+    session: `session:${key}\0${identity.conversationKey}` };
+}
+
+function setRecord(key: string, providerName: string, owner: object): void {
   // Re-inserting moves the key to the end, so eviction drops the least recently used record.
   providerByConversation.delete(key);
   providerByConversation.set(key, { providerName, owner });
@@ -62,8 +122,9 @@ export function rememberConversationProvider(config: OcxConfig, headers: Headers
   if (!followTargets(config)) return;
   const keys = recordKeys(headers);
   if (!keys) return;
-  setRecord(keys.session, providerName, headers);
-  setRecord(keys.thread, providerName, headers);
+  const { owner } = requestBinding(headers);
+  setRecord(keys.session, providerName, owner);
+  setRecord(keys.thread, providerName, owner);
 }
 
 /**
@@ -76,8 +137,9 @@ export function refreshConversationProvider(config: OcxConfig, headers: Headers,
   if (cancelled || !followTargets(config)) return;
   const keys = recordKeys(headers);
   if (!keys) return;
+  const { owner } = requestBinding(headers);
   for (const key of [keys.session, keys.thread]) {
-    if (providerByConversation.get(key)?.owner === headers) setRecord(key, providerName, headers);
+    if (providerByConversation.get(key)?.owner === owner) setRecord(key, providerName, owner);
   }
 }
 

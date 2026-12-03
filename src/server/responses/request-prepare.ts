@@ -68,7 +68,7 @@ import {
   shouldInterceptShadowCall,
 } from "../../lib/shadow-call";
 import { sanitizeLogMetadataString } from "../../lib/redact";
-import { markFollowedShadowRoute, rememberConversationProvider, refreshConversationProvider, shadowCallTargetModel } from "./shadow-follow-conversation";
+import { bindShadowFollowConversation, markFollowedShadowRoute, rememberConversationProvider, refreshConversationProvider, shadowCallTargetModel } from "./shadow-follow-conversation";
 import {
   sanitizeEncryptedContentInPlace,
   strictBackendEncryptedAgentTaskContentPart,
@@ -362,6 +362,7 @@ export async function prepareResponsesRequest(
   // per-turn provenance; WS frames must not inherit the handshake's classification.
   const threadSpawn = isThreadSpawnRequest(req.headers);
   const preserveShadowModel = shadowCallPreservesSelectedModel(body, req.headers, options.inboundTransport);
+  bindShadowFollowConversation(config, req, options);
   const shadowTargetModel = shadowCallTargetModel(config, req.headers, modelId => previewRouteModel(config, modelId));
   if (!concreteSelection && !options.compactionRoutingOverride && !options.internalDecisionCall && !preserveShadowModel && !memoryModelApplies && body && typeof body === "object" && !Array.isArray(body)) {
     const shadowIntercept = config.shadowCallIntercept;
