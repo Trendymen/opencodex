@@ -1,5 +1,6 @@
 import { completeIncrementalFrame, recordIncrementalDispatch, type IncrementalPlan } from "./codex-ws-incremental";
 import { responsesCompletionError } from "../../lib/errors";
+import { markResponseNonReplayable, REPLAY_REFUSAL_NO_RETRY_HEADER, REPLAY_REFUSAL_NO_RETRY_VALUE } from "../../lib/upstream-retry";
 import { isStructuredCodexOverload, markCodexWebsocketSafety, safeCodexOverloadMetadata } from "../../fork/codex-overload-provenance";
 import { NativeSteeringError } from "./native-steering";
 import { NativeContinuationRefusalError } from "./native-continuation-refusal";
@@ -327,11 +328,9 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
     };
 
     /**
-     * Settle an authoritative pre-output refusal (#6969) as the gateway status the upstream stated,
-     * without the non-replayable marker: nothing but empty lifecycle frames was relayed, and the
-     * upstream ended that response itself. The caller's transient ladder and pool move may send the
-     * turn again; if neither does, the registered restore hands the client the original stream,
-     * which is already complete on `stream`.
+     * Settle an authoritative pre-output refusal (#6969) as the gateway status the upstream stated.
+     * A refusal that forbids replay stops the transient ladder and pool move. Otherwise those paths
+     * may retry; if neither does, the registered restore returns the original stream.
      */
     const resolveRefusal = (status: number, payload: Record<string, unknown>, headers: Headers, prelude: Headers) => {
       responseCommitted = true;
@@ -342,6 +341,13 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         ? payload.error
         : record(payload.response) ? payload.response.error : undefined;
       const projection = new Response(JSON.stringify({ error: refusalErrorBody(source) }), { status, headers });
+      if (payload.retryable === false || (record(source) && source.retryable === false)
+        || (record(payload.headers) && Object.entries(payload.headers).some(([name, value]) =>
+          name.toLowerCase() === REPLAY_REFUSAL_NO_RETRY_HEADER
+          && (value === false || value === REPLAY_REFUSAL_NO_RETRY_VALUE)))) {
+        markResponseNonReplayable(projection);
+        if (overloadSafety) overloadSafety.unsafe = true;
+      }
       markCodexWsPreludeProjection(projection);
       markCodexWsStage(projection, stage);
       const observed = Boolean(metadata && onQuota);
