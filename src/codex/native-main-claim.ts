@@ -2,6 +2,7 @@ import { join } from "node:path";
 
 import { Database } from "bun:sqlite";
 
+import { withWindowsSecretAclSettled } from "../lib/windows-secret-acl";
 import {
   assertStableLockFile,
   hardenStableLockFile,
@@ -87,7 +88,9 @@ async function openClaimDatabase(
   let file: StableLockFile | undefined;
   let database: Database | undefined;
   try {
-    file = openStableLockFile(path, platform);
+    file = platform === "win32"
+      ? await withWindowsSecretAclSettled(path, () => openStableLockFile(path, platform))
+      : openStableLockFile(path, platform);
     const identity = `${file.dev}:${file.ino}`;
     if (hardenedIdentities.get(path) !== identity) {
       // The resolved platform is threaded into the DEFAULT hardener, not left to
