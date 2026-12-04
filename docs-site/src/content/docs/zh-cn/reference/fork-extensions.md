@@ -31,6 +31,8 @@ description: 相对已 rebase 上游版本的兼容与维护差异。
 
 `install:local` 在打包前修补 GUI 产物 CSS，让状态读屏辅助文字保持在日志表格的滚动区域内。GUI 源码保持原样，单独构建 GUI 不包含这项补丁。
 
+Debian 包管理的 Child 需要升级到 Home 的 `ben.N` 版本时，请向维护者取得匹配的 Debian 包，或从对应 Tag 构建，再在 Child 上通过包管理器安装。Fork 发布默认只提供源码归档。
+
 Fork 提供磁盘诊断、独立文本样本开关和 `install:local` 离线 staging。包事务成功后的失败不会自动回滚包；服务或 readiness 失败不会自动恢复 Volta 登记。`ben.N` 先比较上游主版本，再比较 Fork 修订；同主版本 stable 不覆盖 Fork，已发布 Tag 保持不变。
 
 开发和发布候选统一使用 `dev`。已发布版本由不可变 Fork Tag 和正式 GitHub Release 确定；发布前使用官方 workflow 对精确 dev 提交执行完整 `workflow_dispatch` 检查，不再依赖 main push CI。
