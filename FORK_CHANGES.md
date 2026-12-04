@@ -1,7 +1,7 @@
 # Trendymen Fork 差异
 
 记录当前代码相对 [lidge-jun/opencodex](https://github.com/lidge-jun/opencodex) 已 rebase 基线的剩余能力。
-当前基线为 `v2.100.13`（`981765cbae5195a7ac7dc8bdc3b2d194a964ea9b`）。CLI 与桌面包的版本源由仓库工具统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。[包版本](package.json) · [版本同步工具](scripts/release-version-sources.ts)
+当前基线为 `v2.100.14`（`49a023147efc7a58db578770239fec80a313bdd8`）。CLI 与桌面包的版本源由仓库工具统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。[包版本](package.json) · [版本同步工具](scripts/release-version-sources.ts)
 
 官方文档保留上游原文。Fork 结构约束见 [structure/fork-extensions.md](structure/fork-extensions.md)，配置用法见 [Fork reference](docs-site/src/content/docs/reference/fork-extensions.md)，发布补充见 [FORK_MAINTAINERS.md](FORK_MAINTAINERS.md)。
 能力变化时原地更新本文；历史设计、执行步骤、冲突和验证流水从 Git 历史、任务材料及 Release Notes 查阅。
@@ -46,6 +46,7 @@ Pool 安装身份改写后的 turn metadata 将超出 U+00FF 的字符转为 JSO
 
 ## 诊断与维护
 
+- Remote Link 为 Debian 管理的 Child 更新到 Home 的 `ben.N` 版本时，提示用户取得或构建匹配的 Debian 包，再用 Child 的包管理器安装。[更新提示](src/link/child-ops-runners.ts)
 - `install:local` 在构建后、打包前给主界面与 classic 的产物 CSS 添加日志表格定位规则，避免状态读屏辅助文字撑出页面空白；暂存安装和最终安装均检查补丁。入口：[本地安装脚本](scripts/install-local.ts)。日志页源码保持官方定位方式，单独构建 GUI 不包含补丁。临时探针覆盖幂等与暂存拒绝路径，实际产物已在 Chrome 检查桌面、窄屏和末行可达性；尚无持久专项回归或真实全局安装验收。
 - Combo 页由官方[工作区样式](gui/src/styles-combos-workspace.css)处理滚动。展开建议后仍可滚动到编辑区底部和保存按钮，覆盖这一路径的[官方测试](gui/tests/combos-workspace-scroll.test.ts)随上游引入，本地安装移除了重复的 Combo 样式补丁。西班牙语界面补齐 Fork 的订阅开关、日志和调试文案。
 - 可选 `forkModelApiListener` 默认关闭。回环主服务可保留独立管理端口并在 `0.0.0.0:10100` 提供原生模型数据面；非回环主服务必须使用 `10100`，不再创建辅助入口。辅助入口拒绝管理、GUI、session、配对、health/readiness 与 Remote Workspace；凭据、scope、用量和能力开关沿用原生规则。保存拓扑只影响下次启动，CLI 用同进程证明显示真实绑定和待重启状态；无证明显示未验证。配置与边界见 [Fork configuration](docs-site/src/content/docs/reference/configuration/fork-extensions.md#model-api-listener)。实现：[topology](src/fork/model-api-listener-config.ts)、[listener](src/fork/model-api-listener.ts)、[status](src/fork/model-api-listener-status.ts)。本地检查不代表已部署或外部设备连通。
