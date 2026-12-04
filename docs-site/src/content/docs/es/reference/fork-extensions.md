@@ -35,6 +35,8 @@ La recuperación de tareas cifradas añade el tratamiento estricto de envolturas
 
 `install:local` modifica el CSS compilado de la GUI antes de empaquetarlo para mantener el texto de estado de los lectores de pantalla dentro del área de desplazamiento de la tabla de registros. El código fuente de la GUI se conserva; una compilación de la GUI por separado no incluye este parche.
 
+Si un Child gestionado por Debian debe actualizarse a la versión `ben.N` del Home, pide al responsable de mantenimiento un paquete Debian de esa versión o compílalo desde el tag correspondiente. Instala el paquete local en el Child con su gestor de paquetes. Las publicaciones del Fork ofrecen archivos de código fuente por defecto.
+
 El Fork ofrece diagnósticos en disco, controles independientes para muestras de texto y preparación sin conexión con `install:local`. Una vez que la transacción del paquete termina correctamente, un fallo posterior no revierte automáticamente el paquete; un fallo del servicio o de disponibilidad no restaura automáticamente el registro de Volta. Las versiones `ben.N` comparan primero la versión principal del proyecto original y después la revisión del Fork; una versión estable de la misma versión principal no sobrescribe el Fork. Los tags publicados son inmutables.
 
 El desarrollo y los candidatos de publicación usan `dev`. Una compilación publicada se identifica por su tag inmutable del Fork y su GitHub Release formal. La validación de publicación usa la ejecución completa `workflow_dispatch` del flujo original sobre el commit exacto de `dev`; no depende de una ejecución por push a `main`.
