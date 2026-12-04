@@ -92,6 +92,7 @@
 
 ## 安装与维护边界
 
+- `src/link/child-ops-runners.ts` 为 Debian 管理的 Child 保留 `owner-action / deb-managed`。Home 使用 `ben.N` 时，结果提示用户取得或构建匹配版本的 Debian 包，再在 Child 上通过包管理器安装。官方 stable 和 preview 继续使用上游的资产提示。
 - CI 的 job、条件、分片、worker 和运行预算跟随官方 `.github/workflows/ci.yml` 与 `scripts/ci/run-bun-test-batches.sh`；Fork 的 `scripts/prepare-fork-official-base.ts` 从包版本推导官方基线，核对固定上游正式 Release、Tag raw/peeled 和候选历史。开发与发布候选统一在 dev，不依赖 main、sync 或 upstream-release。候选触发与精确 SHA 验收见[同步政策](../FORK_SYNC_AUTOMATION.md)。
 - 官方 Tag 的精确 raw/peeled 查询在隔离 Git 配置中执行，固定官方 URL；Windows 参数约束及返回行的精确匹配见[同步政策](../FORK_SYNC_AUTOMATION.md)。本地 raw 对象的类型、OID 与 peeled commit 全部匹配时复用，不要求已存在同名 Tag 引用；确证对象缺失才回到独立临时仓库的一层历史抓取。异常或同名 Tag 冲突直接拒绝。候选祖先证明在 checkout 中完成：固定 HEAD 后，浅克隆先从 origin 对该完整 SHA 加深 64 层，再运行同一祖先检查；仍缺少对象或无法证明且仓库仍浅时，才补齐完整历史。Git fatal、抓取失败及完整历史中的非祖先继续拒绝；已有当版 Fork Tag 的专门完整补取规则保持。准备过程不改分支、现有 Tag 或 FETCH_HEAD，不把临时验证仓库的浅边界写入 checkout。
 - `scripts/install-local.ts`、`scripts/install-local-vendor.ts`、`scripts/install-local-volta.ts` 严格核对官方 `runNpm` 参数并保留唯一 stage 的 `--prefix`，使用已准备的 tarball 离线安装；回调返回 stage 成功前校验包身份、字体、日志滚动 CSS 补丁和 CLI，失败保留旧 live 并尝试清理 stage，清理失败时保留并记录，根 manifest 保持冻结。官方事务完成后依次静态校验 live 身份和 GUI 补丁、同步并验证 Volta、检查 launcher/CLI，再按条件处理服务、debug 和 readiness；这些后续步骤失败不自动回滚包。Volta 元数据同步自身失败时仍使用 `restoreBeforeImages` 和 journal 做内部补偿，不提供面向后续服务或 readiness 失败的登记回滚句柄。

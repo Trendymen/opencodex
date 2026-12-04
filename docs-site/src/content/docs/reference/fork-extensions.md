@@ -31,6 +31,8 @@ Encrypted task recovery adds strict backend-envelope handling, one bounded nativ
 
 `install:local` patches the built GUI CSS so status text for screen readers stays within the logs table's scroll area. The patch is applied before packaging; the GUI source remains unchanged. A plain GUI build does not include this patch.
 
+If a Debian-managed Child needs to match a `ben.N` Home, get a Debian package for that exact version from your maintainer or build it from the matching tag. Install the local package on the Child through its package manager. Fork releases publish source archives by default.
+
 The Fork provides disk diagnostics, independent text-sample controls, and offline staging for `install:local`. Once the package transaction succeeds, a later failure does not automatically roll back the package; a service or readiness failure does not automatically restore the Volta registration. `ben.N` versions compare the upstream core first and the Fork revision second; a stable release of the same core does not overwrite the Fork. Published tags remain immutable.
 
 Development and release candidates use `dev`. A published build is identified by its immutable Fork tag and formal GitHub Release. Release validation uses the upstream workflow's complete `workflow_dispatch` run on the exact `dev` commit; it does not depend on a `main` push run.
