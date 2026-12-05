@@ -15,15 +15,32 @@ export function parseOrchestratedChildArgs(argv, env) {
   if (typeof resultCapability !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(resultCapability)) return { ok: false };
   const values = new Map();
   const allowed = new Set(["--version", "--orchestrated-expect", "--orchestrated-result", "--not-after"]);
+  let allowDowngrade = false;
   for (let i = 0; i < argv.length; i++) {
-    const flag = argv[i], value = argv[++i];
+    const flag = argv[i];
+    if (flag === "--allow-downgrade") {
+      if (allowDowngrade) return { ok: false };
+      allowDowngrade = true;
+      continue;
+    }
+    const value = argv[++i];
     if (!allowed.has(flag) || values.has(flag) || !value || value.startsWith("-")) return { ok: false };
     values.set(flag, value);
   }
   const version = values.get("--version"), expect = values.get("--orchestrated-expect"), resultPath = values.get("--orchestrated-result"), deadline = values.get("--not-after");
   if (!version || !strictSemver(version) || !expect || !resultPath || (deadline !== undefined
     && (!/^\d+$/.test(deadline) || !Number.isSafeInteger(Number(deadline)) || Number(deadline) <= 0))) return { ok: false };
-  return { ok: true, version, expect, resultPath, resultCapability, ...(deadline === undefined ? {} : { notAfter: Number(deadline) }) };
+  let admittedDowngrade = false;
+  if (allowDowngrade) {
+    const match = CORE.exec(version);
+    const [major, minor, patch] = match.slice(1, 4).map(BigInt);
+    // Keep this floor aligned with ORCHESTRATED_DOWNGRADE_FLOOR in orchestrated-plan.ts.
+    admittedDowngrade = major > 2n || (major === 2n && (minor > 97n
+      || (minor === 97n && (patch > 0n || match[4] === undefined))));
+  }
+  return { ok: true, version, expect, resultPath, resultCapability,
+    ...(admittedDowngrade ? { allowDowngrade: true } : {}),
+    ...(deadline === undefined ? {} : { notAfter: Number(deadline) }) };
 }
 
 function strictSemver(value) {

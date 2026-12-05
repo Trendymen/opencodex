@@ -177,7 +177,8 @@ export async function applyOrchestratedBun(plan: Plan, request: Request, deps: B
     const expect = encodeOrchestratedExpect({ home: deps.home, cliRoot: plan.cliPath, servingRoot: live?.servingRoot ?? null,
       runtimePid: live?.runtime.pid ?? null, planToken: plan.planToken });
     const args = ["update", "--version", plan.targetVersion, "--orchestrated-expect", expect, "--orchestrated-result", channel.resultPath,
-      ...(request.notAfter === undefined ? [] : ["--not-after", String(request.notAfter)])];
+      ...(request.notAfter === undefined ? [] : ["--not-after", String(request.notAfter)]),
+      ...(request.allowDowngrade === true && request.version === plan.targetVersion ? ["--allow-downgrade"] : [])];
     const child = deps.spawn(process.execPath, selfLaunchArgv(args), { env: { ...process.env, OCX_UPDATE_ORCHESTRATED_CHILD: "1", OCX_UPDATE_RESULT_CAPABILITY: channel.capability }, stdio: ["ignore", 2, 2] });
     childStarted = true; childEverStarted = true;
     const waited = await waitForOrchestratedChild(child, { overrunMs: (request.notAfter ?? started) + plan.mutationBoundMs - deps.now() });

@@ -366,7 +366,7 @@ async function runPackageManagerSelfUpdate(manager, child) {
     console.error("opencodex: could not resolve the registry version for this fork build; aborting before stopping the proxy.");
     process.exit(1);
   }
-  if (forkDecision === "older") {
+  if (forkDecision === "older" && !child?.allowDowngrade) {
     console.error(`opencodex: registry target v${latest} is older than this fork build; refusing to downgrade this fork build.`);
     process.exit(1);
   }
