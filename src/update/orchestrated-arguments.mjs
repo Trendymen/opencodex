@@ -28,11 +28,11 @@ export function parseOrchestratedChildArgs(argv, env) {
     values.set(flag, value);
   }
   const version = values.get("--version"), expect = values.get("--orchestrated-expect"), resultPath = values.get("--orchestrated-result"), deadline = values.get("--not-after");
-  if (!version || !strictSemver(version) || !expect || !resultPath || (deadline !== undefined
+  const match = version ? strictSemver(version) : null;
+  if (!match || !expect || !resultPath || (deadline !== undefined
     && (!/^\d+$/.test(deadline) || !Number.isSafeInteger(Number(deadline)) || Number(deadline) <= 0))) return { ok: false };
   let admittedDowngrade = false;
   if (allowDowngrade) {
-    const match = CORE.exec(version);
     const [major, minor, patch] = match.slice(1, 4).map(BigInt);
     // Keep this floor aligned with ORCHESTRATED_DOWNGRADE_FLOOR in orchestrated-plan.ts.
     admittedDowngrade = major > 2n || (major === 2n && (minor > 97n
@@ -44,10 +44,10 @@ export function parseOrchestratedChildArgs(argv, env) {
 }
 
 function strictSemver(value) {
-  if (value.length > 128) return false;
+  if (value.length > 128) return null;
   const match = CORE.exec(value);
-  return Boolean(match && (match[4] === undefined || match[4].split(".").every(part =>
-    part.length > 0 && /^[0-9A-Za-z-]+$/.test(part) && (!/^\d+$/.test(part) || /^(0|[1-9]\d*)$/.test(part)))));
+  return match && (match[4] === undefined || match[4].split(".").every(part =>
+    part.length > 0 && /^[0-9A-Za-z-]+$/.test(part) && (!/^\d+$/.test(part) || /^(0|[1-9]\d*)$/.test(part)))) ? match : null;
 }
 
 /** Parse only the public orchestrated grammar; callers map an invalid result to exit 64. */
