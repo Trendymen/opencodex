@@ -544,10 +544,12 @@ async function runUpdateWithSession(child: Extract<OrchestratedChildArgs, { ok: 
   }
   if (forkDecision === "unresolved") {
     console.error("⚠️  Could not resolve the registry version for this fork build; aborting before stopping the proxy.");
+    if (child) { process.exitCode = 1; return; }
     process.exit(1);
   }
   if (forkDecision === "older" && !child?.allowDowngrade) {
     console.error(`⚠️  Registry target v${latest} is older than this fork build; refusing to downgrade this fork build.`);
+    if (child) { process.exitCode = 1; return; }
     process.exit(1);
   }
 
