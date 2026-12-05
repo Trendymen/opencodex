@@ -1,7 +1,7 @@
 # Trendymen Fork 差异
 
 记录当前代码相对 [lidge-jun/opencodex](https://github.com/lidge-jun/opencodex) 已 rebase 基线的剩余能力。
-当前基线为 `v2.100.14`（`49a023147efc7a58db578770239fec80a313bdd8`）。CLI 与桌面包的版本源由仓库工具统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。[包版本](package.json) · [版本同步工具](scripts/release-version-sources.ts)
+当前基线为 `v2.100.15`（`110235d470cfa7e946154d7214006090ba67a77f`）。CLI 与桌面包的版本源由仓库工具统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。[包版本](package.json) · [版本同步工具](scripts/release-version-sources.ts)
 
 官方文档保留上游原文。Fork 结构约束见 [structure/fork-extensions.md](structure/fork-extensions.md)，配置用法见 [Fork reference](docs-site/src/content/docs/reference/fork-extensions.md)，发布补充见 [FORK_MAINTAINERS.md](FORK_MAINTAINERS.md)。
 能力变化时原地更新本文；历史设计、执行步骤、冲突和验证流水从 Git 历史、任务材料及 Release Notes 查阅。
@@ -59,7 +59,7 @@ Pool 安装身份改写后的 turn metadata 将超出 U+00FF 的字符转为 JSO
 - `install:local` 校验官方 stage 参数后，将准备好的 tarball 离线安装到唯一 stage，并在 stage 成功前校验包身份、字体和 CLI；stage 校验失败保留旧 live 并尝试清理 stage，清理失败时保留并记录。官方 swap 与交换后静态校验成功后立即返回 `done`；随后校验 live 身份和字体、同步并验证 Volta、检查 launcher/CLI，再按条件处理服务、debug 和 readiness。Volta 元数据同步自身失败时仍执行内部补偿。事务失败且要求重启时，只有 `recoveryUnsafe` 不为 `true`，且阶段为 `stage`、`verify`、`authorize`、`swap-backup` 之一或报告 `rolledBack: true`，才可尝试恢复原运行状态；其他事务失败不自动重启。包事务成功后的失败不会自动回滚包；服务或 readiness 失败不会自动恢复 Volta 登记，须核查实际状态。macOS 手动安装默认开启有界 Provider debug，字体栈补丁保留。入口：[installer](scripts/install-local.ts)、[transaction](src/update/transactional-install.mjs)。
 - 安装事务保留官方 `mayReplacePackage` 同步授权和 live→backup 重试检查；仅对旧 `.ocx-transaction.json` 增加只读 `lstat` 检查。已有条目或非 `ENOENT` 检查错误使新事务返回 `pending-existing` / `recoveryUnsafe: true`，启动恢复返回 `failed`；启动器仅警告并继续启动。旧 marker 不自动恢复或删除，处理前须人工核查事务、包与备份；检查后才出现 marker 的竞态仍在。详见[安装合同](structure/fork-extensions.md#安装与维护边界)。
 - 安装树内容验证采用官方实现，支持官方允许的软链接布局；该验证不证明链接目标物理位于包目录内。Fork 原有目录对象身份、pending 事务所有权、专用 marker 写入和延迟提交保护已撤回，不声称官方合同覆盖这些保护。
-- `X.Y.Z-ben.N` 更新保持同基线修订单调，稳定版同基线不覆盖 Fork，Tag 不可变。入口：[version policy](src/fork/version-policy.mjs)。同步和发布按 [现行政策](FORK_SYNC_AUTOMATION.md) 执行。
+- `X.Y.Z-ben.N` 的常规更新按版本和修订号递增。同一官方基线的稳定版不会覆盖 Fork。通过 `--version` 和 `--allow-downgrade` 明确选择较低版本时，更新子进程接受计划确认的目标和降级许可，最低版本为 `2.97.0`。入口见[版本判断](src/fork/version-policy.mjs)和[子进程参数](src/update/orchestrated-arguments.mjs)。Tag 不可变，详见[同步和发布规则](FORK_SYNC_AUTOMATION.md)。
 - gates 的[历史对象准备器](.github/scripts/fork-prepare-release-history.cjs)只为缺失的官方旧发布对象核对固定 Tag 与 SHA 并导入对象，保持 checkout、refs 和 `FETCH_HEAD`；查询本地对象时禁用 promisor 隐式补取，Git 不支持该约束时拒绝继续。准备对象不授予发布资格。[发布证据策略](.github/scripts/release-evidence-policy.json)单独登记当前 Fork 执行输入的精确指纹，保留官方历史策略记录；只有精确匹配的输入组合可使用对应记录。
 - Ubuntu 测试 job 的 checkout 预取 64 层；官方基线准备始终核对固定上游的正式 Release 和精确 Tag raw/peeled 身份。祖先检查未通过时，固定 HEAD 的浅历史先加深 64 层并重查，不足时保留完整补取；Git fatal、抓取失败和真实非祖先继续拒绝。本地 raw 对象的类型、OID 与 peeled commit 完全匹配时即可复用，不要求预存同名 Tag 引用；真正缺失才从临时仓库抓取一层官方历史。已有 Tag 冲突、HEAD 漂移、凭据隔离与 CAS 约束保持，不增加 CI 预算。
 - 开发与发布候选统一在 `dev`，CI 的事件、job、条件、分片和预算跟随官方。Fork 的[来源准备](scripts/prepare-fork-official-base.ts)始终核对固定官方仓库的正式 Release、精确发布 SHA、Tag 类型及 raw/peeled 身份，并证明官方基线为固定候选 HEAD 的祖先；不依赖 main 或 upstream-release。浅克隆按固定 HEAD 补取历史，查询 fatal、抓取失败、HEAD 漂移或本地同名 Tag 不符均拒绝继续。Git 子进程排除 API token、仓库及对象库覆盖，禁用 replace/graft；Actions 只向固定官方 API 发送只读短期 token，本地缺省不带 token，错误只保留状态或固定阶段。候选以精确 lease 推至 dev 后执行 `workflow_dispatch lane=all`，核对同一完整 SHA 的 aggregate ci 和实际 checkout，不再要求 main push CI。本地不再自动跑整体测试，CI 失败后只定向验证报错项及直接相关回归。dev 与两个不可变 Tag 的原子发布及幂等恢复见[现行政策](FORK_SYNC_AUTOMATION.md)。
