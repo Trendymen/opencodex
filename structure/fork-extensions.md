@@ -102,5 +102,5 @@
 - 启动恢复和新事务开始前仅用 `lstat` 检查旧 `.ocx-transaction.json`：已有任意条目或非 `ENOENT` 检查错误时，分别返回 `failed` 或 `pending-existing` / `recoveryUnsafe: true`；不读取、写入或删除该 marker，也不探测 PID。启动器对 `failed` 只警告并继续启动；旧 pending 不自动恢复或删除，处理前须人工核查事务、包与备份。检查后新建 marker 仍有竞态。
 - `install:local` 在 GUI 构建后、tarball 打包前修补字体，并向主界面与 classic 中包含日志表格样式的产物 CSS 追加 `.logs-table-wrap{position:relative}`。滚动补丁幂等，缺少目标样式时拒绝安装；GUI 源码保持原样，单独构建 GUI 和普通自更新不运行这项补丁。
 - macOS `install:local` 补写 `OCX_DEBUG=1` / `OCX_PROVIDER_TEXT_DEBUG=1`，运行安装命令须当前用户明确授权。普通自更新保留官方同步/异步事务路径及 Windows 安装进程树退出屏障。
-- `src/fork/version-policy.mjs` 维护 `ben.N` 单调版本。更新、通知和 launcher 使用同一规则；Tag/Release 见 [Fork 维护补充](../FORK_MAINTAINERS.md) 和同步政策。
+- `src/fork/version-policy.mjs` 为常规更新和版本通知保留 `ben.N` 的版本顺序。同一官方基线的稳定版不会覆盖 Fork。通过 `--version` 和 `--allow-downgrade` 明确选择较低版本时，npm、pnpm 和 Bun 的更新子进程沿用父进程确认的固定目标和降级许可。官方最低版本、计划令牌、所有权、期限和安装校验继续生效。Tag 和 Release 规则见 [Fork 维护补充](../FORK_MAINTAINERS.md)。
 - 原生 Windows 恢复、PID reuse、断电和父目录替换竞态仍需实际环境验证；`src/usage/telemetry-contract.ts` 的恢复类型、GUI 标签及 `src/web-search/passthrough-bridge.ts` 的诊断观察保留各自合同。
