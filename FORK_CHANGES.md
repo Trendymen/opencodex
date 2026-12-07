@@ -1,7 +1,7 @@
 # Trendymen Fork 差异
 
 记录当前代码相对 [lidge-jun/opencodex](https://github.com/lidge-jun/opencodex) 已 rebase 基线的剩余能力。
-当前基线为 `v2.100.15`（`110235d470cfa7e946154d7214006090ba67a77f`）。CLI 与桌面包的版本源由仓库工具统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。[包版本](package.json) · [版本同步工具](scripts/release-version-sources.ts)
+当前基线为 `v2.100.16`（`a0a3a59d7c62070f1eb87e09d3fac211bce18e78`）。CLI 与桌面包的版本源由仓库工具统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。[包版本](package.json) · [版本同步工具](scripts/release-version-sources.ts)
 
 官方文档保留上游原文。Fork 结构约束见 [structure/fork-extensions.md](structure/fork-extensions.md)，配置用法见 [Fork reference](docs-site/src/content/docs/reference/fork-extensions.md)，发布补充见 [FORK_MAINTAINERS.md](FORK_MAINTAINERS.md)。
 能力变化时原地更新本文；历史设计、执行步骤、冲突和验证流水从 Git 历史、任务材料及 Release Notes 查阅。
@@ -80,7 +80,7 @@ Pool 安装身份改写后的 turn metadata 将超出 U+00FF 的字符转为 JSO
 - AGY 当前 profile 收窄推理档位时，直接应用模型设置或只改上下文仍保留已保存的默认推理档位。修改推理开关、档位或默认值会按提交内容更新配置。[模型设置](gui/src/components/ModelSettingsDialog.tsx)
 - 旧版日志记录缺少细分原因时，尝试详情根据 HTTP 状态显示结果，并保留已有的恢复说明。[日志页](gui/src/pages/Logs.tsx)
 - 关闭终态合成时，原始 `response.done` 的工具快照仍进入官方 [activity](src/codex/websocket-activity.ts) 观察层；客户端工具结果回传前不按 idle 回收，回传后允许回收，Provider 工具继续按实际所有权分类。原始 WS payload 保持不变。
-- 关闭终态合成时，Codex 客户端的 [ChatGPT Responses HTTP SSE](src/server/responses/passthrough-delivery.ts) 遇到输出前确认的上游过载，会在上游正常结束且缺少有效终态时追加带 `Retry-After` 的 `response.failed`，并保留原始错误帧。等待时间优先沿用有效的上游建议，缺省为 1 秒，由 Codex 发起重试。
+- 关闭终态合成时，Codex 客户端的 [ChatGPT Responses HTTP SSE](src/server/responses/passthrough-delivery.ts) 遇到输出前确认的上游过载，会在上游正常结束且缺少有效终态时追加带 `Retry-After` 的 `response.failed`，并保留原始错误帧。等待时间优先沿用有效的上游建议，缺省为 1 秒，由 Codex 发起重试。[WS 交换](src/server/responses/codex-ws-exchange.ts)与 [过载重放](src/fork/codex-overload-retry.ts)同时把官方无输出 `response.metadata` notice 视为安全前置帧，并在预输出拒绝检查时读取规范化后的观察载荷。
 - canonical 请求重建复用初次展开的 replay 线程和 owner，保留 plaintext V2 决定及已解析的 native reasoning retention 选择。续接无法恢复时记录本地拒绝及已实际发送的恢复尝试。模型、账号切换和有界重建沿用官方判定。重建后的请求在发送前复核 canonical 目的地、注册 HTTP 预发送失败标记，物理重放检查读取实际出站 body。Remote Link 的接受事件和 activity holds 沿用官方合同。[请求入口](src/server/responses/request-prepare.ts) · [Fork 重建](src/fork/codex-passthrough-request.ts) · [Fork fetch 包装](src/fork/codex-passthrough-fetch.ts) · [fetch helper](src/server/responses/fetch-helpers.ts)
 - 原生 reasoning 的未知来源 opaque 内容不会仅因同项存在正文而清理；已确认的身份切换和上游拒绝后的恢复继续使用官方清理条件。
 - 普通有效 Fernet 恢复保留官方单一 deadline、默认 45000 毫秒和原有 transient retries；Fork 的默认 120000 毫秒、45 秒 stall 与 `maxRetries` 只用于已准入 strict backend `NEW_TASK` 和严格子→父 `MESSAGE`，共享 flight 区分两类策略。
@@ -95,7 +95,7 @@ Pool 安装身份改写后的 turn metadata 将超出 U+00FF 的字符转为 JSO
 - Claude picker 的上传拒绝与有界 linger 采用官方 [listener](src/claude/intercept/picker-listener.ts)。Fork 保留无 body 的 H1 400/503 同 socket 复用、其他上传/H2 sibling 和拒绝后重复 shutdown 的行为。
 - 官方 [生命周期重放标记](src/lib/upstream-retry.ts)、same-target retry hold、模型计划拒绝与本地账号冷却身份通过 Fork 的预算和账号 lease 两层包装保留，并继续携带实际订阅许可和本地失败身份。EOF、读取失败与取消都会释放资源。上游在输出前已明确拒绝的 [Codex WebSocket 请求](src/server/responses/codex-ws-wire.ts)可以越过单次慢请求限制，仍受取消和重试预算约束。上游明确禁止重放时，[WebSocket 拒绝投影](src/server/responses/codex-ws-exchange.ts)保留该判定，同账号重试与 Pool 换号均以此为准。JEV committed stream 失败解 pin、SSE 分片扫描以及 Fork 的 EOF flush 保持有效。
 - [Responses 转译](src/server/responses/request-transport.ts)在解析上游响应时按官方规则记录 Anthropic 实际返回的已知模型，忽略客户端选择器的回显。日志观察在 forward 分支返回前注册，该分支继续按实际目的地计算订阅透传许可。
-- 启用会话跟随后，标题、摘要等[辅助请求](src/server/responses/shadow-follow-conversation.ts)按入站调用方的会话选择 Provider。主回环与辅助模型入口采用同一已认证 Relay 主体。调用方身份无法确认的桥接请求和凭据已撤销的连接走固定辅助目标。
+- 启用会话跟随后，标题、摘要等[辅助请求](src/server/responses/shadow-follow-conversation.ts)的调用方隔离已由官方 `v2.100.16` 源码、HTTP/WebSocket/Combo/桥接消费者及[官方测试](tests/responses/shadow-follow-conversation.test.ts)完整覆盖，重复的 Fork 绑定补丁已移除；主回环与辅助模型入口沿用官方 `localShadowFollowScope`、`bridgedConversationScope` 和 `resolveConversationRoutingContext` 合同。
 - [Windows 桌面路由解锁](src/codex/desktop-compatibility/routed-capacity.ts)以其他可用 Provider 的推理额度为准。只有显示数据或配额未知时，保留原生额度限制。
 - Windows [原生账号协调](src/codex/native-main-claim.ts)在打开 SQLite 文件前等待进程中已登记的重叠 ACL 操作结束，避免父目录更新覆盖文件权限。等待失败时仍按协调不可用处理。
 - 官方 Chat 空 assistant 配对、[Kimi 原生端点清理](src/adapters/openai-responses/empty-assistant.ts) 和 [V1 协作面识别](src/server/responses/code-mode-collab-surface.ts) 继续采用上游实现。Ark 的端点与空白处理、Console Go 重复输出合并、出站工具提示和 nested exec 调用修复仍有不同消费者，不能用上述分类覆盖替代。
