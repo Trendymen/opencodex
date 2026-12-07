@@ -10,6 +10,7 @@ import { boundedFailureDetail, type FailureDetail, type FailureDetailCode } from
 import { boundedServiceTier } from "../lib/response-service-tier";
 
 export { boundedServiceTier };
+export interface UpstreamHttpStatusCarrier { upstreamHttpStatus?: number; }
 
 const PRIVATE_PROTECTION_CODES: ReadonlySet<string> = new Set([
   "private-sse-read-timeout", "private-body-timeout", "private-invalid-json", "private-invalid-utf8",

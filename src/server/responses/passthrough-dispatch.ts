@@ -1223,13 +1223,9 @@ export async function preparePassthroughExchange(
         request.releaseBodyObservation?.();
       }
     };
-    const taskRecovery = await maybeRecoverNativeEncryptedAgentTask({
-      transientRetryExhausted, upstreamResponse, inboundWire, threadSpawn,
-      comboAttempt: options.comboAttempt, provider: route.provider, parsed, config, req,
-      parentThreadId, abortSignal: options.abortSignal,
+    const taskRecovery = await maybeRecoverNativeEncryptedAgentTask({ transientRetryExhausted, upstreamResponse, inboundWire, threadSpawn, comboAttempt: options.comboAttempt, provider: route.provider, parsed, config, req, parentThreadId, abortSignal: options.abortSignal,
       replay: recovered => { adoptParsedRequest(recovered); parsed = recovered; return rebuildAndRefetch("agent-task-recovery", undefined, undefined, true, upstreamResponse); },
-      restore: response => preOutputRefusals.restore(response),
-    });
+      restore: response => preOutputRefusals.restore(response) });
     if (taskRecovery.kind === "aborted") return transportFailureResponse(taskRecovery.reason);
     if (taskRecovery.kind === "failed") return taskRecovery.response;
     if (taskRecovery.kind === "replayed") upstreamResponse = taskRecovery.response;
@@ -1297,10 +1293,7 @@ export async function preparePassthroughExchange(
       const rejectedAuthCtx = admissionState.authCtx;
       const rejectedAccountLabel = logCtx.accountLogLabel;
       const rejectedProvider = route.provider;
-      const rejectedRequest = request;
-      const rejectedForwardHeaders = requestState.selectedForwardHeaders;
-      const rejectedEstimate = passthroughEstimate;
-      const rejectedUsageEstimate = logCtx.usageLogInputTokens;
+      const rejectedSnapshot = { request, forwardHeaders: requestState.selectedForwardHeaders, estimate: passthroughEstimate, usageEstimate: logCtx.usageLogInputTokens };
       admissionState.authCtx = replay.authCtx;
       if (retryFrom) logCtx.accountLogLabel = codexAuthContextLogLabel(replay.authCtx, config);
       route.provider = replay.provider;
@@ -1347,12 +1340,9 @@ export async function preparePassthroughExchange(
         admissionState.authCtx = rejectedAuthCtx;
         logCtx.accountLogLabel = rejectedAccountLabel;
         route.provider = rejectedProvider;
-        request = rejectedRequest;
-        requestState.selectedForwardHeaders = rejectedForwardHeaders;
-        passthroughEstimate = rejectedEstimate;
-        logCtx.usageLogInputTokens = rejectedUsageEstimate;
-        refreshRequestToolAliases(request);
-        refreshUndeclaredToolGuard(request);
+        request = rejectedSnapshot.request; requestState.selectedForwardHeaders = rejectedSnapshot.forwardHeaders;
+        passthroughEstimate = rejectedSnapshot.estimate; logCtx.usageLogInputTokens = rejectedSnapshot.usageEstimate;
+        refreshRequestToolAliases(request); refreshUndeclaredToolGuard(request);
         releaseCodexAuthContextProbeLease(replay.authCtx);
         pool401OutcomeSettled = true;
         break passthroughRecovery;
@@ -1979,19 +1969,10 @@ export async function preparePassthroughExchange(
     declaredNamelessClientCallTypes,
     authorizedBareNamespaceToolAliases,
     normalizeFunctionCompletionJson,
-    nestedExecRepairPlan,
-    nestedExecRepairCoordinator,
-    nestedExecInspection,
-    inboundDebugObserver,
-    set inboundDebugUsesRawTerminalRepairTap(value: boolean) {
-      inboundDebugUsesRawTerminalRepairTap = value;
-    },
-    set isEventStream(value: boolean) {
-      isEventStream = value;
-    },
-    notePlaintextClientTerminal(status: ResponsesTerminalStatus): void {
-      plaintextClientTerminal ??= status;
-    },
+    nestedExecRepairPlan, nestedExecRepairCoordinator, nestedExecInspection, inboundDebugObserver,
+    set inboundDebugUsesRawTerminalRepairTap(value: boolean) { inboundDebugUsesRawTerminalRepairTap = value; },
+    set isEventStream(value: boolean) { isEventStream = value; },
+    notePlaintextClientTerminal(status: ResponsesTerminalStatus): void { plaintextClientTerminal ??= status; },
     get undeclaredToolGuardActive(): typeof undeclaredToolGuardActive {
       return undeclaredToolGuardActive;
     },

@@ -1,7 +1,7 @@
 import { formatClientRetryAfter } from "../lib/client-retry-after";
 import { carryPacedStream, pacedQueuingStrategy } from "../lib/paced-stream";
 import { comboStreamPayloadCommitsOutput } from "../server/responses/combo-stream-preflight";
-import { codexWsFrameResponseIds, codexWsPreOutputRefusalStatus } from "../server/responses/codex-ws-wire";
+import { codexWsFrameResponseIds, codexWsPreOutputRefusalStatus, isCodexWsMetadataNotice } from "../server/responses/codex-ws-wire";
 import { BoundedSseFrameBuffer } from "../server/sse-frame-buffer";
 import { sseDataPayload } from "../server/sse-payload-rewrite";
 import { isStructuredCodexOverload, safeCodexOverloadMetadata, type CodexOverloadSource } from "./codex-overload-provenance";
@@ -93,6 +93,7 @@ export function relayCodexOverloadRetry(
       else eligible = false;
       return;
     }
+    if (isCodexWsMetadataNotice(event)) return;
     const isMetadata = event.type === "codex.response.metadata" || event.type === "codex.rate_limits";
     const isPrelude = ["response.created", "response.in_progress", "response.queued", "response.heartbeat"].includes(event.type);
     if ((!isMetadata && !isPrelude) || (isMetadata && !safeCodexOverloadMetadata(event))

@@ -40,7 +40,7 @@ import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
 export { registerCommittedTerminalCooldownHandler } from "./request-log-committed-terminal";
 import { reportCommittedTerminalCooldown, type CommittedComboLogFields } from "./request-log-committed-terminal";
 import type { UpstreamCondition } from "../lib/upstream-condition";
-import { boundedServiceTier, errorDetailFor, isUpstreamHttpStatus, projectErrorDetail } from "../usage/error-detail";
+import { boundedServiceTier, errorDetailFor, isUpstreamHttpStatus, projectErrorDetail, type UpstreamHttpStatusCarrier } from "../usage/error-detail";
 import { incompleteReasonDetail, upstreamErrorIsLocal, type FailureDetail } from "./request-log-failure-detail";
 import {
   appendUsageEntry,
@@ -128,8 +128,7 @@ export function cacheDiagnosticsObserving(): boolean {
   return cacheDiagnosticHooks()?.enabled() === true;
 }
 
-export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyLogContext, CommittedComboLogFields {
-  upstreamHttpStatus?: number;
+export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorDiagnostics, UpstreamHttpStatusCarrier, LinkRequestLogCarrier, RequestBodyLogContext, CommittedComboLogFields {
   model: string;
   provider: string;
   client?: UsageClient;
@@ -338,8 +337,7 @@ export function rebindCacheDiagnosticBody(
   cacheDiagnosticHooks()?.rebind(body, draft);
 }
 
-export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyEntryField {
-  upstreamHttpStatus?: number;
+export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDiagnostics, UpstreamHttpStatusCarrier, LinkRequestLogCarrier, RequestBodyEntryField {
   requestId: string;
   client?: UsageClient;
   clientName?: string;
@@ -1905,8 +1903,7 @@ export function noteProviderAttemptSend(
     sealRequestAttemptIdentity(attempt, logCtx.provider, attempt.adapter, next);
     recordAttemptCredentialSource(attempt, providerName, provider, attempt.adapter);
   }
-  delete logCtx.upstreamHttpStatus;
-  if (attempt) delete attempt.upstreamHttpStatus;
+  delete logCtx.upstreamHttpStatus; if (attempt) delete attempt.upstreamHttpStatus;
   noteAttemptSend(attempt, inputTokenEstimate, recovery);
   if (attempt && keyUsageOwners.has(attempt)) {
     keyWireUsageBaselines.set(attempt, cloneKeyUsage(attempt.usage));

@@ -593,11 +593,7 @@ export async function executeComboResponses(
   const recoveryAttemptEligible = (target: (typeof combo.targets)[number]): boolean => {
     if (!recoveryEligible(target)) return false;
     if (!encryptedTaskRecoveryAdmitted) return true;
-    try {
-      const selector = `${target.provider}/${target.model}`, { fastRow, effortRow } = parseSyntheticRowId(selector, config);
-      const route = routeConcreteModel(config, fastRow?.baseId ?? effortRow?.baseId ?? selector);
-      return !isCommandCodeDecisionRoute(route.provider, route.modelId);
-    } catch { return true; }
+    try { const selector = `${target.provider}/${target.model}`, { fastRow, effortRow } = parseSyntheticRowId(selector, config), route = routeConcreteModel(config, fastRow?.baseId ?? effortRow?.baseId ?? selector); return !isCommandCodeDecisionRoute(route.provider, route.modelId); } catch { return true; }
   };
   const recoverUnreadableEncryptedTask = async (): Promise<boolean> => {
     if (encryptedTaskRecoveryAttempted) return false;
@@ -1439,9 +1435,7 @@ export async function executeComboResponses(
         pick.target, targetRoute, targetSendBudget, turnEffort, jevEffortApplies, comboSpeedTiers,
       );
       if (!nativeChild) {
-        const selector = `${pick.target.provider}/${pick.target.model}`;
-        const { fastRow, effortRow } = parseSyntheticRowId(selector, config);
-        const baseId = fastRow?.baseId ?? effortRow?.baseId;
+        const selector = `${pick.target.provider}/${pick.target.model}`, { fastRow, effortRow } = parseSyntheticRowId(selector, config), baseId = fastRow?.baseId ?? effortRow?.baseId;
         try { if (baseId) accountRoute = routeConcreteModel(config, baseId); } catch { /* The child handles an unresolved route. */ }
       }
       // The child still waits on preparation and provider pacing, so its physical send checks the

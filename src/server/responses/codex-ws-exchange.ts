@@ -743,7 +743,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         && (responsesFrameIsReplayUnsafe(normalized.payload)
           || (controlFrame ? !safeCodexOverloadMetadata(normalized.payload)
             : type === "error" ? !isStructuredCodexOverload(normalized.payload)
-              : !isEmptyCodexWsLifecycleEvent(normalized.payload)))) overloadSafety.unsafe = true;
+              : !isEmptyCodexWsLifecycleEvent(normalized.payload) && !isCodexWsMetadataNotice(normalized.payload)))) overloadSafety.unsafe = true;
       const encodedText = relayText === text ? rawEncodedText : encoder.encode(relayText);
       if (encodedText.byteLength > MAX_CODEX_WS_FRAME_BYTES) {
         failStream("codex websocket frame exceeds the response size limit");
@@ -858,7 +858,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         }
         let holdFrame = false;
         if (holdOpen && refusalEligible) {
-          refusalStatus = codexWsPreOutputRefusalStatus(normalized.payload);
+          refusalStatus = codexWsPreOutputRefusalStatus(observedPayload);
           if (refusalStatus !== undefined) {
             // Built before anything settles: a refusal whose metadata cannot be projected within the
             // header bounds is delivered the way it was before, in the committed body.
