@@ -88,9 +88,7 @@ async function openClaimDatabase(
   let file: StableLockFile | undefined;
   let database: Database | undefined;
   try {
-    file = platform === "win32"
-      ? await withWindowsSecretAclSettled(path, () => openStableLockFile(path, platform))
-      : openStableLockFile(path, platform);
+    file = openStableLockFile(path, platform);
     const identity = `${file.dev}:${file.ino}`;
     if (hardenedIdentities.get(path) !== identity) {
       // The resolved platform is threaded into the DEFAULT hardener, not left to
@@ -99,7 +97,19 @@ async function openClaimDatabase(
       // production default — the thing that actually hardens a coordinator
       // database — stays unproved. An audit deleted this call entirely and 89
       // tests stayed green, because nearly every claim test injects `hardenPath`.
-      await (options.hardenPath ?? ((target: string) => hardenStableLockFile(target, platform)))(path);
+      const harden = options.hardenPath ?? ((target: string) => hardenStableLockFile(target, platform));
+      if (platform === "win32") {
+        // Wait for overlapping in-process ancestor ACL work before hardening so parent
+        // propagation cannot overwrite the file ACE, while keeping initial lock creation synchronous.
+        const { promise } = await withWindowsSecretAclSettled(path, () => {
+          const started = harden(path);
+          started.catch(() => {});
+          return { promise: started };
+        });
+        await promise;
+      } else {
+        await harden(path);
+      }
       assertStableLockFile(path, file);
       rememberHardenedIdentity(path, identity);
     }
