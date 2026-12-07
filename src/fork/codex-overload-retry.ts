@@ -93,7 +93,7 @@ export function relayCodexOverloadRetry(
       else eligible = false;
       return;
     }
-    if (isCodexWsMetadataNotice(event)) return;
+    if (event.stream_id === undefined && isCodexWsMetadataNotice(event)) return;
     const isMetadata = event.type === "codex.response.metadata" || event.type === "codex.rate_limits";
     const isPrelude = ["response.created", "response.in_progress", "response.queued", "response.heartbeat"].includes(event.type);
     if ((!isMetadata && !isPrelude) || (isMetadata && !safeCodexOverloadMetadata(event))

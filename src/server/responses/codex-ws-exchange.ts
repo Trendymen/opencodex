@@ -741,6 +741,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       }
       if (overloadSafety && !overloadSafety.unsafe
         && (responsesFrameIsReplayUnsafe(normalized.payload)
+          || normalized.payload.stream_id !== undefined
           || (controlFrame ? !safeCodexOverloadMetadata(normalized.payload)
             : type === "error" ? !isStructuredCodexOverload(normalized.payload)
               : !isEmptyCodexWsLifecycleEvent(normalized.payload) && !isCodexWsMetadataNotice(normalized.payload)))) overloadSafety.unsafe = true;
@@ -858,7 +859,10 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         }
         let holdFrame = false;
         if (holdOpen && refusalEligible) {
-          refusalStatus = codexWsPreOutputRefusalStatus(observedPayload);
+          const refusalPayload = type === "response.done"
+            && !(record(normalized.payload.response) && normalized.payload.response.status === "completed")
+            ? observedPayload : normalized.payload;
+          refusalStatus = codexWsPreOutputRefusalStatus(refusalPayload);
           if (refusalStatus !== undefined) {
             // Built before anything settles: a refusal whose metadata cannot be projected within the
             // header bounds is delivered the way it was before, in the committed body.

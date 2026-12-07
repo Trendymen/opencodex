@@ -529,10 +529,12 @@ export function providerFetch(
       // dispatchOverride rebuilt, so an override never re-expands the outbound history.
       const finalWsInit = (url: Parameters<typeof globalThis.fetch>[0], wsInit: RequestInit): RequestInit =>
         codexWsIncrementalUploadEnabled() ? (slimOutboundCodexHistory(url, wsInit) ?? wsInit) : wsInit;
-      const beforeWsDispatch = options.account ? (headers: Headers): void => {
-        options.account?.();
-        options.beforeDispatch?.(headers);
-      } : options.beforeDispatch;
+      const beforeWsDispatch: PhysicalHeaderGuard | undefined = options.account
+        ? Object.assign((headers: Headers): void => {
+          options.account?.();
+          options.beforeDispatch?.(headers);
+        }, options.beforeDispatch?.finalCredentials ? { finalCredentials: options.beforeDispatch.finalCredentials } : {})
+        : options.beforeDispatch;
       const wsSend = codexWsExecutor((url: Parameters<typeof globalThis.fetch>[0], wsInit?: RequestInit) => codexWsUpstreamFetch(String(url),
         { ...finalWsInit(url, wsInit ?? init), [TURN_STATE_BINDING_INIT]: turnStateBinding(providerName, sendHeaders(wsInit ?? init)) } as RequestInit,
         fallback, runtime, options.onCodexWsQuota, beforeWsDispatch, options.nativeControl,
