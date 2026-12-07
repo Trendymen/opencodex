@@ -13,7 +13,7 @@ import { rewriteAnnotationInstructionsInPlace } from "./annotation-instructions"
 import { redactHostedImageDisplayPaths } from "../server/responses-hosted-image-display";
 import { parseSyntheticRowId } from "../server/fast-row";
 import { shouldPreparePlaintextV2AgentMessages } from "../responses/plaintext-v2-agent-messages";
-import { isPlaintextV2AgentMessagesEnabled } from "../config/multi-agent-surface";
+import { isPlaintextV2AgentMessagesEnabledForModel } from "../config/multi-agent-surface";
 import { applyRoutedMultiAgentGuidance } from "../server/responses/core-normalize";
 
 export interface CanonicalRequestPreparationContext {
@@ -110,6 +110,7 @@ function preserveCanonicalRequestState(
   });
   next.options.tierDecision = previous.options.tierDecision;
   next.options.tierObservation = previous.options.tierObservation;
+  next.options.serviceTier = previous.options.serviceTier;
   next.options.hideThinkingSummary = previous.options.hideThinkingSummary;
   next.options.hideRawReasoning = previous.options.hideRawReasoning;
   const raw = next._rawBody as Record<string, unknown>;
@@ -148,6 +149,7 @@ export async function prepareCanonicalCodexRequest(source: CodexRequestSource, p
       sanitizeEncryptedContentInPlace(raw?.input, task ? { preserveEncryptedContentParts: new Set([task]) } : undefined);
     }
     const parsed = parseRequest(body);
+    const requestedModel = context.logCtx.requestedModel ?? parsed.modelId;
     if (body !== original && typeof raw?.previous_response_id === "string") parsed._previousResponseInputExpanded = true;
     const { fastRow, effortRow } = parseSyntheticRowId(parsed.modelId, context.config);
     if (raw && fastRow) { raw.model = fastRow.baseId; raw.service_tier = "priority"; parsed.options.serviceTier = "priority"; }
@@ -159,8 +161,10 @@ export async function prepareCanonicalCodexRequest(source: CodexRequestSource, p
     if (raw && context.modelOverride !== undefined) { raw.model = context.modelOverride; parsed.modelId = context.modelOverride; }
     preserveCanonicalRequestState(parsed, context.previousParsed, permissions, context.route);
     context.adoptParsedRequest(parsed);
-    parsed._plaintextV2AgentMessages = shouldPreparePlaintextV2AgentMessages({ enabled: parsed._plaintextV2Decision === true && isPlaintextV2AgentMessagesEnabled(context.config),
-      inboundWire: "responses", canonicalChatGpt: true, requestBody: parsed._rawBody });
+    parsed._plaintextV2AgentMessages = shouldPreparePlaintextV2AgentMessages({
+      enabled: parsed._plaintextV2Decision === true && isPlaintextV2AgentMessagesEnabledForModel(context.config, requestedModel),
+      inboundWire: "responses", canonicalChatGpt: true, requestBody: parsed._rawBody,
+    });
     if (parsed._plaintextV2AgentMessages) parsed._plaintextV2EverPrepared = true;
     if (permissions.normalizeRequestParameters) await applyRoutedMultiAgentGuidance(parsed, context.route, context.config, context.deferredGuidanceReasoning);
     let committed = false;
