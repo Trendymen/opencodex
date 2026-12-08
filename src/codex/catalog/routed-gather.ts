@@ -760,6 +760,9 @@ async function gatherRoutedModelsUncached(
         ...projectThoughtLevels({ efforts: replaced.reasoningEfforts ?? [], current: replaced.defaultReasoningEffort },
           cm.reasoningEfforts, cm.defaultReasoningEffort),
       } : {}),
+      ...(base.pricingStatus === undefined && replaced.pricingStatus !== undefined
+        ? { pricingStatus: replaced.pricingStatus }
+        : {}),
     } : base;
     // A custom-only model may never appear in /models or the provider's configured roster.
     // Fill only its absent context; a full hint overlay would overwrite custom capabilities.

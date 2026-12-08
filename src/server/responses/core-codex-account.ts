@@ -1,4 +1,5 @@
 import { codexAccountEgressRoute } from "../../codex/account-egress";
+import { CodexAccountRouteUnavailableError, codexAccountRouting } from "../../codex/account-egress-runtime";
 import { conversationStateAccountId, releaseRequestOwnedMainOnOutcome, isKeyedRequestOwnedMain } from "../../codex/request-owned-affinity";
 import { CodexInstallationIdUnavailableError } from "../../codex/installation-id";
 import { captureAccountAutoPauseAttempt, wasAccountAutoPaused, wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
@@ -29,8 +30,9 @@ import {
   upstreamHostHealthKey,
   resetUpstreamHostHealth,
 } from "../../codex/upstream-host-health";
-import { safeOriginLabel, fetchWithHeaderTimeout, providerFetch } from "./fetch-helpers";
+import { safeOriginLabel, fetchWithHeaderTimeout } from "./fetch-helpers";
 import type { AdapterRequest } from "../../adapters/base";
+import { codexPassthroughProviderFetch } from "../../fork/codex-passthrough-fetch";
 import { classifyPoolRecoveryDispatch } from "../../routing/probe-lease";
 import { transientRetryPolicyFor } from "../../providers/key-failover";
 import { formatErrorResponse } from "../../bridge";
@@ -62,6 +64,9 @@ import {
 } from "../../codex/model-entitlements";
 import type { TransientSendBudget } from "../../lib/upstream-retry";
 import { resolveAdapter, resolveWireProtocolOverride } from "../adapter-resolve";
+import { routedCodexPassthroughPermissions } from "../../fork/codex-passthrough-routing";
+import { codexAccountSoftPrecheckOptions, markCodexPreDispatchFailure } from "../../fork/codex-passthrough-local-errors";
+import { advisorPlanRootConfig } from "./advisor-plan-slot";
 import { codexAccountSelectionForTurn } from "../lifecycle";
 import { isNativeMainTrafficBlocked } from "../../codex/native-profile-startup";
 import { MAIN_CODEX_ACCOUNT_ID } from "../../codex/main-account";
@@ -85,6 +90,7 @@ import {
   applyCodexAuthContextToProvider,
   stripCodexRuntimeProviderFields,
   CodexPoolAccountCreditsOffError,
+  unwrapUpstreamRetryEvidenceError,
 } from "../../codex/auth-context";
 import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS } from "../../codex/catalog/native-models";
 import { createBoundedSameTargetRecovery, hasWorkflowSendObserver, isRequestExecutionBudget } from "../../lib/request-execution-budget";
@@ -136,6 +142,14 @@ export function codexLogAccountId(authCtx: CodexAuthContext): string | null {
 
 /** The route of the pool account this auth context sends with (`codexAccounts[].egress`), if it has one. */
 export function codexPoolAccountEgressRoute(config: OcxConfig, authCtx: CodexAuthContext) {
+  if (authCtx.kind === "pool") {
+    try {
+      return codexAccountRouting(authCtx.accountId, { config: advisorPlanRootConfig(config) })?.account;
+    } catch (error) {
+      if (error instanceof CodexAccountRouteUnavailableError) markCodexPreDispatchFailure(error);
+      throw error;
+    }
+  }
   return codexAccountEgressRoute(config, codexLogAccountId(authCtx));
 }
 
@@ -235,7 +249,8 @@ export class PoolPreOutputRefusals {
     provider: OcxProviderConfig,
     modelId: string,
   ): void {
-    if (!this.last || !(aborted || error instanceof SendBudgetExhaustedError)) return;
+    const cause = unwrapUpstreamRetryEvidenceError(error);
+    if (!this.last || !(aborted || error instanceof SendBudgetExhaustedError || cause instanceof CodexAccountRouteUnavailableError)) return;
     recordCodexPreOutputRefusalOutcome(config, authCtx, provider, this.last, modelId);
   }
 
@@ -537,6 +552,7 @@ export interface CodexPoolAccountRetryArgs {
   parsed: OcxParsedRequest;
   logCtx: RequestLogContext;
   options: CodexCredentialOwnershipOptions & {
+    codexPassthroughTurn?: import("../../fork/codex-passthrough-turn").CodexPassthroughTurn;
     admission?: DataPlaneAdmission;
     codexAuthPolicy?: CodexAuthPolicyConfig;
     visionDescribeTerminal?: boolean;
@@ -818,6 +834,7 @@ export async function retryCodexPoolOnAlternateAccount(
           excludeAccountId: firstAuthCtx.accountId,
           excludeAccountIds: traversal?.visited,
           excludeIdentities: traversal?.identities,
+          ...codexAccountSoftPrecheckOptions(routedCodexPassthroughPermissions(options.codexPassthroughTurn, route, options.inboundWire ?? "responses")),
           signal: options.abortSignal,
           admission: options.admission,
           codexAuthPolicy: options.codexAuthPolicy,
@@ -973,6 +990,7 @@ export async function retryCodexPoolOnAlternateAccount(
     await firstResponse.body?.cancel().catch(() => undefined);
     return { kind: "transport", error, authCtx: retryAuthCtx };
   }
+  const codexPassthroughPermissions = routedCodexPassthroughPermissions(options.codexPassthroughTurn, { ...route, provider: retryProvider }, inboundWire);
   const retryAdapter = resolveAdapter(
     resolveWireProtocolOverride(route.providerName, route.modelId, retryProvider, inboundWire, route.staticPolicy),
     config.cacheRetention,
@@ -1012,6 +1030,7 @@ export async function retryCodexPoolOnAlternateAccount(
       headers: retryHeaders,
       providerName: route.providerName,
       translatorBudget: options.translatorBudget,
+      codexPassthroughPermissions,
     });
   } catch (error) {
     if (error instanceof CodexDaybreakSelectionError) {
@@ -1139,7 +1158,9 @@ export async function retryCodexPoolOnAlternateAccount(
             upstream.signal,
             connectMs,
             stream,
-            providerFetch(retryProvider, options.codexWsRuntimeIdentity, { account: () => codexPoolAccountEgressRoute(config, retryAuthCtx),
+            codexPassthroughProviderFetch(retryProvider, options.codexWsRuntimeIdentity, {
+              codexPassthroughPermissions,
+              account: () => codexPoolAccountEgressRoute(config, retryAuthCtx),
               httpOnly,
               providerName: route.providerName,
               modelId: route.modelId,

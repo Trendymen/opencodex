@@ -12,6 +12,7 @@ import { withoutCarriedFields, type ChildObservation } from "./child-observation
 import { pinnedSyncRanNothing, RESTART_RESULT_UNKNOWN, syncThenRestart } from "./sync-then-restart";
 import { debChildUpdateHint } from "../update/deb-ownership";
 import { runReplantItem } from "./child-replant";
+import { forkBaseVersion } from "../fork/version-policy.mjs";
 
 export const SYNC_TIMEOUT_MS = 180_000;
 /** The --not-after window, counted on the Child's clock from the plan probe (M9). */
@@ -78,6 +79,7 @@ function ignoresActivity(record: LinkRecord, job: Readonly<Pick<ChildJob, "trigg
 export const HINT_SUBJECT = "this Child";
 /** A4 owner action: the npm or pnpm launcher route needs a Node the Child's SSH session can find. */
 export const LAUNCHER_HINT = "Install Node.js where the npm or pnpm that installed OpenCodex on this Child can find it, or update there with ocx update.";
+const FORK_DEB_HINT = "Obtain a .deb package matching this Home's version from the maintainer, or build one from that version's source, then install it on the Child with the Debian package manager.";
 export const CLOCK_SKEW_HINT = "The clocks of this Home and this Child differ (clock-skew); correct the Child's clock or run the update again.";
 export function syncSkipHint(reason: string | null): string {
   return childSkipHint(reason, HINT_SUBJECT);
@@ -304,7 +306,8 @@ export const runUpdateItem: ItemRunner = async (record, job, env) => {
     ? { state: "up-to-date", reason: null, ...(plan.installedVersion ? { fromVersion: plan.installedVersion, toVersion: plan.installedVersion } : {}) }
     : { state: "refused", reason: plan.updateReason ?? "plan-unavailable", ...versions };
   if (plan.updateRoute === "owner-action" || plan.updateRoute === "replant") return { state: "owner-action", reason: plan.updateReason,
-    ...(plan.updateReason === "launcher-node-missing" ? { hint: LAUNCHER_HINT } : plan.updateReason === "deb-managed" ? { hint: debChildUpdateHint(target) }
+    ...(plan.updateReason === "launcher-node-missing" ? { hint: LAUNCHER_HINT }
+      : plan.updateReason === "deb-managed" ? { hint: forkBaseVersion(target) ? FORK_DEB_HINT : debChildUpdateHint(target) }
       : plan.updateReason && Object.hasOwn(DESKTOP_HINTS, plan.updateReason) ? { hint: DESKTOP_HINTS[plan.updateReason] } : {}),
     ...versions };
   if (plan.updateInFlight) return { state: "busy", reason: "update-in-flight", ...versions };
