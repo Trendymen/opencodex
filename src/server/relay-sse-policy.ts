@@ -20,6 +20,7 @@ import {
   reduceBareUpstreamEvidence,
   type BareUpstreamEvidence,
 } from "./bare-upstream-error";
+import { codexDoneTerminalStatus } from "../fork/codex-passthrough-response";
 
 const MAX_TAIL_ERROR_MESSAGE_CHARS = MAX_BARE_ERROR_MESSAGE_CHARS;
 
@@ -245,13 +246,14 @@ export function terminalStatusFromParsed(parsed: unknown, typedBareSeen = false)
  * envelope ends the turn only when it is the winning verdict, exactly as the client boundary,
  * the request row and the account inspector decide it.
  */
-export function createTerminalStatusTracker(): (parsed: unknown) => ResponsesTerminalStatus | null {
+export function createTerminalStatusTracker(allowResponseDone = false): (parsed: unknown) => ResponsesTerminalStatus | null {
   let evidence: BareUpstreamEvidence | undefined;
   return parsed => {
     const next = reduceBareUpstreamEvidence(evidence, parsed);
     const replay = next !== evidence && next?.verdict.replayProjection;
     evidence = next;
     if (replay) return "failed";
-    return terminalStatusFromParsed(parsed, evidence?.typed === true);
+    return (allowResponseDone ? codexDoneTerminalStatus(parsed) : null)
+      ?? terminalStatusFromParsed(parsed, evidence?.typed === true);
   };
 }

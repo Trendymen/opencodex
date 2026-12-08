@@ -459,6 +459,30 @@ export function applyProviderPatchFields(
   const compat = applyProviderCompatPatchFields(rawBody, next, name);
   if ("error" in compat) return { error: compat.error };
   if (compat.touched) touched = true;
+  if (Object.hasOwn(rawBody, "inferResponsesMessagePhaseModels")) {
+    const value = rawBody.inferResponsesMessagePhaseModels;
+    if (value === null) {
+      delete next.inferResponsesMessagePhaseModels;
+    } else {
+      const error = nonBlankStringArrayConfigError(value, "inferResponsesMessagePhaseModels");
+      if (error) return { error };
+      const models = normalizeNonBlankStringArray(value as string[]);
+      if (models.length > 0) next.inferResponsesMessagePhaseModels = models;
+      else delete next.inferResponsesMessagePhaseModels;
+    }
+    touched = true;
+  }
+  if (Object.hasOwn(rawBody, "agentMessageFormat")) {
+    const value = rawBody.agentMessageFormat;
+    if (value === null) {
+      delete next.agentMessageFormat;
+    } else if (value === "preserve" || value === "user_message") {
+      next.agentMessageFormat = value;
+    } else {
+      return { error: "agentMessageFormat must be preserve, user_message, or null" };
+    }
+    touched = true;
+  }
 
   // headers is the one object-valued field in the mask. PATCH semantics merge it
   // shallowly into the existing block so a single fingerprint header can be added
@@ -502,7 +526,7 @@ export function applyProviderPatchFields(
   // routing eligibility, not the provider shape. Re-enabling `openai` is different — a
   // malformed disabled row must not come back online unchanged, so canonicalize/reject
   // against the same built-in gate used by mode PATCH and POST.
-  const editorTouched = keys.some(key => key !== "disabled");
+  const editorTouched = keys.some(key => key !== "disabled" && key !== "codexPassthrough");
   const enablingOpenAi = name === "openai"
     && Object.hasOwn(rawBody, "disabled")
     && rawBody.disabled === false

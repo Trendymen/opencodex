@@ -32,12 +32,22 @@ import { WORKFLOW_LOCAL_REFUSAL_HEADER } from "../lib/workflow-budget";
 import { NativeContinuationRefusalError } from "./responses/native-continuation-refusal";
 import type { UsageClient } from "../usage/client";
 import { LINK_WS_LIMITS, linkPumpTimer, linkPumpWaitObserver } from "./index/link-websocket-limits";
+import { codexDoneTerminalLogEvent, codexDoneTerminalStatus, codexRawErrorBody, codexRawJsonTerminal } from "../fork/codex-passthrough-response";
+import { codexPassthroughResponsePermissions } from "../fork/codex-passthrough-turn";
+import { CodexPrivateCredentialProtectionError } from "../fork/codex-passthrough-secrets";
+import { codexLocalFailure, decideCodexLocalError } from "../fork/codex-passthrough-local-errors";
+import { readBoundedResponseBody } from "../lib/bounded-body";
+import { currentRequestIsPrimaryLoopback } from "../lib/request-peer-scope";
 
 export { safeResponseHeaders } from "./safe-response-headers";
 
 const OPEN = 1;
 type ResponsesTerminalReporter = (status: ResponsesTerminalStatus) => void;
-type ResponsesPayloadObserver = (payload: string) => void;
+type ResponsesPayloadObserver = (
+  payload: string,
+  logPayload?: string | null,
+  observation?: { rawTransition?: "terminal" | "successor"; suppressActivity?: boolean },
+) => void;
 
 export interface WsData {
   client?: UsageClient;
@@ -54,6 +64,10 @@ export interface WsData {
    * attribution.
    */
   admission?: DataPlaneAdmission;
+  readonly usageApiKeyId?: string;
+  readonly usageApiKeyPrincipalId?: string;
+  readonly filteredBearer?: string;
+  readonly forkModelRecoveryPrincipal?: string | null;
   /** Local-only loopback replay identity; revalidated each turn without retaining its secret. */
   replayPrincipal?: HandleResponsesOptions["replayPrincipal"];
   acpResumeConnection?: HandleResponsesOptions["acpResumeConnection"];
@@ -80,6 +94,7 @@ export interface WsData {
    * Fixed at the handshake; only `true` counts as local, so an absent value is denied.
    */
   readonly peerLocal?: boolean;
+  readonly peerPrimaryLoopback?: boolean;
   /** Discriminator: Responses reframing vs transparent live/realtime sideband relay. */
   kind?: "responses" | "live-sideband" | "remote-workspace-agent";
   remoteWorkspaceConnection?: { receive(raw: string | Uint8Array): void };
@@ -183,6 +198,7 @@ export function buildResponsesWsData(
     headers,
     admission,
     ...(ownThread && owner ? { acpResumeConnection: newAcpResumeConnection(ownThread, owner) } : {}),
+    ...(currentRequestIsPrimaryLoopback() ? { peerPrimaryLoopback: true } : {}),
     ...(replayPrincipal ? { replayPrincipal } : {}),
     ...(replayScope ? { replayScope } : {}),
     ...(client ? { client } : {}),
@@ -462,6 +478,7 @@ export async function pumpResponsesSseToWebSocket(
     isCurrent?: () => boolean;
     untilEof?: boolean;
     onFirstFrameSent?: () => void;
+    synthesizeTerminalFailure?: boolean;
     onTerminal?: ResponsesTerminalReporter;
     onSsePayload?: ResponsesPayloadObserver;
     /** The body is the upstream itself (native control), so no relay tail follows a bare envelope. */
@@ -535,6 +552,7 @@ export async function pumpResponsesSseToWebSocket(
   const framer = new BoundedSseFrameBuffer();
   let terminalSeen = false;
   let lastTerminal: ResponsesTerminalStatus | undefined;
+  let rawDoneStatus: ResponsesTerminalStatus | undefined;
 
   const handlePayload = (payload: string): boolean => {
     if (!isCurrent()) return true;
@@ -542,13 +560,25 @@ export async function pumpResponsesSseToWebSocket(
     let parsed: { type?: unknown } | undefined;
     try { parsed = JSON.parse(payload); } catch { /* protocol error below */ }
     const type = typeof parsed?.type === "string" ? parsed.type : null;
+    const codexStatus = options.synthesizeTerminalFailure === false ? codexDoneTerminalStatus(parsed) : null;
+    const rawEnded = options.untilEof && rawDoneStatus !== undefined
+      && (type === "response.created" || type === "error");
+    if (rawEnded) rawDoneStatus = undefined;
+    const terminalStatus = type === "error" && options.untilEof ? "failed" : terminalStatusFromType(type ?? "", parsed) ?? codexStatus;
+    const duplicateTerminal = rawDoneStatus !== undefined && terminalStatus !== null;
+    const rawTerminal = options.untilEof && options.synthesizeTerminalFailure === false
+      && type !== "error" && terminalStatus !== null;
+    const rawTransition = rawEnded ? "successor"
+      : rawDoneStatus === undefined && rawTerminal ? "terminal" : undefined;
     const untypedBare = !type && isUntypedBareUpstreamError(parsed);
     // A relayed stream follows an untyped envelope with its own response.failed, so the envelope
     // waits for it. A raw upstream body has no such tail: the envelope stays the protocol error
     // it always was and is not recorded as a verdict the client never received.
     if (!(untypedBare && options.rawUpstream)) {
       try {
-        options.onSsePayload?.(payload);
+        const logEvent = codexDoneTerminalLogEvent(parsed, codexStatus);
+        options.onSsePayload?.(payload, duplicateTerminal ? null : logEvent ? JSON.stringify(logEvent) : undefined,
+          { rawTransition, suppressActivity: duplicateTerminal });
       } catch {
         /* payload observation must not affect WebSocket delivery */
       }
@@ -556,7 +586,8 @@ export async function pumpResponsesSseToWebSocket(
     if (untypedBare && !options.rawUpstream) return false;
     if (!type) {
       reportTerminal("incomplete");
-      sendProtocolError(ws, 502, "Invalid JSON payload in upstream SSE frame");
+      if (options.synthesizeTerminalFailure !== false) sendProtocolError(ws, 502, "Invalid JSON payload in upstream SSE frame");
+      else ws.close(1011, "Upstream stream could not be delivered");
       terminalSeen = true;
       void reader.cancel().catch(() => {});
       return true;
@@ -564,9 +595,12 @@ export async function pumpResponsesSseToWebSocket(
     if (terminalSeen) return true;
     send(payload);
     if (options.untilEof && type === "response.created") lastTerminal = undefined;
-    const terminalStatus = type === "error" && options.untilEof ? "failed" : terminalStatusFromType(type, parsed);
     if (terminalStatus) {
-      if (options.untilEof) { lastTerminal = terminalStatus; return false; }
+      if (options.untilEof) {
+        if (rawDoneStatus === undefined) lastTerminal = terminalStatus;
+        if (rawDoneStatus === undefined && rawTerminal) rawDoneStatus = terminalStatus;
+        return false;
+      }
       reportTerminal(terminalStatus);
       terminalSeen = true;
       void reader.cancel().catch(() => {});
@@ -603,7 +637,8 @@ export async function pumpResponsesSseToWebSocket(
     }
     if (!terminalSeen && isCurrent() && !clientCancelled) {
       reportTerminal("incomplete");
-      sendProtocolError(ws, 502, "Upstream stream ended before response terminal event");
+      if (options.synthesizeTerminalFailure !== false) sendProtocolError(ws, 502, "Upstream stream ended before response terminal event");
+      else ws.close(1011, "Upstream stream ended before response terminal event");
     }
   } catch (err) {
     framer.dispose();
@@ -612,10 +647,11 @@ export async function pumpResponsesSseToWebSocket(
       && isCurrent()
       && ws.readyState === OPEN
       && !(err instanceof WsSendDroppedError)) {
-      reportTerminal(err instanceof NativeContinuationRefusalError ? "failed" : "incomplete");
+      reportTerminal(err instanceof NativeContinuationRefusalError || err instanceof CodexPrivateCredentialProtectionError ? "failed" : "incomplete");
       try {
         if (err instanceof NativeContinuationRefusalError) await sendResponseToWebSocket(ws, err.response, isCurrent);
-        else sendUpstreamError(ws, 502, err);
+        else if (options.synthesizeTerminalFailure !== false && !(err instanceof CodexPrivateCredentialProtectionError)) sendUpstreamError(ws, 502, err);
+        else ws.close(1011, "Upstream stream could not be delivered");
       } catch (sendErr) {
         // If delivery is already dropped, there is no useful error frame left
         // to send. Swallow only that expected transport signal; other failures
@@ -627,7 +663,7 @@ export async function pumpResponsesSseToWebSocket(
     framer.dispose();
     // Framing errors can occur while the upstream body is still live. Always
     // release the reader, even when terminal/send paths already cancelled it.
-    void reader.cancel().catch(() => {});
+    void reader.cancel().finally(() => { try { reader.releaseLock(); } catch { /* pending read */ } }).catch(() => {});
     if (ws.data.cancel === cancel) ws.data.cancel = previousCancel;
   }
 }
@@ -638,17 +674,21 @@ export function sendResponsesJsonAsEvents(
   onTerminal?: ResponsesTerminalReporter,
   onPayload?: ResponsesPayloadObserver,
   onFirstFrameSent?: () => void,
+  permissions?: Parameters<typeof codexRawJsonTerminal>[1],
 ): void {
   const send = responseSender(ws, onFirstFrameSent);
   const sendObservedFrame = (payload: Record<string, unknown>) => {
     const text = JSON.stringify(payload);
     try {
-      onPayload?.(text);
+      const logEvent = permissions?.synthesizeTerminalFailure === false ? codexDoneTerminalLogEvent(payload) : undefined;
+      onPayload?.(text, logEvent ? JSON.stringify(logEvent) : undefined);
     } catch {
       /* payload observation must not affect WebSocket delivery */
     }
     send(text);
   };
+  const rawTerminal = codexRawJsonTerminal(response, permissions);
+  if (rawTerminal) { sendObservedFrame(rawTerminal.payload); onTerminal?.(rawTerminal.status); return; }
   const finalStatus = response.status === "failed" || response.status === "incomplete"
     ? response.status
     : "completed";
@@ -705,9 +745,11 @@ async function sendResponsesJsonAsLinkEvents(
   onTerminal?: ResponsesTerminalReporter,
   onPayload?: ResponsesPayloadObserver,
   onFirstFrameSent?: () => void,
+  permissions?: Parameters<typeof codexRawJsonTerminal>[1],
 ): Promise<void> {
   const send = responseSender(ws, onFirstFrameSent);
-  const finalStatus = response.status === "failed" || response.status === "incomplete" ? response.status : "completed";
+  const rawTerminal = codexRawJsonTerminal(response, permissions);
+  const finalStatus = rawTerminal?.status ?? (response.status === "failed" || response.status === "incomplete" ? response.status : "completed");
   const turn: { cancelled: boolean; wake?: () => void; isCurrent: () => boolean } = { cancelled: false, isCurrent };
   const previous = ws.data.cancel;
   const cancel = () => {
@@ -717,7 +759,7 @@ async function sendResponsesJsonAsLinkEvents(
   };
   ws.data.cancel = cancel;
   try {
-    for (const frame of responsesJsonEventSequence(response)) {
+    for (const frame of rawTerminal ? [rawTerminal.payload] : responsesJsonEventSequence(response)) {
       await waitForLinkSendRoom(ws, turn);
       if (turn.cancelled || !isCurrent() || ws.readyState !== OPEN) return;
       const text = JSON.stringify(frame);
@@ -726,7 +768,10 @@ async function sendResponsesJsonAsLinkEvents(
         sendJsonFrame(ws, buildWsErrorFrame(502, protocolError("synthesized response event exceeded " + MAX_CLIENT_SSE_FRAME_BYTES + " bytes")));
         return;
       }
-      try { onPayload?.(text); } catch { /* payload observation must not affect WebSocket delivery */ }
+      try {
+        const logEvent = permissions?.synthesizeTerminalFailure === false ? codexDoneTerminalLogEvent(frame) : undefined;
+        onPayload?.(text, logEvent ? JSON.stringify(logEvent) : undefined);
+      } catch { /* payload observation must not affect WebSocket delivery */ }
       send(text);
     }
     onTerminal?.(finalStatus);
@@ -762,36 +807,54 @@ export async function sendResponseToWebSocket(
     rawUpstream?: boolean;
   } = {},
 ): Promise<void> {
+  const permissions = codexPassthroughResponsePermissions(response);
   if (!isCurrent()) {
     await response.body?.cancel().catch(() => {});
     return;
   }
 
   if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    if (!isCurrent()) return;
-    const frame = buildWsErrorFrame(response.status, errorPayloadFromText(text), response.headers);
-    const refusal = isProxyError(response) ? response.headers.get(WORKFLOW_LOCAL_REFUSAL_HEADER) : null;
-    if (refusal) (frame.headers as Record<string, string>)[WORKFLOW_LOCAL_REFUSAL_HEADER] = refusal;
-    sendJsonFrame(ws, frame);
-    options.onFirstFrameSent?.();
+    const failure = codexLocalFailure(response);
+    if (failure && permissions?.localErrorPolicies.transportErrorMapping === false && decideCodexLocalError(permissions, failure).kind === "gateway") {
+      void response.body?.cancel().catch(() => {}); ws.close(1011, "Upstream connection failed"); options.onTerminal?.("failed"); return;
+    }
+    const abort = new AbortController();
+    const cancel = () => abort.abort();
+    ws.data.cancel = cancel;
+    try {
+      const result = await readBoundedResponseBody(response, { signal: abort.signal }).catch(() => undefined);
+      if (abort.signal.aborted || !isCurrent()) return;
+      if (!result?.displaySafe || result.truncated || result.oversized) {
+        ws.close(1011, "Upstream error body could not be read safely"); options.onTerminal?.("failed"); return;
+      }
+      const frame = buildWsErrorFrame(response.status, errorPayloadFromText(result.text), response.headers);
+      const refusal = isProxyError(response) ? response.headers.get(WORKFLOW_LOCAL_REFUSAL_HEADER) : null;
+      if (refusal) (frame.headers as Record<string, string>)[WORKFLOW_LOCAL_REFUSAL_HEADER] = refusal;
+      sendJsonFrame(ws, { ...frame, ...codexRawErrorBody(result.text, permissions) });
+      options.onFirstFrameSent?.();
+    } finally { if (ws.data.cancel === cancel) ws.data.cancel = undefined; }
     return;
   }
 
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   if (!response.body) {
     options.onTerminal?.("incomplete");
+    if (permissions?.synthesizeTerminalFailure === false) { ws.close(1011, "Upstream response has no body"); return; }
     sendProtocolError(ws, 502, `Unexpected successful upstream response without a body (${response.status})`);
     return;
   }
 
   const sendJson = (json: Record<string, unknown>) => {
     const { onTerminal, onSsePayload, onFirstFrameSent } = options;
-    if (ws.data.link) return sendResponsesJsonAsLinkEvents(ws, json, isCurrent, onTerminal, onSsePayload, onFirstFrameSent);
-    sendResponsesJsonAsEvents(ws, json, onTerminal, onSsePayload, onFirstFrameSent);
+    if (ws.data.link) return sendResponsesJsonAsLinkEvents(ws, json, isCurrent, onTerminal, onSsePayload, onFirstFrameSent, permissions);
+    sendResponsesJsonAsEvents(ws, json, onTerminal, onSsePayload, onFirstFrameSent, permissions);
   };
   if (contentType.includes("text/event-stream")) {
-    await pumpResponsesSseToWebSocket(ws, response.body, { ...options, isCurrent });
+    await pumpResponsesSseToWebSocket(ws, response.body, {
+      ...options,
+      isCurrent,
+      synthesizeTerminalFailure: permissions?.synthesizeTerminalFailure,
+    });
     return;
   }
 
@@ -807,7 +870,11 @@ export async function sendResponseToWebSocket(
     return;
   }
   if (looksLikeSse(prefix)) {
-    await pumpResponsesSseToWebSocket(ws, stream, { ...options, isCurrent });
+    await pumpResponsesSseToWebSocket(ws, stream, {
+      ...options,
+      isCurrent,
+      synthesizeTerminalFailure: permissions?.synthesizeTerminalFailure,
+    });
     return;
   }
 

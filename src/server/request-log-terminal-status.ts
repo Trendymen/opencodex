@@ -63,6 +63,36 @@ const genuineTerminals = new WeakSet<TerminalStatusContext>();
 // so a later losing frame cannot leave the status from one frame beside the copy of another.
 const bareEvidence = new WeakMap<TerminalStatusContext, BareUpstreamEvidence>();
 
+/** Reset only the classifier state installed while inspecting a superseded native response. */
+export function snapshotTerminalClassifierState(logCtx: TerminalStatusContext): () => () => void {
+  const before = {
+    provisional: provisionalStatuses.get(logCtx),
+    genuine: genuineTerminals.has(logCtx),
+    bare: bareEvidence.get(logCtx),
+  };
+  return () => {
+    const after = {
+      provisional: provisionalStatuses.get(logCtx),
+      genuine: genuineTerminals.has(logCtx),
+      bare: bareEvidence.get(logCtx),
+    };
+    return () => {
+      if (provisionalStatuses.get(logCtx) === after.provisional) {
+        if (before.provisional === undefined) provisionalStatuses.delete(logCtx);
+        else provisionalStatuses.set(logCtx, before.provisional);
+      }
+      if (genuineTerminals.has(logCtx) === after.genuine) {
+        if (before.genuine) genuineTerminals.add(logCtx);
+        else genuineTerminals.delete(logCtx);
+      }
+      if (bareEvidence.get(logCtx) === after.bare) {
+        if (before.bare === undefined) bareEvidence.delete(logCtx);
+        else bareEvidence.set(logCtx, before.bare);
+      }
+    };
+  };
+}
+
 const UPSTREAM_DIAGNOSTIC_TOKEN = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 /**
@@ -181,17 +211,21 @@ export function noteUpstreamRequestId(logCtx: TerminalStatusContext, headers: He
  * (the WebSocket log) sees those tails beside upstream frames; only a registered text is the
  * relay's own, however closely a genuine upstream terminal resembles it. Each entry matches once.
  */
-const relaySyntheticTails = new WeakMap<TerminalStatusContext, Array<{ payload: string; verdict?: BareUpstreamError }>>();
+const relaySyntheticTails = new WeakMap<TerminalStatusContext, Array<{ payload: string; verdict?: BareUpstreamError; codexOverloadRetry?: boolean }>>();
 
 /**
  * The verdict travels with its tail: the relay withholds an untyped envelope from the client, so a
  * client-stream reader sees only the tail and records the verdict it renders.
  */
-export function noteRelaySyntheticTail(logCtx: TerminalStatusContext, payload: string, verdict?: BareUpstreamError): void {
+export function noteRelaySyntheticTail(logCtx: TerminalStatusContext, payload: string, verdict?: BareUpstreamError, codexOverloadRetry = false): void {
   const tails = relaySyntheticTails.get(logCtx) ?? [];
-  tails.push({ payload, verdict });
+  tails.push({ payload, verdict, codexOverloadRetry });
   if (tails.length > 4) tails.shift();
   relaySyntheticTails.set(logCtx, tails);
+}
+
+export function isCodexOverloadRetryTail(logCtx: TerminalStatusContext, payload: string): boolean {
+  return relaySyntheticTails.get(logCtx)?.some(tail => tail.codexOverloadRetry && tail.payload === payload) ?? false;
 }
 
 function consumeRelaySyntheticTail(logCtx: TerminalStatusContext, json: UpstreamErrorPayload): { verdict?: BareUpstreamError } | undefined {

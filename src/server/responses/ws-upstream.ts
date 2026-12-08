@@ -188,9 +188,11 @@ export async function codexWsUpstreamFetch(
   recoverPhysicalSend?: (send: () => Promise<void>, estimatedInputTokens: number) => Promise<boolean>,
   providerName?: string,
   onFrameSent?: (serviceTier: unknown, model?: unknown) => void,
+  permissions?: import("../../fork/codex-passthrough-contract").CodexPassthroughPermissions,
+  validateAccountRoute?: () => void,
 ): Promise<Response> {
-  const prepared = prepareCodexWsRequest(url, init);
-  if (!prepared) return sseFallback(url, prepareCodexHttpInit(url, init));
+  const prepared = prepareCodexWsRequest(url, init, permissions);
+  if (!prepared) return sseFallback(url, prepareCodexHttpInit(url, init, permissions));
   init = prepared.httpInit;
   if ((url !== CODEX_RESPONSES_HTTP_URL && url !== OPENAI_API_RESPONSES_URL)
     || !bunSupportsBoundedCodexWsRelay(runtime)) {
@@ -265,6 +267,14 @@ export async function codexWsUpstreamFetch(
       pooled?.dispose();
       return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
     }
+    if (reuseAcrossTurns && identity) {
+      try {
+        validateAccountRoute?.();
+      } catch (error) {
+        pooled?.dispose();
+        return Promise.reject(error);
+      }
+    }
     session = pooled ?? new CodexWsSession(dial.url, dial.headers, false, undefined, dial.proxy);
     if (!session.busy && !session.reserve()) {
       session.dispose();
@@ -280,7 +290,7 @@ export async function codexWsUpstreamFetch(
   const outboundPrepared = incrementalPlan ? { ...prepared, frameText: incrementalPlan.frameText } : prepared;
   return codexWsExchange({
     session, url, init, prepared: outboundPrepared, incrementalPlan, sseFallback, onQuota, beforeDispatch: frameGuard,
-    nativeControl: control,
+    nativeControl: control, permissions,
     // The exchange reports the frame that actually leaves: the delta for an incremental send,
     // the full create for its cache-miss recovery (#8453 replay guard).
     beforeContinuation, onPhysicalDispatch, onContinuationDispatch, onFrameSent,

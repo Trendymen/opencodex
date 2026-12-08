@@ -164,6 +164,7 @@ export function reapProcessTree(child: AgyAcpChild, options: ReapOptions): Promi
   }
 
   const noSuchGroup = (error: unknown): boolean => (error as NodeJS.ErrnoException | undefined)?.code === "ESRCH";
+  const isPermError = (error: unknown): boolean => (error as NodeJS.ErrnoException | undefined)?.code === "EPERM";
   return new Promise<void>((resolve, reject) => {
     let leaderExited = leaderGone;
     let groupSignalled = false;
@@ -184,14 +185,29 @@ export function reapProcessTree(child: AgyAcpChild, options: ReapOptions): Promi
     };
 
     const pollGroup = (): void => {
-      try { signalGroup(pid, 0); } catch (error) { return finish(noSuchGroup(error)); }
+      if (settled) return;
+      try { signalGroup(pid, 0); } catch (error) {
+        if (noSuchGroup(error)) return finish(true);
+        // macOS 在进程组仅剩待回收僵尸进程时，kill(-pid, 0/SIGKILL) 会短暂返回 EPERM；继续轮询直至确认 ESRCH 或超时失败。
+        if (!(platform === "darwin" && isPermError(error))) return finish(false);
+      }
       pollTimer = set(pollGroup, GROUP_POLL_MS);
     };
     const killGroup = (): void => {
       if (settled) return;
       if (!groupSignalled) {
         try { signalGroup(pid, "SIGKILL"); } catch (error) {
-          if (!noSuchGroup(error)) return finish(false);
+          if (!noSuchGroup(error)) {
+            if (platform === "darwin" && isPermError(error)) {
+              if (!leaderExited) {
+                signalLeader("SIGKILL");
+                return;
+              }
+              pollTimer = set(killGroup, GROUP_POLL_MS);
+              return;
+            }
+            return finish(false);
+          }
         }
         groupSignalled = true;
       }
