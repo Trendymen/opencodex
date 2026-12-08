@@ -5,6 +5,7 @@ import { validRemainingQuotaAccountIds } from "../../codex/account-use-remaining
 import * as z from "zod/v4";
 import { autoSpeedSchema } from "./auto-speed";
 import { isToolLoadingModelSelectors } from "../../claude/inbound-tool-loading";
+import { forkModelApiListenerSchema } from "../../fork/model-api-listener-config";
 import { accountPauseStateSchema } from "./account-auto-pause";
 import { anthropicAccountPoolSchema } from "./anthropic-account-pool";
 import { compactionRecoverySchema } from "./compaction-recovery";
@@ -136,6 +137,7 @@ export const configSchema = z.object({
   codexNativeSteering: z.boolean().optional().catch(false),
   codexNativeInjection: z.boolean().optional().catch(false),
   port: z.number().int().min(0).max(65535).default(10100),
+  forkModelApiListener: forkModelApiListenerSchema.optional(),
   // A malformed hand edit must disable only remote-role behavior, not discard
   // providers or data-plane keys. Live writes are rejected explicitly below.
   runtimeRole: runtimeRoleSchema.optional().catch(undefined),
@@ -476,6 +478,7 @@ export const configSchema = z.object({
   // Degrade malformed hand edits locally; candidate writes reject them before parsing.
   // An invalid native preference retains the legacy route instead of enabling native by default.
   anthropicAccountPool: anthropicAccountPoolSchema,
+  customModels: z.unknown().optional(),
   // Same degrade-don't-reject rationale as the fields above: a hand-edited
   // non-string must not trip the backup-and-defaults repair path. Unset then
   // takes the canonical sideband path (src/server/live.ts normalizeSidebandRoot).
@@ -1001,6 +1004,17 @@ export const configSchema = z.object({
         code: "custom",
         path: ["providers", redactSecretString(name), "omitReasoningEffortWithToolsModels"],
         message: toolReasoningOptOutError,
+      });
+    }
+    const phaseInferenceError = nonBlankStringArrayConfigError(
+      (provider as { inferResponsesMessagePhaseModels?: unknown }).inferResponsesMessagePhaseModels,
+      "inferResponsesMessagePhaseModels",
+    );
+    if (phaseInferenceError) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["providers", redactSecretString(name), "inferResponsesMessagePhaseModels"],
+        message: phaseInferenceError,
       });
     }
     if (provider.codexAccountMode !== undefined || provider.codexDaybreakModel !== undefined) {
