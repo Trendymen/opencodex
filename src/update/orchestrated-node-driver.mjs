@@ -61,7 +61,8 @@ export async function applyNodeOrchestratedUpdate(request, deps) {
       runtimePid: live?.runtime.pid ?? null, planToken: plan.planToken,
       ...(owner ? { pnpmOwner: canonicalOrchestratedPnpmOwner(owner) } : {}) });
     const args = [deps.launcher, "update", "--version", plan.targetVersion, "--orchestrated-expect", expect,
-      "--orchestrated-result", channel.resultPath, ...(request.notAfter === undefined ? [] : ["--not-after", String(request.notAfter)])];
+      "--orchestrated-result", channel.resultPath, ...(request.notAfter === undefined ? [] : ["--not-after", String(request.notAfter)]),
+      ...(request.allowDowngrade === true && request.version === plan.targetVersion ? ["--allow-downgrade"] : [])];
     const child = deps.spawn(process.execPath, args, { env: { ...process.env, OCX_UPDATE_ORCHESTRATED_CHILD: "1", OCX_UPDATE_RESULT_CAPABILITY: channel.capability }, stdio: ["ignore", 2, 2] });
     started = true;
     const waited = await waitForOrchestratedChild(child, { overrunMs: (request.notAfter ?? start) + BOUND - Date.now() });

@@ -135,6 +135,8 @@ export interface HandleResponsesOptions {
   admissionScope?: AdmissionModelScope;
   /** Captured synchronously at ingress, before parsing or child replay can suspend. */
   advisorAdmissionPolicy?: import("../../types/admission-policy").CapturedAdmissionPolicy;
+  codexPassthroughTurn?: import("../../fork/codex-passthrough-turn").CodexPassthroughTurn;
+  codexSessionIdSynthesized?: boolean;
   /** Internal request-owned policy authorization; never read from client headers or body. */
   policyRequestScope?: PolicyRequestScope;
   /** Internal concrete selector chosen from the original policy evaluation. */
@@ -298,6 +300,8 @@ export interface HandleResponsesOptions {
    * checks paid consent and a pinned continuation's route against the destination the child sends to.
    */
   comboChildRoute?: { route?: RouteResult; identity?: string };
+  /** Check that the combo definition authorizing this encrypted V2 fallback is still current. */
+  officialApiAgentTaskFallbackIsCurrent?: () => boolean;
   /** `union` combo with no member whose window fits: the child keeps the loose direct admission. */
   comboContextDegraded?: boolean;
   /** A union combo admitted this image-bearing child through a dispatchable vision plan. */
@@ -406,6 +410,7 @@ export interface ResponsesRequestContext {
 
 /** Admission leases remain owned by the outer finally until explicitly transferred. */
 export interface ResponsesAdmissionState {
+  codexPassthroughPermissions?: import("../../fork/codex-passthrough-contract").CodexPassthroughPermissions;
   pendingHostAdmissionLease: UpstreamHostAdmissionLease | null;
   authCtx: CodexAuthContext;
 }
