@@ -178,6 +178,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
   if (url.pathname === "/api/debug" && req.method === "PUT") {
     let body: {
       debug?: unknown;
+      providerText?: unknown;
       usage?: unknown;
       injection?: unknown;
       claude?: unknown;
@@ -187,6 +188,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
     try { body = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
     if (body.reset === true) return jsonResponse(clearDebugSettings());
     if (body.reset === "debug" || body.reset === "provider") return jsonResponse(clearDebugSetting("debug"));
+    if (body.reset === "providerText" || body.reset === "provider-text") return jsonResponse(clearDebugSetting("providerText"));
     if (body.reset === "usage") return jsonResponse(clearDebugSetting("usage"));
     if (body.reset === "injection") return jsonResponse(clearDebugSetting("injection"));
     if (body.reset === "claude") return jsonResponse(clearDebugSetting("claude"));
@@ -196,7 +198,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
       return jsonResponse(getDebugSettings());
     }
     const partial: Partial<Record<DebugFlag, boolean>> = {};
-    for (const key of ["debug", "usage", "injection", "claude"] as const) {
+    for (const key of ["debug", "providerText", "usage", "injection", "claude"] as const) {
       if (body[key] === undefined) continue;
       if (typeof body[key] !== "boolean") return jsonResponse({ error: `${key} must be a boolean` }, 400);
       partial[key] = body[key];
@@ -228,7 +230,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
       }
     }
     if (Object.keys(partial).length === 0 && traceUpdate === undefined) {
-      return jsonResponse({ error: "provide debug/usage/injection/claude booleans, cursorClientToolTrace, or reset" }, 400);
+      return jsonResponse({ error: "provide debug/providerText/usage/injection/claude booleans, cursorClientToolTrace, or reset" }, 400);
     }
     if (traceUpdate) {
       const { armCursorClientToolTrace, disarmCursorClientToolTrace } = await import("../../adapters/cursor/client-tool-trace");
