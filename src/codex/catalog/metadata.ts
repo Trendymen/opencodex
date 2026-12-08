@@ -20,6 +20,7 @@ import { neutralizeIdentity } from "../../adapters/identity";
 import { filterCursorConfiguredModelsByLiveDiscovery } from "../../adapters/cursor/discovery";
 import { fetchCursorUsableModels } from "../../adapters/cursor/live-models";
 import { isCanonicalOpenAiForwardProvider, OPENAI_API_PROVIDER_ID, OPENAI_CODEX_PROVIDER_ID } from "../../providers/openai-tiers";
+import { isBareOpenAiGptOrReasoningSlug, isOpenAiNativeCleanupCandidate } from "../../providers/openai-model-identity";
 import {
   COMBO_NAMESPACE,
   comboModelId,
@@ -147,7 +148,7 @@ export function isNativeAliasCatalogEntry(entry: RawEntry): boolean {
 export function isUnsupportedOpenAiNativeSlug(slug: string): boolean {
   if (slug.includes("/")) return false;
   if (SUPPORTED_NATIVE_OPENAI_SLUGS.has(slug)) return false;
-  return /^(?:gpt|codex)-/.test(slug);
+  return isOpenAiNativeCleanupCandidate(slug);
 }
 
 /**
@@ -776,7 +777,7 @@ export function shouldUpgradeToUpstreamEntry(entry: RawEntry): boolean {
 // must equal the template, and build-derived fields must hold the exact values those builds wrote
 // (checked against rows generated at c320932c19^, the commit before GPT-6.2 was pinned).
 const HISTORICAL_CONFIGURED_TEMPLATES = [NATIVE_GPT61_SOL_MODEL, NATIVE_GPT6_SOL_MODEL] as const;
-const HISTORICAL_CONFIGURED_DESCRIPTION = /^OpenAI native model added through providers\.openai\.models; uses GPT-[0-9.]+-Sol capabilities\.$/;
+const HISTORICAL_CONFIGURED_DESCRIPTION = "OpenAI native model added through providers.openai.models; uses GPT-6-Sol capabilities.";
 const IDENTITY_FALLBACK_FIELDS: ReadonlySet<string> = new Set(["slug", "display_name", "description"]);
 // A Map, so a persisted key such as `constructor` never resolves to an inherited property.
 const HISTORICAL_DERIVED_FALLBACK_VALUES: ReadonlyMap<string, ReadonlyArray<unknown>> = new Map<string, ReadonlyArray<unknown>>([
@@ -785,8 +786,6 @@ const HISTORICAL_DERIVED_FALLBACK_VALUES: ReadonlyMap<string, ReadonlyArray<unkn
   ["opencodex_native_source_priority", [1]],
   // 90% of the 272,000-token window configured natives received.
   ["auto_compact_token_limit", [244_800]],
-  // Written only when WebSockets were enabled, and then as the template's own value.
-  ["prefer_websockets", [undefined, true]],
   // Account prompts never reach a borrowed row.
   ["availability_nux", [undefined]],
 ]);
@@ -794,15 +793,25 @@ const HISTORICAL_DERIVED_FALLBACK_VALUES: ReadonlyMap<string, ReadonlyArray<unkn
 function isUnchangedHistoricalConfiguredFallback(entry: RawEntry): boolean {
   const slug = entry.slug as string;
   if (entry.display_name !== configuredNativeOpenAiDisplayName(slug)) return false;
-  if (typeof entry.description !== "string" || !HISTORICAL_CONFIGURED_DESCRIPTION.test(entry.description)) return false;
+  if (entry.description !== HISTORICAL_CONFIGURED_DESCRIPTION) return false;
   return HISTORICAL_CONFIGURED_TEMPLATES.some(template => {
     // The projected template is what an earlier build copied, minus fields catalog rows never carry.
     const borrowed = template === slug ? null : upstreamNativeEntry(template);
     if (!borrowed) return false;
     neutralizeBorrowedInstructions(borrowed);
+    const hasWebsockets = Object.hasOwn(entry, "supports_websockets");
+    const hasPreference = Object.hasOwn(entry, "prefer_websockets");
+    if (hasWebsockets
+      ? entry.supports_websockets !== true
+        || hasPreference !== Object.hasOwn(borrowed, "prefer_websockets")
+        || !Bun.deepEquals(entry.prefer_websockets, borrowed.prefer_websockets)
+      : hasPreference) return false;
     const fields = new Set([...Object.keys(entry), ...Object.keys(borrowed)]);
     return [...fields].every(field => {
       if (IDENTITY_FALLBACK_FIELDS.has(field)) return true;
+      if (field === "supports_websockets" || field === "prefer_websockets") return true;
+      // Earlier GPT-6 Sol builds clamped the maximum window to 272,000.
+      if (field === "max_context_window" && template === NATIVE_GPT6_SOL_MODEL && entry[field] === 272_000) return true;
       const derived = HISTORICAL_DERIVED_FALLBACK_VALUES.get(field);
       return derived ? derived.includes(entry[field]) : Bun.deepEquals(entry[field], borrowed[field]);
     });
@@ -820,12 +829,11 @@ export function nativeOpenAiSlugs(): string[] {
   ));
 }
 
-const ACCOUNT_BOUND_OPENAI_NATIVE_PREFIX = /^(?:gpt-|o1-|o3-|o4-)/;
 const ACCOUNT_BOUND_OBSERVED_NATIVE_MARKER = "opencodex_account_observed_native";
 const ACCOUNT_BOUND_OBSERVED_SELECTORS_MARKER = "opencodex_account_observed_selectors";
 
 function isAccountBoundOpenAiNativeSlug(slug: string): boolean {
-  return !slug.includes("/") && ACCOUNT_BOUND_OPENAI_NATIVE_PREFIX.test(slug);
+  return isBareOpenAiGptOrReasoningSlug(slug);
 }
 
 /**

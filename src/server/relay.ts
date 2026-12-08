@@ -1,4 +1,5 @@
 import { carryProxyError } from "../lib/client-error-body";
+import { carryCodexPassthroughResponse } from "../fork/codex-passthrough-turn";
 import type { ResponsesTerminalStatus } from "../bridge";
 import {
   cyberPolicyErrorType,
@@ -43,6 +44,7 @@ import { recordClientWireRequestLog } from "./inference/client-wire-log";
 import { nativeResponseFingerprint } from "./responses/native-response-json";
 import { nativeResponseOutput } from "./responses/native-response-output";
 import { bareUpstreamError, guardBareCopy, isUntypedBareUpstreamError, MAX_BARE_ERROR_MESSAGE_CHARS, reduceBareUpstreamEvidence, type BareUpstreamError, type BareUpstreamEvidence } from "./bare-upstream-error";
+import { isCodexOverloadRetryTail } from "./request-log-terminal-status";
 
 const nativePassthroughSseResponses = new WeakSet<Response>();
 const eagerRelaySseResponses = new WeakSet<Response>();
@@ -525,11 +527,13 @@ export function relaySseWithFailedTail(
   upstream: AbortController,
   onClientGone?: (reason?: unknown) => void,
   opts?: { upstreamError?: string; terminalBoundary?: CodexSafetyBufferingFilterOptions; maskCredential?: (text: string) => string;
+    synthesizeTerminalFailure?: boolean;
     /** See {@link SseTerminalOutputBoundaryOptions.redactForwardedEvidence}. */
     redactForwardedEvidence?: (block: string) => string;
     /** Receives the exact payload of every synthesized bare-verdict tail, so a client-stream log can tell it from upstream. */
     onSyntheticTail?: (payload: string, verdict?: BareUpstreamError) => void },
 ): ReadableStream<Uint8Array> {
+  if (opts?.synthesizeTerminalFailure === false) return relayUnmodifiedCodexSse(body, upstream, createSseInspector({ allowResponseDone: true }), onClientGone);
   const reader = body.getReader();
   const encoder = new TextEncoder();
   const terminalBoundary = createSseTerminalOutputBoundary({ ...opts?.terminalBoundary, maskCredential: opts?.maskCredential, redactForwardedEvidence: opts?.redactForwardedEvidence });
@@ -539,6 +543,7 @@ export function relaySseWithFailedTail(
     value: Uint8Array,
   ): "terminal" | "output" | "buffered" => {
     const outbound = terminalBoundary.feed(value);
+    if (closed) return "terminal";
     if (outbound.byteLength > 0) controller.enqueue(outbound);
     if (!terminalBoundary.terminalSeen()) return outbound.byteLength > 0 ? "output" : "buffered";
 
@@ -566,6 +571,7 @@ export function relaySseWithFailedTail(
       try {
         for (;;) {
           const { done, value } = await reader.read();
+          if (closed) return;
           if (done) {
             const tail = terminalBoundary.finish();
             if (tail.byteLength > 0) controller.enqueue(tail);
@@ -576,7 +582,7 @@ export function relaySseWithFailedTail(
               // protocol terminal arrived. Make that state explicit so Codex
               // does not treat HTTP 200 + bare EOF as a retryable disconnect.
               const upstreamError = terminalBoundary.upstreamError() ?? opts?.upstreamError;
-              controller.enqueue(upstreamError === undefined
+              const failedTail = upstreamError === undefined
                 ? adapterEofIncompleteFrame(encoder)
                 : upstreamErrorTailFrame(
                   encoder,
@@ -587,10 +593,13 @@ export function relaySseWithFailedTail(
                   terminalBoundary.upstreamErrorCode(),
                   terminalBoundary.upstreamVerdict(),
                   opts?.onSyntheticTail,
-                ));
+                );
+              if (closed) return;
+              controller.enqueue(failedTail);
               controller.enqueue(doneFrame(encoder));
             }
             terminalBoundary.dispose();
+            closed = true;
             controller.close();
             return;
           }
@@ -598,12 +607,22 @@ export function relaySseWithFailedTail(
           if (result !== "buffered") return;
         }
       } catch (err) {
+        if (closed) return;
+        if (err instanceof CodexPrivateCredentialProtectionError) { terminalBoundary.dispose(); controller.error(err); upstream.abort(err); void reader.cancel(err).catch(() => {}); return; }
         let partial: Uint8Array = EMPTY_BYTES;
         let tailTerminal = false;
         try {
           partial = terminalBoundary.finish();
           tailTerminal = terminalBoundary.terminalSeen();
-        } catch {
+        } catch (finishError) {
+          if (closed) return;
+          if (finishError instanceof CodexPrivateCredentialProtectionError) {
+            terminalBoundary.dispose();
+            try { controller.error(finishError); } catch { /* client already torn down */ }
+            upstream.abort(finishError);
+            void reader.cancel(finishError).catch(() => {});
+            return;
+          }
           // A near-cap ambiguous delimiter tail may itself overflow at EOF.
           // Preserve the original read/framing failure and continue emitting
           // the bounded failed tail instead of letting cleanup throw again.
@@ -618,9 +637,11 @@ export function relaySseWithFailedTail(
             // Leading blank line terminates a partial SSE block so the failed frame parses cleanly.
             const refusalCode = terminalBoundary.upstreamRefusalCode();
             const refusalMessage = terminalBoundary.upstreamError();
-            controller.enqueue((refusalCode !== undefined || terminalBoundary.recognizedBareError()) && refusalMessage !== undefined
+            const failedTail = (refusalCode !== undefined || terminalBoundary.recognizedBareError()) && refusalMessage !== undefined
               ? refusalFailedTailFrame(encoder, refusalMessage, refusalCode, opts?.maskCredential, terminalBoundary.upstreamErrorType(), terminalBoundary.upstreamErrorCode(), terminalBoundary.upstreamVerdict(), opts?.onSyntheticTail)
-              : failedTailFrame(encoder, err, opts?.maskCredential));
+              : failedTailFrame(encoder, err, opts?.maskCredential);
+            if (closed) return;
+            controller.enqueue(failedTail);
           }
           controller.close();
         } catch { /* client already torn down */ }
@@ -628,6 +649,7 @@ export function relaySseWithFailedTail(
       }
     },
     cancel(reason) {
+      closed = true;
       terminalBoundary.dispose();
       if (onClientGone) onClientGone(reason);
       else upstream.abort(reason);
@@ -868,11 +890,12 @@ export function terminalStatusFromParsed(parsed: unknown, typedBareSeen = false)
  * envelope ends the turn only when it is the winning verdict, exactly as the client boundary,
  * the request row and the account inspector decide it.
  */
-export function createTerminalStatusTracker(): (parsed: unknown) => ResponsesTerminalStatus | null {
+export function createTerminalStatusTracker(allowResponseDone = false): (parsed: unknown) => ResponsesTerminalStatus | null {
   let evidence: BareUpstreamEvidence | undefined;
   return parsed => {
     evidence = reduceBareUpstreamEvidence(evidence, parsed);
-    return terminalStatusFromParsed(parsed, evidence?.typed === true);
+    return (allowResponseDone ? codexDoneTerminalStatus(parsed) : null)
+      ?? terminalStatusFromParsed(parsed, evidence?.typed === true);
   };
 }
 
@@ -1013,11 +1036,11 @@ export function responseWithDeferredRequestLog(
       // Logging re-wraps the response, and an in-process verdict does not survive a re-wrap on
       // its own. A replay refusal that lost it here would read to a later quota recorder or
       // Retry-After synthesizer as a 429 some upstream produced.
-      return carryReplayRefusal(response, carryProxyError(response, new Response(body, {
+      return carryCodexPassthroughResponse(response, carryReplayRefusal(response, carryProxyError(response, new Response(body, {
         status: response.status,
         statusText: response.statusText,
         headers: response.headers,
-      })));
+      }))));
     }
     if (isUsageDebugEnabled() && logCtx.usageDebugBodyKind === undefined) {
       logCtx.usageDebugBodyKind = response.body ? "other" : "none";
@@ -1045,11 +1068,11 @@ export function responseWithDeferredRequestLog(
     logCtx,
     () => recordFirstOutput(logCtx, start),
   );
-  return new Response(body, {
+  return carryCodexPassthroughResponse(response, new Response(body, {
     status: response.status,
     statusText: response.statusText,
     headers: response.headers,
-  });
+  }));
 }
 
 export function markNativePassthroughSseResponse(response: Response): Response {
@@ -1169,6 +1192,7 @@ export type SseInspector = {
 };
 
 export type SseInspectorHandlers = {
+  allowResponseDone?: boolean;
   onTerminal?: (status: ResponsesTerminalStatus, httpStatusOverride?: number) => void;
   logCtx?: RequestLogContext;
   /** Client-side reinspection leaves usage to the native raw-body observer. */
@@ -1247,7 +1271,8 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
   let sawTerminal = false;
   // A later completion after a provider verdict cannot become continuation state.
   let completionBlocked = false;
-  const classifyTerminal = createTerminalStatusTracker();
+  let rawDoneObserved = false;
+  const classifyTerminal = createTerminalStatusTracker(handlers.allowResponseDone);
   let disposed = false;
   let delimiterTail: Uint8Array = EMPTY_BYTES;
   let pendingLineFeed = false;
@@ -1396,9 +1421,14 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
         /* malformed SSE payloads remain best-effort/no-throw */
       }
     }
-    if (!reported && handlers.logCtx) {
+    const syntheticTail = handlers.logCtx && asJsonRecord(parsed)?.type === "response.failed"
+      && isCodexOverloadRetryTail(handlers.logCtx, payload);
+    const rawDoneEvent = handlers.allowResponseDone && asJsonRecord(parsed)?.type === "response.done";
+    if (!reported && !rawDoneObserved && handlers.logCtx) {
       const collectUsage = typeof handlers.collectUsage === "function" ? handlers.collectUsage() : handlers.collectUsage;
-      inspectResponseLogSsePayloadParsed(handlers.logCtx, payload, parsed, collectUsage);
+      const codexStatus = rawDoneEvent ? codexDoneTerminalStatus(parsed) : null;
+      const logEvent = codexDoneTerminalLogEvent(parsed, codexStatus) ?? parsed;
+      inspectResponseLogSsePayloadParsed(handlers.logCtx, payload, logEvent, collectUsage);
     }
     // Before any terminal handling: a consumer deciding on the whole turn must observe this
     // payload even when the terminal snapshot that follows no longer mentions it.
@@ -1508,17 +1538,22 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     if (!sawTerminal && (policyTerminal || (parsedEvent?.type === "response.completed" && status === "failed"))) {
       completionBlocked = true;
     }
+    const allowCompletedResponse = !completionBlocked;
+    if (!sawTerminal && status && rawDoneEvent) {
+      completionBlocked = true;
+      rawDoneObserved = true;
+    }
     if (status) sawTerminal = true;
     try {
       if (!reported && handlers.onTerminal && status) {
         reported = true;
         if (handlers.logCtx) {
           handlers.logCtx.transportPhase = "terminal_sse";
-          handlers.logCtx.terminalSource = "upstream";
+          handlers.logCtx.terminalSource = syntheticTail ? "synthetic" : "upstream";
         }
         handlers.onTerminal(status, policyTerminal ? 400 : undefined);
       }
-      if (status === "completed" && !completionBlocked && reconstructedTerminalResponse && handlers.onCompletedResponse) {
+      if (status === "completed" && allowCompletedResponse && reconstructedTerminalResponse && handlers.onCompletedResponse) {
         handlers.onCompletedResponse(reconstructedTerminalResponse);
       }
       if (status && reconstructedTerminalResponse && handlers.onTerminalResponse) {
@@ -1933,3 +1968,5 @@ export function sanitizePassthroughHeaders(upstream: Headers, options?: Passthro
   });
   return out;
 }
+import { codexDoneTerminalLogEvent, codexDoneTerminalStatus, relayUnmodifiedCodexSse } from "../fork/codex-passthrough-response";
+import { CodexPrivateCredentialProtectionError } from "../fork/codex-passthrough-secrets";

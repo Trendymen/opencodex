@@ -5,6 +5,8 @@ import { formatClientRetryAfter } from "../../lib/client-retry-after";
 import { SendBudgetExhaustedError, errorDestinationText, providerErrorDestinationLabel } from "../../lib/upstream-retry";
 import { appendLoadedToolDefinitions, toolLoadingModelMatches } from "../../claude/inbound-tool-loading";
 import { applyChatToolDispatch } from "../../claude/chat-tool-dispatch";
+import { resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
+import { preserveKimiAgentTaskRoutePermission } from "../../fork/spawn-agent-compat";
 import { isRec } from "../../claude/inbound-records";
 import { isOpenCodeGoResponsesUrl } from "../../adapters/opencode-go-additional-tools";
 import { buildResponsesTransport } from "../../adapters/openai-responses/transport";
@@ -100,6 +102,7 @@ import { resolveAdapter, resolveWireProtocolOverride } from "../adapter-resolve"
 import { applyReasoningDisplayPolicy } from "./core-normalize";
 import { codexWsExecutorBinding, fetchWithHeaderTimeout, physicalSendGuardInit, physicalSendObserverInit, providerFetch, sendWithConnectionPolicy } from "./fetch-helpers";
 import { providerConnectTimeoutMs, resolveConnectTimeoutMs } from "../../stall-timeout";
+import { codexPassthroughProviderFetch } from "../../fork/codex-passthrough-fetch";
 import { isLocalUpstream } from "../../lib/local-upstream";
 import { deepSeekImageFileBody, needsDeepSeekImageFiles } from "./deepseek-image-files";
 import type { ProviderFetchOptions } from "./fetch-helpers";
@@ -114,6 +117,7 @@ import { captureAccountAutoPauseAttempt } from "../../oauth/account-auto-pause";
 import { selectProactiveApiKeyTransport, transientRetryPolicyFor } from "../../providers/key-failover";
 import { distributedKeyPhysicalFetch, hasConflictingApiKeyHeaders } from "../../providers/api-key-response-ownership";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
+import { isOfficialOpenAiResponsesUrl } from "../../providers/openai-tiers-destination";
 import { providerConsumesCallerAuthorization } from "../../providers/caller-authorization";
 import { releaseCodexAuthContextProbeLease, stripCodexRuntimeProviderFields } from "../../codex/auth-context";
 import {
@@ -168,6 +172,7 @@ export async function prepareResponsesTransport(
     | "route"
     | "parsed"
     | "inboundWire"
+    | "officialApiComboAgentTask"
     | "selectedForwardHeaders"
     | "substituteMainCredential"
     | "translatorBudget"
@@ -177,7 +182,7 @@ export async function prepareResponsesTransport(
   >,
 ) {
   const { config, logCtx, options, req } = requestContext;
-  const { route, parsed, inboundWire, translatorBudget } = requestState;
+  const { route, parsed, inboundWire, translatorBudget, officialApiComboAgentTask } = requestState;
   const deferPhysicalAttribution = route.providerName === "github-copilot" && route.provider.authMode !== "forward";
   let copilotCandidate: { model: string; adapter: string; accountLogLabel?: string } | undefined;
   bindResponsesSpendTarget(logCtx);
@@ -754,8 +759,11 @@ export async function prepareResponsesTransport(
   /** Bind the negotiated wire adapter and its built requests to the serving credential's authority. */
   const resolveSelectionAdapter = (provider: OcxProviderConfig, retention = config.cacheRetention): ProviderAdapter => {
     if (copilotAutoAdapter) provider = { ...provider, adapter: copilotAutoAdapter };
-    const resolved = resolveAdapter(provider, retention, route.providerName);
-    bindCodexDaybreakWire(resolved, provider, route.modelId, admissionState.authCtx, requestState.substituteMainCredential, logCtx);
+    const adapterProvider = options.comboAttempt && provider.allowEncryptedV2AgentTasks === true
+      ? preserveKimiAgentTaskRoutePermission({ ...provider, allowEncryptedV2AgentTasks: false }, provider)
+      : provider;
+    const resolved = resolveAdapter(adapterProvider, retention, route.providerName);
+    bindCodexDaybreakWire(resolved, adapterProvider, route.modelId, admissionState.authCtx, requestState.substituteMainCredential, logCtx);
     // Capture this physical adapter's destination. A retry/rebind gets a fresh decision, and
     // each build projects a copy so unselected fallbacks retain the original tool catalog.
     const discovery = options.anthropicToolLoadingSource;
@@ -820,7 +828,12 @@ export async function prepareResponsesTransport(
       const parseResponseServed = resolved.parseResponse.bind(resolved);
       resolved.parseResponse = (...args) => { bindServedModel(args[0]); return parseResponseServed(...args); };
     }
-    if (route.provider.authMode === "forward") return resolved;
+    if (route.provider.authMode === "forward") {
+      const build = resolved.buildRequest.bind(resolved);
+      const permissions = resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: adapterProvider, inboundWire });
+      if (permissions) resolved.buildRequest = (requestParsed, incoming) => build(requestParsed, { ...incoming, codexPassthroughPermissions: permissions });
+      return resolved;
+    }
     const binding: DispatchBinding | undefined = route.provider.authMode === "oauth"
       ? oauthSelection && servingOAuthSnapshot
         ? { kind: "oauth", selection: { ...oauthSelection }, snapshot: servingOAuthSnapshot }
@@ -1108,7 +1121,8 @@ export async function prepareResponsesTransport(
           beforeCredentialSend();
           incoming.beforePhysicalSend?.();
         };
-        const fetch = providerFetch(route.provider, options.codexWsRuntimeIdentity, {
+        const fetch = codexPassthroughProviderFetch(route.provider, options.codexWsRuntimeIdentity, {
+          codexPassthroughPermissions: resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire: options.inboundWire ?? "responses" }),
           providerName: route.providerName, modelId: route.modelId, pacingSlotAcquired: true,
           pacingSlot: attemptSlot,
           turnScopedPacing: true,
@@ -1146,8 +1160,11 @@ export async function prepareResponsesTransport(
     }
     const stripWithheldAdvisorBeta = () => hostedAdvisorCredentialWithheld
       || (route.provider.adapter === "anthropic" && options.hostedAdvisorSpendScope?.optionalWithheld === true);
-    if (route.provider.authMode === "forward" && !hostedAdvisorDispatches.has(wireRequest)
+    if (route.provider.authMode === "forward" && !officialApiComboAgentTask && !hostedAdvisorDispatches.has(wireRequest)
       && !stripWithheldAdvisorBeta()) return undefined;
+    const officialApiTaskRefusal = officialApiComboAgentTask
+      ? new Error("Encrypted V2 combo task requires the official OpenAI Responses URL and selected API key")
+      : undefined;
     return async (input, init, execute, reacquirePacing) => {
       let destination = input;
       let dispatchInit = init;
@@ -1234,12 +1251,15 @@ export async function prepareResponsesTransport(
             // Copilot's local negotiation may refuse before this point, and spend admission
             // may still refuse at the HTTP executor. Its note follows that final admission.
             const deferredCopilotNote = route.providerName === "github-copilot" && route.provider.authMode !== "forward";
-            const deferAttemptNote = deferredCopilotNote || advisorCredential !== undefined || pinned !== undefined;
+            const deferAttemptNote = deferredCopilotNote || advisorCredential !== undefined || pinned !== undefined
+              || officialApiTaskRefusal !== undefined;
             if (!explicitAttemptCommit && !deferAttemptNote) commitKeyAttemptSend();
             // The WS executor dials its own socket: HTTP connection policy and body coding do not apply.
             // WS eligibility (egress, pacing, URL) was checked for the provider it was built for; a
             // provider reselected above was not, so it takes the HTTP fallback under its own route.
-            const physicalFetch = ((input, physicalInit) => ws?.provider === route.provider ? execute(input, physicalInit) : sendWithConnectionPolicy(
+            // Use the HTTP sender for an encrypted API combo task so the final URL is checked
+            // after plugin rewrites, before any request bytes leave.
+            const physicalFetch = ((input, physicalInit) => ws?.provider === route.provider && !officialApiComboAgentTask ? execute(input, physicalInit) : sendWithConnectionPolicy(
               passiveKeyPhysicalFetch(distributedKeyPhysicalFetch(anthropicBillingPhysicalFetch(fetchImpl, route.providerName, route.provider), route.providerName, route.provider, target), config, route.providerName, route.provider),
               input,
               { ...physicalInit, redirect: "manual",
@@ -1253,7 +1273,17 @@ export async function prepareResponsesTransport(
                   const attempt = logCtx.activeAttempt;
                   if (attempt?.sendCount) copilotReceipt = { attempt, ordinal: attempt.ordinal, sendCount: attempt.sendCount };
                 } : undefined),
-                ...(pinned || recoveryOwner || vertexAuthority || advisorCredential || stripAdvisorBeta ? physicalSendGuardInit((finalTarget, finalHeaders) => {
+                ...(pinned || recoveryOwner || vertexAuthority || advisorCredential || stripAdvisorBeta || officialApiTaskRefusal ? physicalSendGuardInit((finalTarget, finalHeaders) => {
+                    if (officialApiTaskRefusal) {
+                      const host = finalHeaders.get("host")?.toLowerCase();
+                      if (!options.officialApiAgentTaskFallbackIsCurrent?.() || !isOfficialOpenAiResponsesUrl(finalTarget)
+                        || (host !== undefined && host !== "api.openai.com")
+                        || binding?.kind !== "api-key" || !expectedKey || (route.provider.authMode ?? "key") !== "key"
+                        || finalHeaders.get("authorization") !== `Bearer ${expectedKey}`
+                        || hasConflictingApiKeyHeaders(finalHeaders.keys(), "authorization")) {
+                        throw officialApiTaskRefusal;
+                      }
+                    }
                     if (pinned && (!pinned.current() || !pinned.matches(finalTarget, finalHeaders))) {
                       throw new Error("Anthropic image recovery destination or credential changed before dispatch");
                     }
@@ -1272,6 +1302,9 @@ export async function prepareResponsesTransport(
             response = await fetchWithHeaderTimeout(target, dispatchInit, dispatchInit.signal ?? options.abortSignal ?? req.signal,
               resolveConnectTimeoutMs(connectTimeoutMs, { localUpstream: isLocalUpstream(target) }), requestParsed.stream, physicalFetch);
           } catch (error) {
+            if (officialApiTaskRefusal && error === officialApiTaskRefusal) {
+              return markProxyError(formatErrorResponse(400, "invalid_request_error", officialApiTaskRefusal.message));
+            }
             if (pinned || !advisorRefusal || error !== advisorRefusal || !hostedAdvisor || advisorRebuilt) throw error;
             const signal = dispatchInit.signal ?? options.abortSignal ?? req.signal;
             rebuildHostedAdvisor = async () => {
