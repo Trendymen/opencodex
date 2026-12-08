@@ -40,7 +40,7 @@ import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
 export { registerCommittedTerminalCooldownHandler } from "./request-log-committed-terminal";
 import { reportCommittedTerminalCooldown, type CommittedComboLogFields } from "./request-log-committed-terminal";
 import type { UpstreamCondition } from "../lib/upstream-condition";
-import { boundedServiceTier, errorDetailFor, projectErrorDetail } from "../usage/error-detail";
+import { boundedServiceTier, errorDetailFor, isUpstreamHttpStatus, projectErrorDetail, type UpstreamHttpStatusCarrier } from "../usage/error-detail";
 import { incompleteReasonDetail, upstreamErrorIsLocal, type FailureDetail } from "./request-log-failure-detail";
 import {
   appendUsageEntry,
@@ -128,7 +128,7 @@ export function cacheDiagnosticsObserving(): boolean {
   return cacheDiagnosticHooks()?.enabled() === true;
 }
 
-export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyLogContext, CommittedComboLogFields {
+export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorDiagnostics, UpstreamHttpStatusCarrier, LinkRequestLogCarrier, RequestBodyLogContext, CommittedComboLogFields {
   model: string;
   provider: string;
   client?: UsageClient;
@@ -173,9 +173,7 @@ export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorD
   /** In-memory only: conversationId holds the log-only Hermes digest, which a native id replaces. */
   conversationIdIsHermesFallback?: boolean;
   surface?: "claude" | "claude-desktop" | "grok";
-  /** The matched configured key's id. Set ONLY for admissionKind "configured" —
-   *  never a sentinel, so a hand-edited entry whose id happens to be "loopback"
-   *  cannot absorb unrelated traffic. */
+  /** The matched configured key's id, including optional attribution on loopback. */
   apiKeyId?: string;
   /** Which kind of admission opened this request. Carries no secret. */
   admissionKind?: "configured" | "environment" | "loopback";
@@ -339,7 +337,7 @@ export function rebindCacheDiagnosticBody(
   cacheDiagnosticHooks()?.rebind(body, draft);
 }
 
-export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyEntryField {
+export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDiagnostics, UpstreamHttpStatusCarrier, LinkRequestLogCarrier, RequestBodyEntryField {
   requestId: string;
   client?: UsageClient;
   clientName?: string;
@@ -360,9 +358,7 @@ export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDia
    * never conversation-derived.
    */
   localTerminalReason?: string;
-  /** The matched configured key's id. Set ONLY for admissionKind "configured" —
-   *  never a sentinel, so a hand-edited entry whose id happens to be "loopback"
-   *  cannot absorb unrelated traffic. */
+  /** The matched configured key's id, including optional attribution on loopback. */
   apiKeyId?: string;
   /** Which kind of admission opened this request. Carries no secret. */
   admissionKind?: "configured" | "environment" | "loopback";
@@ -569,6 +565,7 @@ export function requestLogEntryFromPersistedUsage(entry: PersistedUsageEntry): R
     ...modelIdentityLogFields(entry),
     ...daybreakProgramFields(entry),
     status: entry.status,
+    ...(isUpstreamHttpStatus(entry.upstreamHttpStatus) ? { upstreamHttpStatus: entry.upstreamHttpStatus } : {}),
     durationMs: entry.durationMs,
     // Closed code, condition, failure detail and quota reset; legacy upstream text is read once and dropped.
     ...errorDetailFor(entry),
@@ -788,6 +785,7 @@ export function addRequestLog(entry: RequestLogEntry) {
       ...(entry.responseServiceTier ? { responseServiceTier: entry.responseServiceTier } : {}),
       ...(entry.tierOutcome ? { tierOutcome: entry.tierOutcome } : {}),
       status: entry.status,
+      ...(isUpstreamHttpStatus(entry.upstreamHttpStatus) ? { upstreamHttpStatus: entry.upstreamHttpStatus } : {}),
       durationMs: entry.durationMs,
       ...(entry.firstOutputMs !== undefined ? { firstOutputMs: entry.firstOutputMs } : {}),
       ...(entry.genStartMs !== undefined ? { genStartMs: entry.genStartMs } : {}),
@@ -1540,6 +1538,7 @@ function writeFinalRequestLog(
       : logCtx.errorCode ?? bareVerdictRowErrorCode(logCtx) ?? requestLogErrorCode(attemptStatus, logCtx.upstreamError, logCtx.terminalErrorCode, false);
     if (attemptErrorCode) logCtx.activeAttempt.errorCode = attemptErrorCode;
     else delete logCtx.activeAttempt.errorCode;
+    if (isUpstreamHttpStatus(logCtx.upstreamHttpStatus)) logCtx.activeAttempt.upstreamHttpStatus = logCtx.upstreamHttpStatus;
   }
   // Derived and stamped in a sibling module, before the attempt snapshot below. Every input is
   // a closed value; the open error strings are deliberately not among them.
@@ -1682,6 +1681,7 @@ function writeFinalRequestLog(
     ...modelIdentityLogFields(logCtx),
     ...daybreakProgramFields(logCtx),
     status: effectiveStatus,
+    ...(isUpstreamHttpStatus(logCtx.upstreamHttpStatus) ? { upstreamHttpStatus: logCtx.upstreamHttpStatus } : {}),
     durationMs,
     ...(logCtx.firstOutputMs !== undefined ? { firstOutputMs: logCtx.firstOutputMs } : {}),
     ...generationWindowFields(logCtx, start),
@@ -1903,6 +1903,7 @@ export function noteProviderAttemptSend(
     sealRequestAttemptIdentity(attempt, logCtx.provider, attempt.adapter, next);
     recordAttemptCredentialSource(attempt, providerName, provider, attempt.adapter);
   }
+  delete logCtx.upstreamHttpStatus; if (attempt) delete attempt.upstreamHttpStatus;
   noteAttemptSend(attempt, inputTokenEstimate, recovery);
   if (attempt && keyUsageOwners.has(attempt)) {
     keyWireUsageBaselines.set(attempt, cloneKeyUsage(attempt.usage));

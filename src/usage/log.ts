@@ -33,7 +33,7 @@ import { requestBodyField, type RequestBodyFacts } from "./request-body";
 import { ACCOUNT_LOG_LABEL_RE, CODEX_ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
 import { claudeCompatibilityReason, normalizeClaudeFeatureCodes, type ClaudeFeatureCode } from "../claude/compatibility";
 import type { UpstreamCondition } from "../lib/upstream-condition";
-import { errorDetailFor, normalizeLogErrorCode } from "./error-detail";
+import { errorDetailFor, isUpstreamHttpStatus, normalizeLogErrorCode } from "./error-detail";
 import type { CodexWsStageRecord, CodexWsTerminalEvent } from "../server/responses/codex-ws-wire";
 import {
   ATTEMPT_RECOVERY_KIND_ROSTER,
@@ -118,6 +118,7 @@ export function isKnownCacheTelemetryProvenance(value: unknown): value is CacheT
 }
 
 export interface PersistedUsageAttempt {
+  upstreamHttpStatus?: number;
   ordinal: number;
   provider: string;
   /** Absent on historic attempts and routes whose subscription attribution is unknown. */
@@ -285,6 +286,7 @@ export function normalizeRequestSpend(value: unknown): PersistedRequestSpend | u
 }
 
 export interface PersistedUsageEntry extends LinkRequestLogCarrier, DaybreakProgramFields {
+  upstreamHttpStatus?: number;
   requestedAlias?: string;
   requestId: string;
   /** Best-effort classified client; absent only for records predating attribution. */
@@ -301,8 +303,7 @@ export interface PersistedUsageEntry extends LinkRequestLogCarrier, DaybreakProg
   provider: string;
   model: string;
   surface?: "claude" | "claude-desktop" | "grok";
-  /** Matched configured key id; absent for environment/loopback admissions and
-   *  for every row written before attribution existed. */
+  /** Matched configured key id. May be present on a loopback row with Relay attribution. */
   apiKeyId?: string;
   admissionKind?: "configured" | "environment" | "loopback";
   /** The inbound wire, not the client product — see `surface`. */
@@ -789,6 +790,7 @@ function normalizeUsageAttempt(raw: unknown): PersistedUsageAttempt | null {
     model: attempt.model,
     adapter: attempt.adapter,
     status: attempt.status,
+    ...(isUpstreamHttpStatus(attempt.upstreamHttpStatus) ? { upstreamHttpStatus: attempt.upstreamHttpStatus } : {}),
     durationMs: attempt.durationMs,
     // Absent by default; only the literal `true` marker survives the round trip.
     ...(attempt.streamAborted === true ? { streamAborted: true } : {}),
@@ -1118,6 +1120,7 @@ function normalizeUsageEntry(entry: PersistedUsageEntry): PersistedUsageEntry {
     ...(responseServiceTier ? { responseServiceTier } : {}),
     ...(tierOutcome ? { tierOutcome } : {}),
     status: entry.status,
+    ...(isUpstreamHttpStatus(entry.upstreamHttpStatus) ? { upstreamHttpStatus: entry.upstreamHttpStatus } : {}),
     durationMs: entry.durationMs,
     ...(isNonNegativeFiniteNumber(entry.firstOutputMs)
       ? { firstOutputMs: entry.firstOutputMs }
