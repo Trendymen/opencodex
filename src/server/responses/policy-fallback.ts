@@ -20,6 +20,14 @@ import { fallbackTriggerForStatus, guardFallbackHop } from "../../routing/fallba
 import { captureAdmissionPolicy } from "../capture-admission-policy";
 import { captureHostedAdvisorSpendScope } from "./hosted-advisor-spend";
 import { upstreamCodeForComboFailure } from "../../bridge/errors";
+import { captureCodexPassthroughTurn, codexPassthroughSourceRequired, releaseCodexPassthroughTurnSource, carryCodexPassthroughResponse } from "../../fork/codex-passthrough-turn";
+import { codexOverloadSource } from "../../fork/codex-overload-provenance";
+import { relayCodexOverloadRetry } from "../../fork/codex-overload-retry";
+import { isEagerRelaySseResponse, isNativePassthroughSseResponse, markEagerRelaySseResponse, markNativePassthroughSseResponse } from "../relay";
+import { hasResponseMediaType } from "../../lib/http-response-semantics";
+import { noteRelaySyntheticTail } from "../request-log-terminal-status";
+import { createTranslatorBudget } from "../../lib/translator-budget";
+import { finalizeAccountLease, finalizeOwnedTranslatorBudget } from "./core-lifetime";
 
 type CoreHandler = typeof handleResponsesCore;
 type CoreOptions = Parameters<CoreHandler>[3];
@@ -192,7 +200,7 @@ function finishFailedPolicyAttempt(logCtx: RequestLogContext, status: number): L
  * failure. The initial policy trace remains the canonical selection evidence;
  * physical retries continue to accumulate in the existing request attempts.
  */
-export async function handleResponsesWithPolicyFallback(
+async function handleResponsesWithPolicyFallbackInner(
   req: Request,
   config: OcxConfig,
   logCtx: RequestLogContext,
@@ -359,6 +367,42 @@ export async function handleResponsesWithPolicyFallback(
   }
 
   return response;
+}
+
+export async function handleResponsesWithPolicyFallback(
+  req: Request, config: OcxConfig, logCtx: RequestLogContext, options: CoreOptions = {}, deps: PolicyFallbackDeps = {},
+): Promise<Response> {
+  const turn = options.codexPassthroughTurn ?? captureCodexPassthroughTurn(config.providers, options.inboundWire ?? "responses");
+  if (!turn || options.codexPassthroughTurn) return handleResponsesWithPolicyFallbackInner(req, config, logCtx, options, deps);
+  if (!codexPassthroughSourceRequired(turn)) return handleResponsesWithPolicyFallbackInner(req, config, logCtx, { ...options, codexPassthroughTurn: turn }, deps);
+  const budget = options.translatorBudget ?? createTranslatorBudget();
+  const signal = options.abortSignal ?? req.signal;
+  const release = () => { releaseCodexPassthroughTurnSource(turn); signal.removeEventListener("abort", release); };
+  if (signal.aborted) release(); else signal.addEventListener("abort", release, { once: true });
+  try {
+    const response = await handleResponsesWithPolicyFallbackInner(req, config, logCtx, { ...options, codexPassthroughTurn: turn, translatorBudget: budget }, deps);
+    const overloadSource = codexOverloadSource(response);
+    let clientResponse = response;
+    if (overloadSource && response.ok && response.body && hasResponseMediaType(response.headers, "text/event-stream")
+      && (logCtx.client === "codex_cli" || logCtx.client === "codex_desktop" || logCtx.client === "codex_ide")
+      && !signal.aborted) {
+      const headers = new Headers(response.headers);
+      headers.delete("content-length");
+      clientResponse = new Response(relayCodexOverloadRetry(response.body, overloadSource, signal,
+        payload => noteRelaySyntheticTail(logCtx, payload, undefined, true)), {
+        status: response.status, statusText: response.statusText, headers,
+      });
+      carryCodexPassthroughResponse(response, clientResponse);
+      if (isNativePassthroughSseResponse(response)) markNativePassthroughSseResponse(clientResponse);
+      if (isEagerRelaySseResponse(response)) markEagerRelaySseResponse(clientResponse);
+    }
+    const final = options.translatorBudget ? clientResponse : finalizeOwnedTranslatorBudget(clientResponse, budget, signal);
+    return finalizeAccountLease(final, release, release);
+  } catch (error) {
+    release();
+    if (!options.translatorBudget) budget.dispose();
+    throw error;
+  }
 }
 
 export const handleResponses = handleResponsesWithPolicyFallback;

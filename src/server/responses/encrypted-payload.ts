@@ -95,6 +95,8 @@ import {
 } from "../relay";
 import { hasResponsesItemIdRepair, relaySseWithResponsesItemIdRepair } from "../responses-item-id-repair";
 import type { EffectiveSubagentRoster, SpawnAgentSurface } from "../../codex/catalog";
+import { isBackendTaskCiphertext, looksLikeUnknownOpaqueSlot, OMITTED_ENCRYPTED_CONTENT_TEXT } from "../../lib/agent-task-ciphertext";
+export { backendTaskCiphertextRuns, isBackendTaskCiphertext, OMITTED_ENCRYPTED_CONTENT_TEXT } from "../../lib/agent-task-ciphertext";
 
 
 export function looksLikeBackendCiphertext(payload: string): boolean {
@@ -104,17 +106,6 @@ export function looksLikeBackendCiphertext(payload: string): boolean {
   // lowered by the compatibility path below rather than poisoning every later native replay.
   return isStructurallyValidFernetToken(payload);
 }
-
-/**
- * Pre-route compatibility keeps an encoded-looking unknown slot opaque until the destination is
- * known. A routed destination strips that slot instead of exposing possible truncated ciphertext;
- * the canonical backend later applies the stricter structural classifier.
- */
-function looksLikeUnknownOpaqueSlot(payload: string): boolean {
-  return payload.length >= 64 && /^[A-Za-z0-9+/=_-]+$/.test(payload);
-}
-
-
 
 /**
  * Backend-minted ciphertext runs are Fernet tokens (base64url, version byte 0x80).
@@ -259,6 +250,56 @@ function splitFernetParts(content: unknown[]): Set<object> {
   return protectedParts;
 }
 
+const STRICT_NEW_TASK_HEADER = /^Message Type[ \t]*:[ \t]*NEW_TASK[ \t]*\r?\nTask name[ \t]*:[ \t]*(\S+)[ \t]*\r?\nSender[ \t]*:[ \t]*(\S+)[ \t]*\r?\nPayload[ \t]*:[ \t]*(?:\r?\n)?$/;
+
+function currentAgentMessage(input: unknown): Record<string, unknown> | null {
+  if (!Array.isArray(input)) return null;
+  let index = input.length - 1;
+  while (index >= 0) {
+    const item = input[index];
+    const type = item && typeof item === "object" ? (item as { type?: unknown }).type : undefined;
+    if (type !== "compaction_trigger" && type !== "additional_tools" && type !== "configuration_update") break;
+    index -= 1;
+  }
+  const item = input[index];
+  return item && typeof item === "object" && (item as { type?: unknown }).type === "agent_message"
+    ? item as Record<string, unknown>
+    : null;
+}
+
+/**
+ * Accept only the current codex-rs NEW_TASK shape that can safely be submitted
+ * to the opt-in backend recovery endpoint. In particular, a `gAAAA` string in
+ * ordinary text, reasoning, history, or an ambiguous multipart agent message
+ * is never a recovery candidate.
+ */
+export function strictBackendEncryptedAgentTaskContentPart(input: unknown): object | null {
+  const item = currentAgentMessage(input);
+  if (!item || typeof item.author !== "string" || typeof item.recipient !== "string") return null;
+  const content = item.content;
+  if (!Array.isArray(content) || content.length !== 2) return null;
+
+  const header = content[0] as { type?: unknown; text?: unknown } | null;
+  const encrypted = content[1] as { type?: unknown; encrypted_content?: unknown } | null;
+  if (
+    !header
+    || (header.type !== "input_text" && header.type !== "text")
+    || typeof header.text !== "string"
+    || !encrypted
+    || encrypted.type !== "encrypted_content"
+    || typeof encrypted.encrypted_content !== "string"
+    || !isBackendTaskCiphertext(encrypted.encrypted_content)
+    || structurallyValidFernetTokens(encrypted.encrypted_content).length > 0
+  ) return null;
+
+  const match = STRICT_NEW_TASK_HEADER.exec(header.text);
+  return match && match[1] === item.recipient && match[2] === item.author ? encrypted : null;
+}
+
+export function hasStrictBackendEncryptedAgentTask(input: unknown): boolean {
+  return strictBackendEncryptedAgentTaskContentPart(input) !== null;
+}
+
 export function hasUnreadableEncryptedAgentTask(input: unknown): boolean {
   if (!Array.isArray(input)) return false;
 
@@ -344,9 +385,6 @@ export function hasEncryptedContentPart(content: unknown): boolean {
 }
 
 
-/** The marker `prepareOpaqueBlobRecovery` already substitutes for an undecryptable part. */
-export const OMITTED_ENCRYPTED_CONTENT_TEXT = "[encrypted content omitted]";
-
 /**
  * The Fernet WIRE shape, without validating the body: version prefix, base64url alphabet, and a
  * canonical encoded length. Free text is judged by this rather than by
@@ -431,6 +469,55 @@ export function stripAgentMessageCiphertextInPlace(input: unknown): number {
   return repaired;
 }
 
+/**
+ * Replay poison guard for tool-call history. A model switch can leave an encrypted
+ * collaboration call (typically a historical spawn_agent) in the conversation; a routed model
+ * that copies that shape forwards ciphertext the backend has already refused to decrypt for
+ * this caller. Rewrite only argument text that validates as backend task ciphertext: the same
+ * strictness the agent_message text path uses, so a digest or ordinary base64 argument is never
+ * touched. Non-collaboration calls cannot carry these tokens in a meaningful slot, but the
+ * rewrite is keyed to content, not tool name, because the poisoned call has been observed with
+ * both the native and lowered names. Custom tool calls are not rewritten: their payload field
+ * is `input`, and no poisoned delegation has been observed on that wire.
+ */
+export function stripToolCallCiphertextArgumentsInPlace(input: unknown): number {
+  if (!Array.isArray(input)) return 0;
+  let repaired = 0;
+  for (let index = 0; index < input.length; index += 1) {
+    const item = input[index];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (record.type !== "function_call") continue;
+    let args: unknown = record.arguments;
+    if (typeof args === "string") {
+      const replaced = textWithoutCiphertext(args);
+      if (replaced === args) continue;
+      input[index] = { ...record, arguments: replaced };
+      repaired += 1;
+      continue;
+    }
+    if (!args || typeof args !== "object" || Array.isArray(args)) continue;
+    const argsRecord = args as Record<string, unknown>;
+    let changed = false;
+    const next: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(argsRecord)) {
+      if (typeof value === "string") {
+        const replaced = textWithoutCiphertext(value);
+        if (replaced !== value) {
+          next[key] = replaced;
+          changed = true;
+          continue;
+        }
+      }
+      next[key] = value;
+    }
+    if (!changed) continue;
+    input[index] = { ...record, arguments: next };
+    repaired += 1;
+  }
+  return repaired;
+}
+
 /** Free text: drop embedded token runs, and replace a slot that is nothing but a token. */
 function textWithoutCiphertext(text: string): string {
   const scan = fernetTokenRuns(text);
@@ -510,7 +597,10 @@ function contentWithoutCiphertext(content: unknown[]): unknown[] {
 
 export function sanitizeEncryptedContentInPlace(
   input: unknown,
-  options: { preserveUnknownOpaqueSlots?: boolean } = {},
+  options: {
+    preserveUnknownOpaqueSlots?: boolean;
+    preserveEncryptedContentParts?: ReadonlySet<object>;
+  } = {},
 ): number {
   if (!Array.isArray(input)) return 0;
   let rewritten = 0;
@@ -545,7 +635,8 @@ export function sanitizeEncryptedContentInPlace(
         const payload = (child as { encrypted_content: string }).encrypted_content;
         const preserveUnknown = options.preserveUnknownOpaqueSlots === true
           && looksLikeUnknownOpaqueSlot(payload);
-        if (!protectedFragments.has(child) && !looksLikeBackendCiphertext(payload) && !preserveUnknown) {
+        const preserveStrictPart = options.preserveEncryptedContentParts?.has(child) === true;
+        if (!protectedFragments.has(child) && !looksLikeBackendCiphertext(payload) && !preserveUnknown && !preserveStrictPart) {
           const parts = encryptedSlotParts(payload);
           frame.node.splice(frame.index, 1, ...parts);
           rewritten += 1;

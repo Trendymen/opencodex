@@ -7,17 +7,24 @@ import { preparedInputRefusal } from "./input-admission-response";
 import { clientFacingModelLabel, clientFacingModelText } from "../../lib/error-destination";
 import { markProxyError } from "../../lib/client-error-body";
 import { completeClaudeBridgePoolIdentity } from "../claude-bridge-pool-session";
+import { captureParsedCodexSource, prepareCanonicalCodexRequest, rewriteCodexAnnotationInstructions, sanitizeCanonicalCodexInput, CodexContinuationUnavailableError } from "../../fork/codex-passthrough-request";
+import { bindCodexRequestHistory, CodexRecoveredInputUnavailableError } from "../../fork/codex-passthrough-source";
+import { codexPassthroughSourceRequired, retainCodexPassthroughTurnSource, codexPassthroughRequestSource, resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
+import { routedCodexPassthroughPermissions } from "../../fork/codex-passthrough-routing";
+import { codexAccountSoftPrecheckOptions } from "../../fork/codex-passthrough-local-errors";
+import { hasUnreadableOrStrictEncryptedAgentTask } from "../../fork/passthrough-agent-task-recovery";
 import type { HandleResponsesOptions, ResponsesRequestContext, ResponsesAdmissionState, ResponsesDispatchers } from "./core-options";
-import type { RequestLogContext } from "../request-log";
 import { addProtocolEntryReason } from "../../protocols/trace";
 import { admitsHostedAdvisor, scopedAnthropicServerTools } from "../messages-native-scope";
 import { advisorServerToolDestination } from "../../adapters/anthropic/advisor-tool";
 import { leaveDirectLaneIfRerouted, restoreDirectRequestConversation, routeEvidence } from "./request-prepare-direct-lane";
+import { commandCodeDecisionRouteRefusal } from "./command-code-decision-refusal";
 import { capturePolicyRequestRoute, assertPolicyNormalizedRoute, recordPolicyPreparedDestination, policyCandidateRefusalResponse, markPolicyCandidateRefusal, MandatoryToolChoiceUnavailableError, mandatoryToolChoiceUnavailableResponse } from "./policy-request-scope";
 import {
   agentTaskRecoveryConfig,
   restoreCachedEncryptedAgentTasks,
   recoverEncryptedAgentTaskWithResult,
+  replaceTimedOutEncryptedAgentTaskWithNotice,
 } from "./agent-task-recovery";
 import { admitParsedJsonRequestBody, readJsonRequestBody, resolveInboundBodyLimitBytes, takeParsedRequestBody } from "../request-decompress";
 import {
@@ -50,9 +57,8 @@ import {
   toolLoopPinnedPick,
 } from "./combo-tool-loop-pin";
 import {
-  sessionLaneIdFromRequest, conversationIdFromResponsesRequest, assignNativeLogConversationId,
-  fillHermesLogConversationFallback, nativeLogConversationIdFromHeaders, sessionIdHeaderFromRequest,
-  promotePromptCacheKeySession, reasoningReplayConversationIdFromResponsesRequest,
+  sessionLaneIdFromRequest, conversationIdFromResponsesRequest, sessionIdHeaderFromRequest,
+  promotePromptCacheKeySession,
 } from "../request-log-conversation";
 import { contextPrincipalIdOf, resolveContextPrincipal } from "../auth-cors";
 import { responseTurnMembership } from "./turn-membership";
@@ -66,9 +72,10 @@ import {
 import { sanitizeLogMetadataString } from "../../lib/redact";
 import { markFollowedShadowRoute, rememberConversationProvider, refreshConversationProvider, resolveConversationRoutingContext, shadowCallTargetModel } from "./shadow-follow-conversation";
 import {
-  hasUnreadableEncryptedAgentTask,
   sanitizeEncryptedContentInPlace,
+  strictBackendEncryptedAgentTaskContentPart,
   stripAgentMessageCiphertextInPlace,
+  stripToolCallCiphertextArgumentsInPlace,
 } from "./encrypted-payload";
 import {
   codexPoolAffinityKey,
@@ -100,7 +107,7 @@ import { anthropicSessionKeyFromParts } from "../../oauth/anthropic-routing";
 import { configuredAnthropicInstance } from "../../providers/anthropic-instance";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { bindTurnTerminationScope, rememberDeliveredFinalAnswer } from "../../responses/turn-termination";
-import { beginRequestAttempt, finishRequestAttempt, markLocalRequestLogRefusal, noteAttemptSend, noteCodexSelectionAffinity, observeCacheDiagnosticInbound, rebindCacheDiagnosticBody, requestLogSpeedLabel, readConfiguredCodexServiceTier, usageFromResponsesPayload } from "../request-log";
+import { beginRequestAttempt, finishRequestAttempt, markLocalRequestLogRefusal, noteAttemptSend, noteCodexSelectionAffinity, observeCacheDiagnosticInbound, rebindCacheDiagnosticBody, usageFromResponsesPayload } from "../request-log";
 import type { PersistedUsageAttempt } from "../../usage/log";
 import type { RouteResult } from "../../router";
 import {
@@ -117,6 +124,7 @@ import {
 import { comboTargetRequiresConsent, liveComboSendRequiresConsent } from "./combo-admission-snapshot";
 import { resolvePolicyProfileId } from "../../routing/profile";
 import { OPENAI_CODEX_PROVIDER_ID, isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
+import { isOfficialOpenAiComboAgentTaskRoute } from "../../fork/official-openai-combo-agent-task";
 import { resolveNativeReasoningRetention } from "../../config/schema/native-reasoning-retention";
 import { isThreadSpawnRequest } from "../effort-policy";
 import {
@@ -143,6 +151,8 @@ import {
   canPassThroughEncryptedV2AgentTask,
   applyFinalRouteRequestNormalization,
   previewXaiOauthWireModel,
+  prepareResponsesReplayContext,
+  snapshotCurrentTurnToolCatalog,
 } from "./core-normalize";
 import {
   cachedDeniedCodexAccountIdsForModel,
@@ -177,13 +187,6 @@ import {
   routeAllowedByScope,
 } from "../admission-model-scope";
 import type { ClientToolCatalogRestriction } from "../../lib/empty-tool-catalog";
-import {
-  currentTurnWireToolCatalogBody,
-  hasExplicitEmptyToolCatalog,
-  collectDeclaredWireToolNames,
-  collectTranslatedHostedToolNames,
-  collectDeclaredBareCustomWireToolNames,
-} from "../responses-undeclared-tool-guard";
 import {
   preAuthUpstreamHostCircuitKey,
   upstreamHostCircuitOpenResponse,
@@ -224,7 +227,16 @@ export async function prepareResponsesRequest(
   try {
     const limit = resolveInboundBodyLimitBytes(config.maxInboundBodyBytes);
     const attached = takeParsedRequestBody(req);
-    body = attached ? admitParsedJsonRequestBody(attached.body, limit, translatorBudget) : await readJsonRequestBody(req, translatorBudget, limit);
+    if (attached) {
+      body = admitParsedJsonRequestBody(attached.body, limit, translatorBudget);
+      if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
+      captureParsedCodexSource(options.codexPassthroughTurn, body, translatorBudget, req);
+    } else {
+      body = await readJsonRequestBody(req, translatorBudget, limit, {
+        onDecodedJson: codexPassthroughSourceRequired(options.codexPassthroughTurn)
+          ? capture => retainCodexPassthroughTurnSource(options.codexPassthroughTurn, capture, translatorBudget, req) : undefined,
+      });
+    }
   } catch (err) {
     if (options.abortSignal?.aborted || req.signal.aborted) {
       return clientCancelledResponse();
@@ -411,9 +423,7 @@ export async function prepareResponsesRequest(
       onRequestBodyRead: undefined,
     });
   }
-  let unreadableEncryptedAgentTask = hasUnreadableEncryptedAgentTask(
-    (body as { input?: unknown } | undefined)?.input,
-  );
+  let unreadableEncryptedAgentTask = hasUnreadableOrStrictEncryptedAgentTask(body, agentTaskRecovery !== null);
   const inboundClientThreadId = req.headers.get("x-codex-parent-thread-id")?.trim() || undefined;
   // The request's OWN thread, which `x-codex-parent-thread-id` is not: parallel children of one
   // parent all present the same parent id. `codexConversationIdentity` already reads this header
@@ -424,6 +434,7 @@ export async function prepareResponsesRequest(
   const replayThreadId = strictReplay ? inboundOwnThreadId : inboundClientThreadId;
   const cursorClientThreadId = codexPoolAffinityKey(req.headers);
   const originalBody = body;
+  let deferredReplayFailure: ReturnType<typeof previousResponseReplayFailure>;
   if (options.comboReplaySnapshot) {
     copyPreviousResponseReplayProvenance(options.comboReplaySnapshot.sourceBody, body);
   } else {
@@ -434,7 +445,7 @@ export async function prepareResponsesRequest(
       console.warn("[opencodex] refusing continuation because the client task scope does not match replay state");
     }
     // Local replay failures require full client replay.
-    if (replayFailure) {
+    if (replayFailure && (replayFailure.reason === "scope_mismatch" || !codexPassthroughSourceRequired(options.codexPassthroughTurn))) {
       failLinkTurnExpansion(options.linkTurn, req, logCtx, body, replayFailure.reason);
       const { code } = replayFailure;
       if (strictReplay) {
@@ -467,11 +478,14 @@ export async function prepareResponsesRequest(
       ));
     }
   }
+  deferredReplayFailure = previousResponseReplayFailure(body);
+  const linkExpansionBody = body;
+  bindCodexRequestHistory(codexPassthroughRequestSource(options.codexPassthroughTurn), body);
   const previousResponseInputExpanded = options.comboReplaySnapshot?.previousResponseInputExpanded
     ?? (body !== originalBody
       && typeof (body as { previous_response_id?: unknown }).previous_response_id === "string");
   // Remote Link holds and request-log fields (design T4 sections 5, 9.1): the expanded input, before any upstream I/O.
-  if (!options.comboReplaySnapshot) observeLinkTurnExpansion(options.linkTurn, req, logCtx, body, previousResponseInputExpanded ? "chained"
+  if (!options.comboReplaySnapshot && !deferredReplayFailure) observeLinkTurnExpansion(options.linkTurn, req, logCtx, body, previousResponseInputExpanded ? "chained"
     : body && typeof body === "object" && typeof (body as { previous_response_id?: unknown }).previous_response_id === "string" ? "unexpanded" : "none");
   options.responsesInstructionImage ||= responsesHasInstructionImage(body);
   options.responsesFileImage ||= responsesHasFileImage(body);
@@ -508,10 +522,11 @@ export async function prepareResponsesRequest(
     req,
     config,
     admission: options.admission,
-        promptCacheKeyIsSharedCohort: options.promptCacheKeyIsSharedCohort,
+    promptCacheKeyIsSharedCohort: options.promptCacheKeyIsSharedCohort,
   });
   // Substitutes a known snapshot now; a new catalog is only stored once the request is prepared.
   const commitSkillsSnapshot = snapshotSkillsCatalogInBody(body, skillsSnapshotScopeKey, config);
+  rewriteCodexAnnotationInstructions(body);
 
   const turnMembership = responseTurnMembership(req, config, options.admission);
   if (turnMembership && body && typeof body === "object" && "input" in body && Array.isArray(body.input)) {
@@ -521,6 +536,7 @@ export async function prepareResponsesRequest(
   let parsed: OcxParsedRequest;
   let toolBridgeMaps: ReturnType<typeof buildToolBridgeMaps>;
   let clientToolCatalogRestriction: ClientToolCatalogRestriction | undefined;
+  let toolBridgeRetainedBytes = 0;
   try {
     parsed = parseRequest(body);
     // Antigravity direct lane: the body carried only the request settings, so the parse above
@@ -529,23 +545,7 @@ export async function prepareResponsesRequest(
     if (options.directRequest) parsed = options.directRequest.decode(parsed);
     parsed._nativeReasoningRetention = resolveNativeReasoningRetention(config);
     parsed._admissionPrincipalId = replayPrincipal;
-    // Capture before route rewrites or hosted sidecars can add tools; replayed catalogs are history.
-    // Direct decoders already own current function names (including legacy Chat functions).
-    // Project only those names; bridging the conversation would retain its reasoning twice.
-    const catalogBody = options.directRequest && parsed.context.tools?.length
-      ? { tools: parsed.context.tools.map(tool => ({ type: "function", name: tool.name })) } : parsed._rawBody;
-    const currentCatalog = currentTurnWireToolCatalogBody(catalogBody, parsed._replayPrefixLen);
-    // A hosted tool declared this turn authorizes the function name its translation uses.
-    const translatedHostedNames = collectTranslatedHostedToolNames(currentCatalog);
-    clientToolCatalogRestriction = {
-      declaredToolNames: new Set([...collectDeclaredWireToolNames(currentCatalog), ...translatedHostedNames]),
-      bareCustomToolNames: collectDeclaredBareCustomWireToolNames(currentCatalog),
-      canonicalToolNames: new Set([...collectDeclaredWireToolNames(currentCatalog, { canonicalOnly: true }), ...translatedHostedNames]),
-      // Ordinary Responses validation stays with its delivery owner; replay cannot add authority.
-      enforceDeclaredToolNames: (inboundWire === "responses" && (parsed._replayPrefixLen ?? 0) > 0)
-        || options.clientDeclaredEmptyToolCatalog === true
-        || hasExplicitEmptyToolCatalog(currentCatalog),
-    };
+    clientToolCatalogRestriction = snapshotCurrentTurnToolCatalog(parsed, options, inboundWire);
     if (options.inboundWire === "anthropic") {
       parsed._nativeReasoningReplay = options.nativeReasoningReplay;
       parsed._nativeReasoningMint = options.nativeReasoningMint;
@@ -595,7 +595,9 @@ export async function prepareResponsesRequest(
     if (options.comboReplaySnapshot?.recoveredPlaintext) {
       markBodyNonPersistable(parsed._rawBody);
     }
+    const beforeToolMaps = translatorBudget.snapshot().currentBytes;
     toolBridgeMaps = buildToolBridgeMaps(parsed, translatorBudget);
+    toolBridgeRetainedBytes = translatorBudget.snapshot().currentBytes - beforeToolMaps;
     if (previousResponseInputExpanded) parsed._previousResponseInputExpanded = true;
     const providerContinuationCandidate = options.comboReplaySnapshot
       ? options.comboReplaySnapshot.providerContinuation
@@ -655,54 +657,14 @@ export async function prepareResponsesRequest(
     cursorConversationId: parsed._cursorConversationId,
   });
   bindTurnTerminationScope(parsed, resolvedConversationId);
+  const adoptParsedRequest = (next: OcxParsedRequest): void => {
+    parsed = next;
+    bindTurnTerminationScope(parsed, resolvedConversationId);
+  };
   const rememberKiroDeliveredFinalAnswer = (adapterName: string, response: unknown): void => {
     if (adapterName === "kiro") rememberDeliveredFinalAnswer(parsed, response);
   };
-  // _clientThreadId remains the routing/continuation identity supplied by Codex. Replay state uses
-  // a dedicated raw conversation namespace so mixed headers that carry the same identity still
-  // match, and a shared/synthetic session_id cannot coalesce distinct thread/Cursor conversations.
-  // Keep an Anthropic prompt_cache_key scope already bound above (#1735/#1926).
-  if (!parsed._reasoningReplayScope) {
-    const reasoningReplayConversationId = reasoningReplayConversationIdFromResponsesRequest({
-      clientThreadId: parsed._clientThreadId,
-      threadIdHeader: req.headers.get("thread-id"),
-      cursorConversationId: parsed._cursorConversationId,
-      sessionIdHeader: sessionIdHeaderFromRequest(req.headers),
-    });
-    if (reasoningReplayConversationId) {
-      parsed._reasoningReplayScope = { clientThreadId: reasoningReplayConversationId };
-    }
-  }
-  if (parsed._reasoningReplayScope) {
-    // Keyless loopback has no replay owner unless the caller volunteers a verified API key.
-    // Clear any prior holder identity too: a shared capacity budget must never grant replay access.
-    const clientPrincipalId = options.replayPrincipal
-      ? options.replayPrincipal.clientPrincipalId : resolveContextPrincipal(req, config, options.admission);
-    parsed._reasoningReplayScope = { ...parsed._reasoningReplayScope, clientPrincipalId };
-  }
-  // Prefer a pre-populated id (routed Claude) over Responses headers that may be
-  // absent or synthetically injected (session_id from prompt_cache_key). A Hermes-only id
-  // is a log fallback: native resolution replaces it, and it only fills an empty slot.
-  assignNativeLogConversationId(logCtx, resolvedConversationId ?? nativeLogConversationIdFromHeaders(req.headers));
-  fillHermesLogConversationFallback(logCtx, req.headers);
-  // A rewritten turn logs the selector the client asked for, so the usage log never
-  // claims the operator typed the fallback model themselves.
-  logCtx.requestedModel = options.mainHardLockFallbackOverride?.sourceModel
-    ?? options.compactionRoutingOverride?.sourceModel ?? parsed.modelId;
-  logCtx.requestedEffort = parsed.options.reasoning;
-  // What this request may spend beyond its input, for the durable spend reservation (#4707).
-  // Read from the caller rather than from the adapter's serialized body, because the
-  // reservation has to exist before the body does. A caller that omits it leaves the
-  // provider/model default in charge and reserves only the input estimate; settlement then
-  // books the real figure, so the gap is a looser bound up front, never a wrong one after.
-  if (typeof parsed.options.maxOutputTokens === "number" && parsed.options.maxOutputTokens > 0) {
-    logCtx.spendOutputCeilingTokens = Math.trunc(parsed.options.maxOutputTokens);
-  }
-  logCtx.callerServiceTier = sanitizeLogMetadataString(parsed.options.serviceTier);
-  logCtx.requestedServiceTier = parsed.options.serviceTier;
-  logCtx.requestedSpeedLabel = requestLogSpeedLabel(parsed.options.serviceTier);
-  logCtx.configuredServiceTier = readConfiguredCodexServiceTier();
-  logCtx.configuredSpeedLabel = requestLogSpeedLabel(logCtx.configuredServiceTier);
+  prepareResponsesReplayContext(parsed, requestContext, resolvedConversationId);
 
   let route: RouteResult;
   let credentialDomainWasRewritten = false;
@@ -1023,7 +985,7 @@ export async function prepareResponsesRequest(
     return formatErrorResponse(404, "invalid_request_error", err instanceof Error ? err.message : String(err));
   }
 
-  const hasUnexpandedPreviousResponse = !!parsed.previousResponseId
+  let hasUnexpandedPreviousResponse = !!parsed.previousResponseId
     && parsed._previousResponseInputExpanded !== true;
   // Exact account selectors are isolated from Pool-wide quota work. A canonical replay miss must
   // also fail closed without polling quota upstream. Cached fallback state can still select a
@@ -1069,6 +1031,7 @@ export async function prepareResponsesRequest(
   // as `accountId`. A reserve-authorized request is the one input where the two can differ, and
   // it differs harmlessly: reserve plus a caller bearer is served as main either way, which is
   // the answer this produces.
+  const previewSoftQuotaOptions = codexAccountSoftPrecheckOptions(routedCodexPassthroughPermissions(options.codexPassthroughTurn, route, inboundWire));
   const previewRequestOwnedMainPin = requestOwnedMainPinState(
     previewAuthHeaders,
     config,
@@ -1076,6 +1039,7 @@ export async function prepareResponsesRequest(
     previewRequestScopedMainCredential,
     route.codexAccountId,
     codexQuotaScopeForModel(route.modelId),
+    previewSoftQuotaOptions,
   ).preserve;
   // Final auth's own liveness answer for a request-owned bearer, from its own shared expression
   // (#5019). Predicting the pin alone dropped main here and handed subagent fallback a different
@@ -1091,6 +1055,7 @@ export async function prepareResponsesRequest(
   // Deliberately NOT fenced on ownership: final auth derives `nativeMainSelectionOnly` from the
   // drain alone, and adding a term here would diverge from it in the other direction.
   const previewSelectionOptions = {
+    ...previewSoftQuotaOptions,
     nativeMainSelectionOnly: !nativeMainRecoveryBlocked
       && previewSelectionAdmission?.mainProfileDraining === true,
     // Pool eligibility was the last part of preview still outside the fence (#4850). Without
@@ -1256,21 +1221,18 @@ export async function prepareResponsesRequest(
     previewSelectionAdmission?.release();
   }
 
+  if (!options.abortSignal?.aborted) {
+    const decisionRefusal = commandCodeDecisionRouteRefusal(route.provider, route.modelId, logCtx);
+    if (decisionRefusal) return decisionRefusal;
+  }
   let recoveryFailureReason: AgentTaskRecoveryFailureReason | undefined;
   let recoveryAttempts: PersistedUsageAttempt[] | undefined;
-  // Native fallback and explicitly trusted direct Responses routes can consume ciphertext,
-  // so recover only after final route selection.
-  //
-  // Deliberately NOT gated on `threadSpawn` (#4089). Switching a live thread from a native
-  // ChatGPT model to a routed provider replays a backend-minted encrypted agent message on every
-  // later turn, and a model switch is not a spawn, so the spawn requirement failed the thread
-  // closed permanently without ever attempting recovery. The trust boundary is
-  // `recoveryAdmission()` in ./agent-task-recovery -- Codex originator, live native ChatGPT
-  // bearer, matching chatgpt-account-id, no inbound API key, no proxy-admission secret -- which
-  // admits only the owner of the session that would be spent. `threadSpawn` narrowed which of
-  // that owner's own requests could use their own session; it kept nobody else out. The combo
-  // gate above keeps its spawn requirement: that path has its own native-target filtering and
-  // per-attempt failover, and the reported defect is on this path.
+  let recoveryNoticeInjected = false;
+  // Native fallback and explicitly trusted direct Responses routes can consume ciphertext.
+  // A live thread can replay encrypted tasks after a model switch as well as a spawn (#4089).
+  // `recoveryAdmission()` checks the Codex originator, live native ChatGPT bearer, matching
+  // chatgpt-account-id and separate proxy-key rules before spending the caller's session.
+  // Combo recovery has its own spawn gate, native-target filtering and per-attempt failover.
   if (
     inboundWire === "responses"
     && agentTaskRecovery
@@ -1281,9 +1243,7 @@ export async function prepareResponsesRequest(
     let recovered = restoreCachedEncryptedAgentTasks(
       req, (body as { input?: unknown } | undefined)?.input, config, { parentThreadId },
     ) > 0;
-    unreadableEncryptedAgentTask = hasUnreadableEncryptedAgentTask(
-      (body as { input?: unknown } | undefined)?.input,
-    );
+    unreadableEncryptedAgentTask = hasUnreadableOrStrictEncryptedAgentTask(body, agentTaskRecovery !== null);
     if (unreadableEncryptedAgentTask) try {
       const result = await recoverEncryptedAgentTaskWithResult(
         req,
@@ -1311,14 +1271,21 @@ export async function prepareResponsesRequest(
       );
       recovered = result.recovered;
       recoveryFailureReason = result.recovered ? undefined : result.reason;
+      if (!result.recovered && result.reason === "recovery_timeout") {
+        recoveryNoticeInjected = replaceTimedOutEncryptedAgentTaskWithNotice(
+          req,
+          (body as { input?: unknown } | undefined)?.input,
+          agentTaskRecovery,
+          config,
+          { parentThreadId },
+        );
+      }
     } catch {
       recovered = false;
       recoveryFailureReason = undefined;
     }
-    if (recovered) {
-      unreadableEncryptedAgentTask = hasUnreadableEncryptedAgentTask(
-        (body as { input?: unknown } | undefined)?.input,
-      );
+    if (recovered || recoveryNoticeInjected) {
+      unreadableEncryptedAgentTask = hasUnreadableOrStrictEncryptedAgentTask(body, agentTaskRecovery !== null);
       if (!unreadableEncryptedAgentTask) {
         try {
           const reparsed = parseRequest(body);
@@ -1336,6 +1303,7 @@ export async function prepareResponsesRequest(
             "_cursorClientThreadId",
             "_reasoningReplayScope",
             "_admissionPrincipalId",
+            "_reasoningReplayExplicitRejection",
             "_nativeReasoningRetention",
             "_cursorIsolateConversation",
             "_codexNewHistory",
@@ -1346,13 +1314,13 @@ export async function prepareResponsesRequest(
               (reparsed as unknown as Record<string, unknown>)[key] = parsed[key];
             }
           }
-          bindTurnTerminationScope(reparsed, resolvedConversationId);
-          parsed = reparsed;
+          adoptParsedRequest(reparsed);
           // The recovery mutated `body.input` in place, so `_rawBody` now carries decrypted task
           // text. Bar it from the continuation cache before any recording path can reach it —
           // that cache is persisted to disk, which would defeat the recovery cache's TTL.
           markBodyNonPersistable(parsed._rawBody);
 
+          if (recovered) {
           // The ciphertext-only pass intentionally excludes routed candidates. Once recovery
           // makes the assignment readable, run selection again with the full configured chain
           // and keep the route in sync with any newly selected fallback.
@@ -1380,6 +1348,7 @@ export async function prepareResponsesRequest(
               // to. Reconstructing the options without it is what left pool eligibility outside
               // the fence on the first preview (#4850); recovery re-previews, so it would leave
               // the same two reads on the one path that runs after decryption.
+              const recoverySoftQuotaOptions = codexAccountSoftPrecheckOptions(routedCodexPassthroughPermissions(options.codexPassthroughTurn, route, inboundWire));
               const recoveryRequestOwnedMainPin = requestOwnedMainPinState(
                 recoveryAuthHeaders,
                 config,
@@ -1387,6 +1356,7 @@ export async function prepareResponsesRequest(
                 recoveryRequestScopedMainCredential,
                 route.codexAccountId,
                 codexQuotaScopeForModel(route.modelId),
+                recoverySoftQuotaOptions,
               ).preserve;
               // Same shared expression as the first preview and as final auth (#5019), recomputed
               // against the route recovery may have moved to.
@@ -1398,6 +1368,7 @@ export async function prepareResponsesRequest(
                 callerOwnsCooledPoolSubscription: false,
               });
               const recoverySelectionOptions = {
+                ...recoverySoftQuotaOptions,
                 nativeMainSelectionOnly: !recoveryNativeMainBlocked
                   && recoverySelectionAdmission?.mainProfileDraining === true,
                 requestOwnedMainCredential: recoveryRequestScopedMainCredential,
@@ -1502,6 +1473,7 @@ export async function prepareResponsesRequest(
               );
             }
           }
+          }
         } catch {
           unreadableEncryptedAgentTask = true;
         }
@@ -1509,24 +1481,28 @@ export async function prepareResponsesRequest(
     }
   }
 
-  if (options.abortSignal?.aborted) return clientCancelledResponse();
-
-  if (inboundWire === "responses" && isCanonicalOpenAiForwardProvider(route.provider)) {
-    const rewritten = sanitizeEncryptedContentInPlace(
-      (body as { input?: unknown } | undefined)?.input,
-    );
-    if (rewritten > 0) {
-      console.warn(
-        `[opencodex] rewrote ${rewritten} non-Fernet encrypted_content part(s) before canonical native replay`,
-      );
-    }
+  const finalRouteStrictBackendEncryptedTaskPart = strictBackendEncryptedAgentTaskContentPart(
+    (body as { input?: unknown } | undefined)?.input,
+  );
+  const finalRouteHasStrictBackendEncryptedTask = finalRouteStrictBackendEncryptedTaskPart !== null;
+  if (finalRouteHasStrictBackendEncryptedTask) {
+    markBodyNonPersistable(parsed._rawBody);
   }
 
-  // Encrypted child tasks may reach the canonical native backend or an explicitly trusted
-  // direct Responses route. This runs against the FINAL route so native-only fallback can
-  // rescue an incompatible primary without weakening combo behavior.
-  const finalRouteCanPassThroughEncryptedTask = !options.comboAttempt
-    && canPassThroughEncryptedV2AgentTask(route, inboundWire);
+  if (options.abortSignal?.aborted) return clientCancelledResponse();
+
+  if (
+    inboundWire === "responses"
+    && isCanonicalOpenAiForwardProvider(route.provider)
+  ) {
+    sanitizeCanonicalCodexInput(body, finalRouteStrictBackendEncryptedTaskPart);
+  }
+
+  const officialApiComboAgentTask = options.comboAttempt === true && options.officialApiAgentTaskFallbackIsCurrent !== undefined
+    && (unreadableEncryptedAgentTask || finalRouteHasStrictBackendEncryptedTask)
+    && isOfficialOpenAiComboAgentTaskRoute(route, inboundWire);
+  const finalRouteCanPassThroughEncryptedTask = officialApiComboAgentTask
+    || (!options.comboAttempt && canPassThroughEncryptedV2AgentTask(route, inboundWire));
   if (
     (route.combo !== undefined || !isCanonicalOpenAiForwardProvider(route.provider))
     && !finalRouteCanPassThroughEncryptedTask
@@ -1552,11 +1528,8 @@ export async function prepareResponsesRequest(
   if (inboundWire === "responses" && !finalRouteCanPassThroughEncryptedTask) {
     // Only the raw Responses passthrough puts input items on the wire verbatim, so that is the
     // only wire this has to repair: translated wires rebuild the body from parsed messages, where
-    // `inputContentParts` drops an encrypted part instead of forwarding it. The exemption is the
-    // canonical Codex backend alone, because it is the one destination that minted these bytes and
-    // can read them. `authMode: "forward"` is NOT that test -- a noncanonical forward gateway is
-    // somebody else's server that happens to be configured for passthrough, and it receives the
-    // ciphertext like any other third party.
+    // `inputContentParts` drops an encrypted part instead of forwarding it. Resolve the wire
+    // before checking for the canonical Codex backend; a forward gateway is still a third party.
     //
     // Combo children run this too. Each child carries its own `structuredClone` of the body
     // (`concreteComboRequestBody`) and its own concrete route, so a sibling's repair is invisible
@@ -1570,34 +1543,105 @@ export async function prepareResponsesRequest(
       route.staticPolicy,
     );
     if (wireProvider.adapter === "openai-responses" && !isCanonicalOpenAiForwardProvider(wireProvider)) {
-      const repaired = stripAgentMessageCiphertextInPlace((body as { input?: unknown } | undefined)?.input);
+      const input = (body as { input?: unknown } | undefined)?.input;
+      const repaired = stripAgentMessageCiphertextInPlace(input)
+        + stripToolCallCiphertextArgumentsInPlace(input);
       if (repaired > 0) {
         console.warn(
-          `[opencodex] replaced ciphertext in ${repaired} replayed agent message(s) with an omission marker; the selected provider cannot read native ChatGPT ciphertext`,
+          `[opencodex] replaced ciphertext in ${repaired} replayed agent item(s) with an omission marker; the selected provider cannot read native ChatGPT ciphertext`,
         );
       }
     }
   }
 
-  // The canonical ChatGPT backend rejects previous_response_id, so a local replay miss leaves no
-  // safe way to recover the omitted history. Fail before dispatching the continuation itself
-  // instead of stripping the id and silently forwarding a context-free delta (#702).
-  // Codex recognizes previous_response_not_found on WebSocket errors and reconnects with its
-  // full input. A generic invalid_request_error instead terminates the task after cache expiry.
+  // Captured before normalization: whether the CLIENT asked for SSE. The
+  // transport-neutral upstream-streaming policy below may force a bounded JSON
+  // upstream for reliability (#875); the answer must then be reframed to SSE
+  // for streaming clients.
+  const clientRequestedStream = parsed.stream;
+  const admittedPolicyRoute = { providerName: route.providerName, modelId: route.modelId };
+  let deferredGuidanceReasoning: { value: OcxParsedRequest["options"]["reasoning"] } | undefined;
+  // Restore the bridge conversation before normalization can add guidance.
+  leaveDirectLaneIfRerouted(options, route, parsed, logCtx);
+  await applyFinalRouteRequestNormalization({
+    parsed,
+    route,
+    config,
+    req,
+    logCtx,
+    inboundWire,
+    inboundTransport: options.inboundTransport,
+    claudeGoAffinity: options.claudeGoAffinity,
+    droidDefaultEffort: options.droidDefaultEffort,
+    comboSpeedTiers: options.comboSpeedTiers,
+    deferMultiAgentGuidance: inboundWire === "responses" && options.codexPassthroughTurn !== undefined,
+    onDeferredGuidanceReasoning: value => { deferredGuidanceReasoning = { value }; },
+  });
+  try {
+    assertPolicyNormalizedRoute(policyScope, admittedPolicyRoute, route);
+  } catch (error) {
+    const policyRefusal = policyCandidateRefusalResponse(error);
+    if (policyRefusal) return policyRefusal;
+    throw error;
+  }
+  const codexPermissions = resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire });
+  admissionState.codexPassthroughPermissions = codexPermissions;
+  const recordContinuationRefusal = (code: string): void => {
+    logCtx.provider = route.providerName;
+    logCtx.model = route.modelId;
+    logCtx.errorCode = code;
+    if (recoveryAttempts) (logCtx.attempts ??= []).push(...recoveryAttempts);
+    if (logCtx.attempts?.some(attempt => attempt.sendCount > 0)) logCtx.terminalSource = "synthetic";
+    else markLocalRequestLogRefusal(logCtx, code);
+  };
+  if (deferredReplayFailure) {
+    if (codexPermissions?.expandRequestHistory !== false) {
+      failLinkTurnExpansion(options.linkTurn, req, logCtx, linkExpansionBody, deferredReplayFailure.reason);
+      if (strictReplay || recoveryAttempts?.length) recordContinuationRefusal(deferredReplayFailure.code);
+      return markProxyError(formatErrorResponse(400, deferredReplayFailure.code, "Continuation state is unavailable or corrupt; resend the full conversation without previous_response_id."));
+    }
+    if (!options.comboReplaySnapshot) observeLinkTurnExpansion(options.linkTurn, req, logCtx, linkExpansionBody, "unexpanded");
+  }
+  let commitCanonicalEffects: (() => void) | undefined;
+  if (options.codexPassthroughTurn !== undefined && inboundWire === "responses" && isCanonicalOpenAiForwardProvider(route.provider)) {
+    if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
+    const source = codexPassthroughRequestSource(options.codexPassthroughTurn);
+    if (!source || !codexPermissions) return formatErrorResponse(503, "codex_request_source_unavailable", "Original Codex request source is unavailable; retry the request.");
+    try {
+      const prepared = await prepareCanonicalCodexRequest(source, codexPermissions, { req, config, route, logCtx, translatorBudget, replayThreadId, replayOwnerKey,
+        skillsScopeKey: skillsSnapshotScopeKey ?? undefined, previousParsed: parsed,
+        modelOverride: parsed._wireModelOverride ?? route.modelId, deferredGuidanceReasoning,
+        adoptParsedRequest(next) {
+          adoptParsedRequest(next);
+          body = next._rawBody;
+          translatorBudget.releaseRetained(toolBridgeRetainedBytes, { kind: "retained_collectors" });
+          toolBridgeMaps = buildToolBridgeMaps(next, translatorBudget);
+          rebindCacheDiagnosticBody(body, logCtx.cacheDiagnosticDraft);
+        },
+      });
+      commitCanonicalEffects = prepared.commitPreparedEffects;
+      hasUnexpandedPreviousResponse = codexPermissions.expandRequestHistory && !!parsed.previousResponseId && parsed._previousResponseInputExpanded !== true;
+    } catch (error) {
+      if (error instanceof CodexContinuationUnavailableError) {
+        markLinkTurnMissing(logCtx);
+        recordContinuationRefusal("previous_response_not_found");
+        return markProxyError(formatErrorResponse(400, "previous_response_not_found", error.message));
+      }
+      if (error instanceof CodexRecoveredInputUnavailableError) return unreadableEncryptedAgentTaskResponse("input_changed");
+      throw error;
+    }
+  }
+  // ChatGPT rejects previous_response_id. Refuse a replay miss before dispatch so Codex can
+  // recognize previous_response_not_found and resend the full conversation (#702).
   if (
     hasUnexpandedPreviousResponse
     && isCanonicalOpenAiForwardProvider(route.provider)
   ) {
     markLinkTurnMissing(logCtx);
     const code = "previous_response_not_found";
-    logCtx.provider = route.providerName;
-    logCtx.model = route.modelId;
-    logCtx.errorCode = code;
     // A recovery send already finished on its own model and status. Keep it off activeAttempt,
     // which the log finalizer stamps with the continuation's terminal outcome.
-    if (recoveryAttempts) (logCtx.attempts ??= []).push(...recoveryAttempts);
-    if (logCtx.attempts?.some(attempt => attempt.sendCount > 0)) logCtx.terminalSource = "synthetic";
-    else markLocalRequestLogRefusal(logCtx, code);
+    recordContinuationRefusal(code);
     return markProxyError(formatErrorResponse(
       400,
       code,
@@ -1607,13 +1651,9 @@ export async function prepareResponsesRequest(
 
   if (hasUnexpandedPreviousResponse) {
     const continuationProvider = resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, inboundWire, route.staticPolicy);
-    // Can the DESTINATION see the history this process failed to restore? Only the native
-    // Responses passthrough can: it forwards previous_response_id to a backend that stored the
-    // chain. Every translated wire rebuilds the conversation from this request's input alone —
-    // including the three that look stateful, for the reasons recorded in
-    // responses/continuation-ownership.ts — so a replay miss there is not a degraded turn. It is
-    // the entire conversation deleted, with one user line left in its place and nothing in the
-    // response saying so. Refuse before auth or upstream I/O and let the client resend.
+    // Only a destination that owns the history can resolve the omitted prefix. Translated wires
+    // rebuild from this request alone (see responses/continuation-ownership.ts), so refuse before
+    // auth or upstream I/O when the destination cannot restore it.
     const continuationWire = resolvedAdapterWire(continuationProvider.adapter);
     const upstreamOwnsOmittedHistory = continuationWire === "openai-responses"
       // Stateless destinations cannot resolve the omitted prefix. Stateful destinations may,
@@ -1633,26 +1673,6 @@ export async function prepareResponsesRequest(
     }
   }
 
-  // Captured before normalization: whether the CLIENT asked for SSE. The
-  // transport-neutral upstream-streaming policy below may force a bounded JSON
-  // upstream for reliability (#875); the answer must then be reframed to SSE
-  // for streaming clients.
-  const clientRequestedStream = parsed.stream;
-  const admittedPolicyRoute = { providerName: route.providerName, modelId: route.modelId };
-  // Final guard before normalization may inject guidance into the raw body.
-  leaveDirectLaneIfRerouted(options, route, parsed, logCtx);
-  await applyFinalRouteRequestNormalization({
-    parsed,
-    route,
-    config,
-    req,
-    logCtx,
-    inboundWire,
-    inboundTransport: options.inboundTransport,
-    claudeGoAffinity: options.claudeGoAffinity,
-    droidDefaultEffort: options.droidDefaultEffort,
-    comboSpeedTiers: options.comboSpeedTiers,
-  });
   try {
     assertPolicyNormalizedRoute(policyScope, admittedPolicyRoute, route);
     const copilotNegotiationPending = route.providerName === "github-copilot" && route.provider.authMode !== "forward";
@@ -1738,7 +1758,9 @@ export async function prepareResponsesRequest(
     && isCodexReserveOptInMissing(options.codexAuthPolicy ?? config, route.modelId, options.admission)) {
     return markProxyError(formatErrorResponse(400, "invalid_request_error", CODEX_RESERVE_OPT_IN_REQUIRED_MESSAGE));
   }
-  const inputRefusal = () => preparedInputRefusal(parsed, route, config, options, inboundSelector, clientRequestedStream, translatorBudget, logCtx);
+  const inputRefusal = () => routedCodexPassthroughPermissions(options.codexPassthroughTurn, route, inboundWire)?.localErrorPolicies.inputAdmissionPrecheck === false
+    ? undefined
+    : preparedInputRefusal(parsed, route, config, options, inboundSelector, clientRequestedStream, translatorBudget, logCtx);
   const aliasLimit = inputRefusal();
   if (aliasLimit) return aliasLimit;
   const preAuthHostKey = preAuthUpstreamHostCircuitKey(route, config);
@@ -1770,8 +1792,8 @@ export async function prepareResponsesRequest(
     );
     if (!finalAuth.ok) return finalAuth.response;
     admissionState.authCtx = finalAuth.authCtx;
-    selectedForwardHeaders = withClaudeNativeSession(finalAuth.headers, route.provider, options.claudeNativeSessionId);
-    callerAuthHeaders = withClaudeNativeSession(finalAuth.callerAuthHeaders, route.provider, options.claudeNativeSessionId);
+    selectedForwardHeaders = withClaudeNativeSession(finalAuth.headers, route.provider, options.claudeNativeSessionId, codexPermissions, options.codexSessionIdSynthesized);
+    callerAuthHeaders = withClaudeNativeSession(finalAuth.callerAuthHeaders, route.provider, options.claudeNativeSessionId, codexPermissions, options.codexSessionIdSynthesized);
     substituteMainCredential = finalAuth.substituteMainCredential;
   }
 
@@ -1909,9 +1931,10 @@ export async function prepareResponsesRequest(
       servingPick.writerGeneration, undefined, routeIdentity, admittedPick?.model);
   }
 
-  commitSkillsSnapshot?.();
+  if (codexPermissions) commitCanonicalEffects?.(); else commitSkillsSnapshot?.();
   return {
     inboundWire,
+    officialApiComboAgentTask,
     ...(turnMembership ? { turnMembership } : {}),
     ...(turnMembership && inboundWire === "responses" && parsed.stream && !parsed._compactionRequest ? { completedToolBlocks: true as const } : {}),
     clientDeclaredEmptyToolCatalog: options.clientDeclaredEmptyToolCatalog === true,
@@ -1923,8 +1946,14 @@ export async function prepareResponsesRequest(
     advisorAdmissionPolicy,
     advisorCallerPrincipal: replayPrincipal,
     translatorBudget,
-    parsed,
-    toolBridgeMaps,
+    get parsed(): OcxParsedRequest {
+      return parsed;
+    },
+    adoptParsedRequest,
+    get toolBridgeMaps() { return toolBridgeMaps; },
+    set toolBridgeMaps(value: typeof toolBridgeMaps) {
+      toolBridgeMaps = value;
+    },
     responseStateOptions,
     rememberKiroDeliveredFinalAnswer,
     route,
@@ -1942,6 +1971,8 @@ export async function prepareResponsesRequest(
     },
     subagentQuotaFailureModel,
     subagentFallbackSelected,
+    parentThreadId,
+    threadSpawn,
     poolAffinityKey,
     clientRequestedStream,
     substituteMainCredential,

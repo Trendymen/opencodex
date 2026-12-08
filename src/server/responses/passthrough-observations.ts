@@ -1,5 +1,6 @@
 import { readCodexWsStage } from "./codex-ws-wire";
 import type { RequestLogContext } from "../request-log";
+import type { ResponsesTerminalStatus } from "../../bridge";
 
 /**
  * #4191: a Codex WS exchange pins its content-free stage record on the
@@ -11,6 +12,14 @@ import type { RequestLogContext } from "../request-log";
 export function adoptCodexWsStage(response: Response, logCtx: RequestLogContext): void {
   const stage = readCodexWsStage(response);
   if (stage && logCtx.activeAttempt) logCtx.activeAttempt.codexWsStage = stage;
+}
+
+/** The client accepts a terminal without a response object, but such a terminal cannot seed recall. */
+export function terminalAllowsRecall(terminal: ResponsesTerminalStatus, payload: unknown): boolean {
+  if (terminal !== "completed" || !payload || typeof payload !== "object"
+    || !("response" in payload) || !payload.response || typeof payload.response !== "object"
+    || Array.isArray(payload.response) || !("model" in payload.response)) return false;
+  return typeof payload.response.model === "string" && payload.response.model.trim().length > 0;
 }
 
 import type { CodexAuthContext } from "../../codex/auth-context";
