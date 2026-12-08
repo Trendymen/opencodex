@@ -1,6 +1,8 @@
 import { oauthSubscriptionMaker } from "../combos/suggestion-channel";
 import { isCanonicalOpenAiForwardProvider } from "../providers/openai-forward-destination";
 import { transientRetryOn5xxPolicyConfigError } from "../config/load-degrade";
+import { codexPassthroughCandidateError } from "../fork/codex-passthrough-contract";
+import { carryCodexPassthroughResponse } from "../fork/codex-passthrough-turn";
 import { providerRelativeSendPathConfigError } from "../config/provider-relative-send-path";
 import { isConcreteCodexDaybreakModelId } from "../providers/model-discovery-limits";
 import { contextTierRecordConfigError, modelCapabilitiesConfigError, providerInputModalitiesConfigError } from "../config/provider-validation";
@@ -347,16 +349,17 @@ export function managementCorsHeaders(req?: Request, config?: OcxConfig): Record
   return headers;
 }
 
-export function withCors(response: Response, req: Request, config: RequestPolicyView): Response {
+export function withCors(response: Response, req: Request, config: RequestPolicyView, enabled = true): Response {
+  if (!enabled) return response;
   const headers = new Headers(response.headers);
   for (const [name, value] of Object.entries(corsHeaders(req, config))) {
     headers.set(name, value);
   }
-  return new Response(response.body, {
+  return carryCodexPassthroughResponse(response, new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
     headers,
-  });
+  }));
 }
 
 export function withManagementCors(response: Response, req: Request, config: OcxConfig): Response {
@@ -445,7 +448,7 @@ export function requestPolicyView(
   };
 }
 
-export function assertServerAuthConfig(config: OcxConfig): void {
+export function assertServerAuthConfig(config: RequestPolicyView): void {
   const hasConfiguredDataCredential = !!configuredApiAuthToken(config)
     || (config.apiKeys ?? []).some(entry => !!entry.key.trim());
   if (isApiAuthRequired(config) && !hasConfiguredDataCredential) {
@@ -580,6 +583,13 @@ export function isContextPrincipalCurrent(principal: string | undefined, config:
   return false;
 }
 
+const filteredLoopbackBearerPrincipals = new WeakMap<Request, string>();
+
+export function carryFilteredLoopbackBearerPrincipal(source: Request, target: Request): void {
+  const principal = filteredLoopbackBearerPrincipals.get(source);
+  if (principal) filteredLoopbackBearerPrincipals.set(target, principal);
+}
+
 /**
  * The caller principal for a context-relay request, which is a stricter question than admission.
  *
@@ -598,6 +608,10 @@ export function resolveContextPrincipal(req: Request, config: OcxConfig, admissi
   const bearer = authorizationCredential(req.headers);
   const apiKey = req.headers.get("x-api-key")?.trim();
   for (const [token, source] of [[dedicated, "dedicated"], [bearer, "bearer"], [apiKey, "x-api-key"]] as const) {
+    if (source === "bearer") {
+      const retained = filteredLoopbackBearerPrincipals.get(req);
+      if (retained && isContextPrincipalCurrent(retained, config)) return retained;
+    }
     if (!token) continue;
     const resolved = resolveDataPlaneAdmissionSecret(token, config, source);
     const principal = contextPrincipalIdOf(resolved ?? undefined);
@@ -606,7 +620,39 @@ export function resolveContextPrincipal(req: Request, config: OcxConfig, admissi
   return undefined;
 }
 
-/** Preserve only loopback replay identity removed by the forwarding-header filter. */
+function filteredBearerFingerprint(token: string): string {
+  return createHmac("sha256", CONTEXT_PRINCIPAL_SALT)
+    .update("filtered-websocket-bearer\0").update(token.trim()).digest("hex");
+}
+
+export function captureFilteredLoopbackBearer(req: Request, config: OcxConfig, admission: DataPlaneAdmission): string | undefined {
+  const bearer = authorizationCredential(req.headers);
+  if (!bearer || admission.kind !== "loopback") return undefined;
+  const principal = contextPrincipalIdOf(resolveDataPlaneAdmissionSecret(bearer, config, "bearer") ?? undefined);
+  return principal && principal === resolveContextPrincipal(req, config, admission)
+    ? filteredBearerFingerprint(bearer) : undefined;
+}
+
+export function resolveFilteredLoopbackBearer(fingerprint: string, config: OcxConfig): string | undefined {
+  const match = (token: string | undefined): string | undefined => {
+    if (!token || !secretEquals(fingerprint, filteredBearerFingerprint(token))) return undefined;
+    return contextPrincipalIdOf(resolveDataPlaneAdmissionSecret(token, config, "bearer") ?? undefined);
+  };
+  const environment = match(configuredApiAuthToken(config));
+  if (environment) return environment;
+  for (const key of config.apiKeys ?? []) {
+    const current = match(key.key);
+    if (current) return current;
+    const pending = key.pendingRotation;
+    if (pending && Date.parse(pending.expiresAt) > Date.now()) {
+      const rotated = match(pending.key);
+      if (rotated) return rotated;
+    }
+  }
+  return undefined;
+}
+
+/** Preserve loopback replay identity removed by credential filtering. */
 export function resolveFilteredReplayPrincipal(
   req: Request,
   config: OcxConfig,
@@ -614,12 +660,78 @@ export function resolveFilteredReplayPrincipal(
   forwardHeaders: Headers,
 ): Readonly<{ clientPrincipalId: string }> | undefined {
   if (admission.kind !== "loopback"
-    || !(req.headers.has("x-opencodex-api-key") || req.headers.has("x-api-key"))) return undefined;
+    || !(req.headers.has("x-opencodex-api-key") || req.headers.has("x-api-key")
+      || (req.headers.has("authorization") && !forwardHeaders.has("authorization")))) return undefined;
   const principal = resolveContextPrincipal(req, config, admission);
   const forwardedPrincipal = resolveContextPrincipal(new Request(req.url, { headers: forwardHeaders }), config, admission);
   // A surviving bearer keeps its existing per-frame resolution and key-rotation semantics.
   if (principal && principal !== forwardedPrincipal) return Object.freeze({ clientPrincipalId: principal });
   return undefined;
+}
+
+function configuredRelayKey(token: string | null | undefined, config: OcxConfig) {
+  const resolved = token ? resolveDataPlaneAdmissionSecret(token, config) : null;
+  return resolved?.kind === "configured" ? resolved : undefined;
+}
+
+export function resolveLoopbackResponsesRelayUsage(headers: Headers, config: OcxConfig) {
+  const relayBearer = configuredRelayKey(authorizationCredential(headers), config);
+  const selected = configuredRelayKey(headers.get("x-opencodex-api-key"), config)
+    ?? relayBearer ?? configuredRelayKey(headers.get("x-api-key"), config);
+  return selected === undefined ? undefined : {
+    apiKeyId: selected.keyId,
+    contextPrincipalId: selected.contextPrincipalId,
+    stripBearer: relayBearer !== undefined,
+  };
+}
+
+export function removeLoopbackRelayBearer(headers: Headers): void {
+  headers.delete("authorization");
+  headers.delete("chatgpt-account-id");
+}
+
+export function withLoopbackRelayBearerRemoved(req: Request, config: OcxConfig, admission: DataPlaneAdmission): Request {
+  const filtered = new Request(req);
+  removeLoopbackRelayBearer(filtered.headers);
+  const replay = resolveFilteredReplayPrincipal(req, config, admission, filtered.headers);
+  if (replay) filteredLoopbackBearerPrincipals.set(filtered, replay.clientPrincipalId);
+  return filtered;
+}
+
+const loopbackRelayRecoveryRequests = new WeakSet<Request>();
+const forkModelApiRecoveryRequests = new WeakMap<Request, string | null>();
+
+// The primary loopback handler marks the request it passes to the model handler.
+export function markLoopbackRelayRecoveryRequest(req: Request): void {
+  loopbackRelayRecoveryRequests.add(req);
+}
+
+export function forkModelApiRecoveryPrincipal(
+  req: Request,
+  admission: DataPlaneAdmission,
+  config: OcxConfig,
+  directLoopback: boolean,
+): string | null {
+  if (!directLoopback || req.headers.has("x-api-key")
+    || admission.kind !== "configured" || admission.source !== "dedicated") return null;
+  const selected = configuredRelayKey(req.headers.get("x-opencodex-api-key"), config);
+  return selected?.keyId === admission.keyId && selected.contextPrincipalId === admission.contextPrincipalId
+    ? selected.contextPrincipalId ?? null : null;
+}
+
+export function markForkModelApiRecoveryRequest(req: Request, principal: string | null): void {
+  forkModelApiRecoveryRequests.set(req, principal);
+}
+
+export function hasBlockingRelayRecoveryHeader(req: Request, config: OcxConfig): boolean {
+  const forkPrincipal = forkModelApiRecoveryRequests.get(req);
+  if (forkPrincipal !== undefined) {
+    if (!forkPrincipal || !isContextPrincipalCurrent(forkPrincipal, config) || req.headers.has("x-api-key")) return true;
+    const dedicated = req.headers.get("x-opencodex-api-key");
+    return dedicated !== null && configuredRelayKey(dedicated, config)?.contextPrincipalId !== forkPrincipal;
+  }
+  return ["x-opencodex-api-key", "x-api-key"].some(name => req.headers.has(name)
+    && (!loopbackRelayRecoveryRequests.has(req) || configuredRelayKey(req.headers.get(name), config) === undefined));
 }
 
 /** Stable structural replay identity. This does not replace process-local opaque-state ownership. */
@@ -933,6 +1045,8 @@ export function providerManagementConfigError(
     // Validated operator overlays do not change the canonical auth/transport seed.
     delete canonicalCandidate.pinnedReasoningEffort;
     delete canonicalCandidate.modelPinnedReasoningEfforts;
+    delete canonicalCandidate.agentMessageFormat;
+    delete canonicalCandidate.codexPassthrough;
     delete canonicalCandidate.responsesSnapshotRepair;
     // Explicit history-loss opt-in changes request content, never auth or transport identity.
     delete canonicalCandidate.projectResponsesLiteHostedSearchHistory;
@@ -1009,6 +1123,8 @@ export function providerManagementConfigError(
   }
   const headersError = providerHeadersConfigError(typed.headers);
   if (headersError) return `provider ${name} ${headersError}`;
+  const passthroughError = codexPassthroughCandidateError(raw.codexPassthrough);
+  if (passthroughError) return passthroughError;
   const forwardClientHeadersError = providerForwardClientHeadersConfigError(raw.forwardClientHeaders);
   if (forwardClientHeadersError) return `provider ${name} ${forwardClientHeadersError}`;
   const retryOn429Error = retryOn429PolicyConfigError(raw.retryOn429);
@@ -1139,6 +1255,16 @@ export function providerManagementConfigError(
         + `${[...DECLARABLE_HOSTED_TOOL_TYPES].join(", ")}`;
     }
   }
+  const messagePhaseInferenceError = nonBlankStringArrayConfigError(
+    raw.inferResponsesMessagePhaseModels,
+    "inferResponsesMessagePhaseModels",
+  );
+  if (messagePhaseInferenceError) return `provider ${name} ${messagePhaseInferenceError}`;
+  if (raw.agentMessageFormat !== undefined
+    && raw.agentMessageFormat !== "preserve"
+    && raw.agentMessageFormat !== "user_message") {
+    return `provider ${name} agentMessageFormat must be preserve or user_message`;
+  }
   const openRouterError = openRouterRoutingConfigError(typed);
   if (openRouterError) return `provider ${name} ${openRouterError}`;
   const vercelError = vercelGatewayRoutingConfigError(typed);
@@ -1154,10 +1280,8 @@ export function providerManagementConfigError(
   }
   if (typed.authMode === "forward") {
     const normalizedName = name.trim().toLowerCase();
-    const base = typed.baseUrl.replace(/\/+$/, "");
     const isBuiltInChatGptForward = normalizedName === "openai"
-      && typed.adapter === "openai-responses"
-      && base === "https://chatgpt.com/backend-api/codex";
+      && isCanonicalOpenAiForwardProvider(typed);
     if (isBuiltInChatGptForward) return null;
     return `provider ${name} uses reserved authMode "forward"; configure ChatGPT passthrough via the built-in provider`;
   }
@@ -1211,6 +1335,7 @@ const PROVIDER_CONFIG_FIELD_POLICY = {
   requestPacing: "editor",
   connectTimeoutMs: "editor",
   stallTimeoutSec: "editor",
+  codexPassthrough: "editor",
   mcpMaxTools: "editor",
   mcpMaxSchemaBytes: "editor",
   mcpMaxResultBytes: "editor",
@@ -1225,6 +1350,8 @@ const PROVIDER_CONFIG_FIELD_POLICY = {
   statelessResponses: "editor",
   requiresAdjacentResponsesToolResults: "editor",
   requiresPairedResponsesToolResults: "editor",
+  inferResponsesMessagePhaseModels: "editor",
+  agentMessageFormat: "editor",
   annotateEmptyToolOutputs: "editor",
   supportsServiceTier: "editor",
   modelSupportsServiceTier: "editor",
