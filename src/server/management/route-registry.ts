@@ -405,7 +405,7 @@ export const MANAGEMENT_ROUTES: readonly ManagementRoute[] = [
   { method: "GET", path: "/api/antigravity-acp/accounts", module: "server/management/agy-account-routes", mutates: false },
   { method: "POST", path: "/api/antigravity-acp/accounts", module: "server/management/agy-account-routes", mutates: true },
   { method: "DELETE", path: "/api/providers", module: "server/management/provider-routes", mutates: true },
-  { method: "GET", path: "/api/provider-context-caps", module: "server/management/provider-routes", mutates: false },
+  { method: "GET", path: "/api/provider-context-caps", module: "server/management/provider-context-cap-routes", mutates: false },
   { method: "GET", path: "/api/provider-presets", module: "server/management/provider-routes", mutates: false },
   { method: "GET", path: "/api/provider-quotas", module: "server/management/provider-routes", mutates: false },
   { method: "GET", path: "/api/quota-pool", module: "server/management/quota-pool-routes", mutates: false, exempt: { reason: "deferred-verb", why: "The ocx.quota-pool/1 read is a machine contract GOAT consumes over management and the link relay; the CLI shows the same caches through ocx provider quota and ocx account.", owner: "ocx-1 quota pool", ownerDoc: "structure/quota-pool.md" } },
@@ -424,8 +424,8 @@ export const MANAGEMENT_ROUTES: readonly ManagementRoute[] = [
   { method: "GET", path: "/api/providers/openrouter-endpoints", module: "server/management/provider-routes", mutates: false, exempt: { reason: "gui-only", why: "Feeds the dashboard's OpenRouter routing picker with each endpoint's prices; the CLI writes the same openRouterRouting fields through ocx config set or ocx provider apply, and OpenRouter publishes the list itself at /api/v1/models/{id}/endpoints." } },
   { method: "POST", path: "/api/providers/probe-capabilities", module: "server/management/provider-routes", mutates: true, exempt: { reason: "deferred-verb", why: "Capability probing uses the dashboard's model selection and metered-request confirmation; no CLI verb exposes that workflow yet.", owner: "provider capability probe", ownerDoc: "structure/provider-completion-diagnostic.md" } },
   { method: "POST", path: "/api/providers/test", module: "server/management/provider-routes", mutates: true },
-  { method: "PUT", path: "/api/providers", module: "server/management/provider-routes", mutates: true },
-  { method: "PUT", path: "/api/provider-context-caps", module: "server/management/provider-routes", mutates: true },
+  { method: "PUT", path: "/api/providers", module: "server/management/provider-routes", mutates: true, exempt: { reason: "deferred-verb", why: "Issue #3280 scopes this atomic batch endpoint to the GUI JSON editor; a matching CLI verb is outside wp5 and remains owed.", owner: "wp5-followup", ownerDoc: "devlog/_fin/260903_bug_drawdown_bcda/050_phase5.md" } },
+  { method: "PUT", path: "/api/provider-context-caps", module: "server/management/provider-context-cap-routes", mutates: true },
   // server/management/quota-reset-routes
   { method: "GET", path: "/api/quota-resets", module: "server/management/quota-reset-routes", mutates: false, mechanism: "negated-guard" },
   // server/management/workflow-budget-routes
