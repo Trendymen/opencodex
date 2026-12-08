@@ -3,20 +3,48 @@ import { loadConfig } from "../../config";
 import { hasOwnProvider } from "../../config/provider-name";
 import { cachedProviderQuotaIsExhausted } from "../../combos/resolve";
 import { fetchProviderQuotaReports } from "../../providers/quota";
-import { isBuiltInChatGptForwardProvider, type ProviderQuotaReport } from "../../providers/quota/report-cache";
+import { providerQuotaRoutingBinding } from "../../providers/quota-routing-cache";
+import { isDisplayOnlyQuota, PROVIDER_QUOTA_MAX_AGE_MS, type ProviderQuota } from "../../providers/quota-types";
+import { isBuiltInChatGptForwardProvider, routingEvidence, type ProviderQuotaReport } from "../../providers/quota/report-cache";
+
+function availableWindow(percent: number | undefined, resetAt: number | undefined, now: number): boolean {
+  return typeof percent === "number" && Number.isFinite(percent) && percent >= 0 && percent < 100
+    && (resetAt === undefined || (Number.isFinite(resetAt) && resetAt > now));
+}
+
+function hasAvailableQuota(quota: ProviderQuota, now: number): boolean {
+  if (isDisplayOnlyQuota(quota) || !Number.isFinite(quota.updatedAt) || quota.updatedAt < 0
+    || quota.updatedAt > now || now - quota.updatedAt >= PROVIDER_QUOTA_MAX_AGE_MS
+    || cachedProviderQuotaIsExhausted(quota, now)) return false;
+
+  const credits = quota.creditsUsd;
+  const unexpiredCredits = credits && (credits.expiresAt === undefined
+    || (Number.isFinite(credits.expiresAt) && credits.expiresAt > now));
+  return Boolean((unexpiredCredits && (credits.unlimited === true
+      || (Number.isFinite(credits.remaining) && credits.remaining > 0)))
+    || availableWindow(quota.fiveHourPercent, quota.fiveHourResetAt, now)
+    || availableWindow(quota.weeklyPercent, quota.weeklyResetAt, now)
+    || availableWindow(quota.monthlyPercent, quota.monthlyResetAt, now)
+    || quota.customWindows?.some(window => window.modelId === undefined && window.scope !== "model"
+      && window.rejected !== true && availableWindow(window.percent, window.resetAt, now)));
+}
 
 /**
  * Whether a provider other than the native ChatGPT/Codex account can still serve a turn.
- * Only a configured, enabled provider with a report that is not exhausted counts; a provider
- * without quota evidence is unknown and never unlocks the Desktop composer.
+ * Only a configured, enabled provider with current inference quota evidence counts.
  */
 export function routedCapacityFromReports(config: Pick<OcxConfig, "providers">, reports: readonly ProviderQuotaReport[], now: number): boolean {
   return reports.some(report => {
     if (!hasOwnProvider(config.providers, report.provider)) return false;
     const provider = config.providers[report.provider]!;
-    return provider.disabled !== true
-      && !isBuiltInChatGptForwardProvider(report.provider, provider)
-      && !cachedProviderQuotaIsExhausted(report.quota, now);
+    if (provider.disabled === true || isBuiltInChatGptForwardProvider(report.provider, provider)
+      || isDisplayOnlyQuota(report.quota)) return false;
+    if (provider.authMode === "oauth" || provider.adapter === "claude-cli") {
+      return hasAvailableQuota(report.quota, now);
+    }
+    const evidence = routingEvidence.get(report);
+    return evidence !== undefined && evidence.binding === providerQuotaRoutingBinding(report.provider, provider)
+      && hasAvailableQuota(evidence.quota, now);
   });
 }
 
