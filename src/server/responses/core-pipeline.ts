@@ -1,4 +1,5 @@
 import { markProxyError, rememberProxyErrorMessage } from "../../lib/client-error-body";
+import { carryCodexPassthroughResponse, markCodexPassthroughResponse, markCodexPassthroughAttemptResponse } from "../../fork/codex-passthrough-turn";
 import { supportsNativeResponsesCompactionTrigger } from "../../providers/openai-tiers";
 import type { OcxConfig } from "../../types";
 import type { RequestLogContext } from "../request-log";
@@ -48,16 +49,21 @@ export async function handleResponsesInner(
   };
   let retention: ReturnType<typeof prepareCompactionRetention>;
   let releasePendingSend = () => {};
+  let finish = (response: Response): Response => response;
   try {
     const requestState = await prepareResponsesRequest(requestContext, admissionState, requestDispatchers);
-    if (requestState instanceof Response) return requestState;
+    if (requestState instanceof Response) return admissionState.codexPassthroughPermissions
+      ? markCodexPassthroughResponse(requestState, admissionState.codexPassthroughPermissions) : requestState;
     // #8997: refuse a Command Code decision model before transport preparation (OAuth credential
     // resolution or refresh), sidecar auth or sidecar work. Nothing is sent, so the candidate is not
     // reported as a compaction-recovery source route either.
-    const decisionRefusal = commandCodeDecisionRouteRefusal(requestState.route.provider, requestState.parsed.modelId, logCtx);
+    const decisionRefusal = commandCodeDecisionRouteRefusal(requestState.route.provider, requestState.route.modelId, logCtx);
     if (decisionRefusal) return decisionRefusal;
+    finish = response => markCodexPassthroughAttemptResponse(response, options.codexPassthroughTurn, {
+      providerName: requestState.route.providerName, provider: requestState.route.provider, inboundWire: options.inboundWire ?? "responses",
+    });
     const transportState = await prepareResponsesTransport(requestContext, admissionState, requestState);
-    if (transportState instanceof Response) return markProxyError(transportState);
+    if (transportState instanceof Response) return finish(markProxyError(transportState));
     const agyAcpRefusal = localAcpPreflightResponse({
       adapterName: transportState.runTurnAdapter.name, requestHeaders: req.headers,
       forwardHeaders: requestState.selectedForwardHeaders, body: requestState.parsed._rawBody, comboAttempt: options.comboAttempt === true,
@@ -65,9 +71,9 @@ export async function handleResponsesInner(
       inboundTransport: options.inboundTransport, unattendedHttpTurn: options.agyAcpUnattendedHttpTurn, logCtx,
       policyRoute: requestState.route.routeKind === "policy" || options.policyFallbackCandidate !== undefined,
     });
-    if (agyAcpRefusal) return agyAcpRefusal;
+    if (agyAcpRefusal) return finish(agyAcpRefusal);
     const hostedAdvisorRefusal = initialHostedAdvisorSpendRefusal(requestContext, requestState, transportState);
-    if (hostedAdvisorRefusal) return hostedAdvisorRefusal;
+    if (hostedAdvisorRefusal) return finish(hostedAdvisorRefusal);
     if (transportState.runTurnAdapter.name === "claude-cli") {
       const instructionImage = options.chatInstructionImage || options.responsesInstructionImage
         || responsesHasInstructionImage(requestState.parsed._rawBody)
@@ -83,7 +89,7 @@ export async function handleResponsesInner(
         rememberProxyErrorMessage(logCtx, message, { status: 400, type: "invalid_request_error", code: "unsupported_input_modality" });
         markProxyError(response);
         markResponseNonReplayable(response);
-        return response;
+        return finish(response);
       }
     }
     options.onCompactionRecoveryRoute?.(requestState.route);
@@ -167,13 +173,16 @@ export async function handleResponsesInner(
       );
     };
     const response = await execute();
-    const delivered = retention ? retention.deliver(response) : response;
+    const delivered = finish(retention ? retention.deliver(response) : response);
     const wrapped = wrapSessionInspectorResponse(logCtx, delivered, "openai-responses");
-    if (wrapped !== delivered && runTurnAdapterSseResponses.has(delivered)) runTurnAdapterSseResponses.add(wrapped);
+    if (wrapped !== delivered) {
+      if (runTurnAdapterSseResponses.has(delivered)) runTurnAdapterSseResponses.add(wrapped);
+      carryCodexPassthroughResponse(delivered, wrapped);
+    }
     return wrapped;
   } catch (error) {
     retention?.dispose();
-    if (error instanceof InvalidRetainedCompactionSummary) return formatErrorResponse(502, "invalid_compaction_summary", error.message);
+    if (error instanceof InvalidRetainedCompactionSummary) return finish(formatErrorResponse(502, "invalid_compaction_summary", error.message));
     throw error;
   } finally {
     releasePendingSend();
