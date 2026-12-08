@@ -8,6 +8,7 @@ import {
   retainReplayRefusal,
   UPSTREAM_RESET_REPLAY_REFUSED_CODE,
 } from "../../lib/upstream-retry";
+import { arkQuotaClientError } from "../../fork/ark-quota-display";
 import {
   formatClientRetryAfter,
   resolveClientRetryAfter,
@@ -68,6 +69,9 @@ export function formatPassthroughUpstreamError(
      * Provenance from the caller that still holds the response synthesized by this proxy.
      */
     replayRefusal?: boolean;
+    authoritativeOrigin?: boolean;
+    /** Surface a permanent vendor quota message without triggering Codex's global 429 UI. */
+    renderQuotaAsClientError?: boolean;
   },
 ): Response {
   const trimmed = bodyText.trim();
@@ -105,7 +109,10 @@ export function formatPassthroughUpstreamError(
   // Two different reasons to answer with no wait at all, handled the same way: a hard policy
   // block will not become servable, and a refusal we made was never a rate limit.
   const suppressRetryAfter = options?.suppressRetryAfter === true || cyberPolicyFailure || noRetry;
-  const resolved = suppressRetryAfter
+  const normalizedQuota = status === 429 && options?.renderQuotaAsClientError
+    ? arkQuotaClientError(bodyText)
+    : undefined;
+  const resolved = suppressRetryAfter || normalizedQuota
     ? undefined
     : resolveClientRetryAfter({
       status,
@@ -113,31 +120,38 @@ export function formatPassthroughUpstreamError(
       upstreamRetryAfter,
       now,
     });
+  const outgoingBody = normalizedQuota?.body ?? bodyText;
+  const outgoingStatus = normalizedQuota?.status ?? status;
 
   // The header leaves in this proxy's own format: an integer of seconds, never the upstream bytes.
   const formatted = resolved === undefined ? undefined : formatClientRetryAfter(resolved, now);
 
   if (trimmed) {
-    const needsSet = formatted !== undefined && upstreamRetryAfter !== formatted;
-    const needsDelete = formatted === undefined && upstreamRetryAfter !== undefined;
+    const needsSet = !normalizedQuota && formatted !== undefined && upstreamRetryAfter !== formatted;
+    const needsDelete = normalizedQuota !== undefined || (formatted === undefined && upstreamRetryAfter !== undefined);
 
     if (!needsSet && !needsDelete && (!noRetry || headerVeto)) {
-      return new Response(bodyText, {
-        status,
-        ...(options?.statusText ? { statusText: options.statusText } : {}),
-        ...(options?.headers ? { headers: options.headers } : { headers: { "Content-Type": "application/json" } }),
+      const headers = normalizedQuota
+        ? new Headers(options?.headers)
+        : options?.headers;
+      if (normalizedQuota && headers) headers.set("Content-Type", "application/json");
+      return new Response(outgoingBody, {
+        status: outgoingStatus,
+        ...(!normalizedQuota && options?.statusText ? { statusText: options.statusText } : {}),
+        ...(headers ? { headers } : { headers: { "Content-Type": "application/json" } }),
       });
     }
 
     const headers = options?.headers
       ? new Headers(options.headers)
       : new Headers({ "Content-Type": "application/json" });
+    if (normalizedQuota) headers.set("Content-Type", "application/json");
     if (needsSet) headers.set("Retry-After", formatted!);
     else headers.delete("Retry-After");
     if (noRetry) applyTerminalRefusalClientHeaders(headers);
-    const rewritten = new Response(bodyText, {
-      status,
-      ...(options?.statusText ? { statusText: options.statusText } : {}),
+    const rewritten = new Response(outgoingBody, {
+      status: outgoingStatus,
+      ...(!normalizedQuota && options?.statusText ? { statusText: options.statusText } : {}),
       headers,
     });
     return rewritten;

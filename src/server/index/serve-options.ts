@@ -1,4 +1,6 @@
 import { messagesUnknownEndpointMessage } from "../../lib/messages-error-body";
+import { forkModelApiRouteAllowed } from "../../fork/model-api-listener";
+import { convertedResponsePeerAddress } from "../../fork/model-conversion-http";
 import type { Server, ServerWebSocket } from "bun";
 import {
   claudeInterceptRouteAllowed,
@@ -7,13 +9,13 @@ import {
 } from "./serve-contract";
 import { modelAliasIdPromoter } from "./model-alias-id";
 import { localShadowFollowScope } from "../responses/shadow-follow-conversation";
+import { renderRemoteCatalog } from "./catalog-route";
 import { isLinkManagementPath } from "../../link/management-routes";
 import { takeRouteProof } from "../../link/route-proof";
 import {
   GUI_PAIRING_EXCHANGE_BODY_LIMIT,
   REMOTE_WORKSPACE_PAIRING_BODY_LIMIT,
   readBoundedRequestText,
-  withRemoteCatalogKeyId,
 } from "./bounded-request";
 import {
   LIVE_SIDEBAND_UPSTREAM_OPEN_TIMEOUT_MS,
@@ -29,6 +31,7 @@ import {
   webSocketFrameBytes,
 } from "./live-sideband";
 import {
+  withCodexResponseHeaders,
   withRequestLogId,
   withMessagesRequestLogId,
 } from "./startup-warnings";
@@ -109,12 +112,22 @@ import {
   markTrustedHubManagementRequest,
   jsonResponse,
   admissionFields,
+  captureFilteredLoopbackBearer,
+  carryFilteredLoopbackBearerPrincipal,
+  forkModelApiRecoveryPrincipal,
+  isContextPrincipalCurrent,
+  markForkModelApiRecoveryRequest,
+  markLoopbackRelayRecoveryRequest,
+  removeLoopbackRelayBearer,
   resolveApiAuth,
+  resolveLoopbackResponsesRelayUsage,
   resolveResponsesApiAuth,
   resolveFilteredReplayPrincipal,
   resolveContextPrincipal,
+  type DataPlaneAdmission,
   type RequestPolicyView,
   withCors,
+  withLoopbackRelayBearerRemoved,
   withManagementCors,
 } from "../auth-cors";
 import { managementSessionIssuance } from "../management-auth";
@@ -160,6 +173,7 @@ import {
 } from "../live-call-bindings";
 import { clearableDeadline } from "../../lib/abort";
 import { handleSearch } from "../search";
+import { resolveLoopbackSidecarBearer } from "../../fork/codex-sidecar-admission";
 import { handleContextHistory } from "../context-history";
 import {
   codexCompatibleUrl,
@@ -256,7 +270,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
     liveCallBindings,
     loadRemoteWorkspaceRuntime,
     localAttestationSecret,
-    loopbackPolicy,
+    loopbackPolicy, forkModelApiPolicy,
     managementApiDeps,
     managementAuth,
     managementSessionControl,
@@ -288,6 +302,9 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       // #8338: the kernel-observed peer, so the configured standalone dashboard proxy can be verified.
       else if (ingress === "public" && config.dashboardTrustedProxy !== undefined) markDashboardProxyPeer(req, requestServer.requestIP(req)?.address);
       const requestUrl = codexCompatibleUrl(req.url);
+      if (ingress === "fork-model-api" && !forkModelApiRouteAllowed(requestUrl)) {
+        return withCors(formatErrorResponse(404, "not_found", `Unknown endpoint: ${req.method} ${new URL(req.url).pathname}`), req, forkModelApiPolicy());
+      }
       const linkPolicyView = ingress === "hub-link" ? linkPolicy() : undefined;
       // The unauthenticated loopback listener (#1102) serves a fixed allowlist and nothing
       // else. Rejecting here, before any handler runs, is what keeps the surface from growing
@@ -330,11 +347,18 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       // The Claude intercept listener is loopback by construction (the CONNECT proxy binds
       // 127.0.0.1 and the request was rewritten onto a loopback origin), and its callers carry
       // Anthropic credentials, not opencodex admission tokens — so it takes the loopback view too.
-      const policy: RequestPolicyView = ingress === "hub-link"
+      const policy: RequestPolicyView = ingress === "fork-model-api"
+        ? forkModelApiPolicy()
+        : ingress === "hub-link"
         ? linkPolicyView!
         : ingress === "unauthenticated-loopback" || ingress === "claude-intercept" || ingress === "local-control"
           ? loopbackPolicy()
           : config;
+      const loopbackRelayUsage = (admission: DataPlaneAdmission) =>
+        ingress === "public" && admission.kind === "loopback" && currentRequestIsLocal()
+          ? resolveLoopbackResponsesRelayUsage(req.headers, config) : undefined;
+      const forkRecoveryPrincipal = (admission: DataPlaneAdmission) => forkModelApiRecoveryPrincipal(req, admission, config,
+        classifyRequestPeer("public", convertedResponsePeerAddress(req) ?? requestServer.requestIP?.(req)?.address, config.dashboardTrustedProxy, req.headers).local);
       // Codex runtime agent assertion_only (Authorization: AgentAssertion) is refused before
       // admission or routing: it is never a bearer, never an admission secret, and no pool or
       // routed credential may stand in for it.
@@ -586,7 +610,10 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         }
         const websocketLease = tryReserveCodexWebSocket();
         if (!websocketLease) return serverBusyResponse(req, "Codex WebSockets", policy);
+        const relayUsage = loopbackRelayUsage(admission);
         const forwardHeaders = selectForwardHeaders(req.headers);
+        const filteredBearer = relayUsage?.stripBearer ? captureFilteredLoopbackBearer(req, config, admission) : undefined;
+        if (relayUsage?.stripBearer) removeLoopbackRelayBearer(forwardHeaders);
         const replayPrincipal = resolveFilteredReplayPrincipal(req, config, admission, forwardHeaders);
         // An unidentified loopback caller gets a server-minted replay scope bound to this
         // socket and its handshake thread; a keyed caller keeps the durable principal path.
@@ -605,7 +632,10 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             websocketLease,
             sessionLaneIdFromRequest(req.headers),
             classifyUsageClient(req.headers), replayPrincipal, replayScope, handshakePrincipal,
-          ), shadowFollowLocalScope, peerLocal: currentRequestIsLocal() },
+          ), shadowFollowLocalScope, ...(relayUsage?.contextPrincipalId ? {
+            usageApiKeyId: relayUsage.apiKeyId, usageApiKeyPrincipalId: relayUsage.contextPrincipalId,
+          } : {}), ...(filteredBearer ? { filteredBearer } : {}),
+          ...(ingress === "fork-model-api" ? { forkModelRecoveryPrincipal: forkRecoveryPrincipal(admission) } : {}), peerLocal: currentRequestIsLocal() },
         })) return undefined as unknown as Response;
         releaseConnectionReplayScope(replayScope);
         websocketLease.release();
@@ -780,71 +810,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         if (!isAllowedRequestOrigin(req, policy)) {
           return withCors(formatErrorResponse(403, "origin_rejected", "cross-origin data-plane request blocked"), req, policy);
         }
-        const { serializePersistedCatalog, persistedCodexVersion, MAX_REMOTE_CATALOG_BYTES } = await import("../catalog-download");
-        const serialized = await serializePersistedCatalog();
-        if (serialized.body === null) {
-          // Built directly rather than through formatErrorResponse: that helper derives
-          // `code` from the status and message via classifyError, and these two need stable,
-          // specific codes. `catalog_not_found` in particular is what lets a caller — and
-          // tests/server/api-key-attribution.test.ts — tell "this route exists and has no catalog"
-          // apart from "this route is gone", which is the difference between admission proof
-          // and a vacuous pass.
-          return withCors(
-            new Response(JSON.stringify({
-              error: { type: "invalid_request_error", code: "catalog_not_found", message: "no materialized catalog is available" },
-            }), {
-              status: 404,
-              headers: { "content-type": "application/json" },
-            }),
-            req,
-            policy,
-          );
-        }
-        // Size policy belongs to this route, not the shared serializer: the management route
-        // must keep its existing behavior for a catalog of any supported size.
-        if (serialized.bytes !== undefined && serialized.bytes > MAX_REMOTE_CATALOG_BYTES) {
-          return withCors(
-            new Response(JSON.stringify({
-              error: { type: "server_error", code: "catalog_too_large", message: "catalog exceeds the maximum served size" },
-            }), {
-              status: 507,
-              headers: { "content-type": "application/json" },
-            }),
-            req,
-            policy,
-          );
-        }
-        const headers: Record<string, string> = {
-          "content-type": "application/json",
-          // Identity-varying content behind a credential: never let a shared cache keep it,
-          // and never hand out a validator it could revalidate with. `no-cache` alone does
-          // not prevent storage — it forces revalidation, and the revalidation is exactly
-          // what would cross identities here, because this body varies by key type and key
-          // id while the ETag would be derived from bytes alone. A store keyed on URL plus
-          // validator could then serve one credential's representation to another. Proving
-          // an identity-partitioned cache key across every intermediary in the path is a
-          // much larger commitment than the bandwidth a 304 saves on this payload, so this
-          // route declines the trade: no-store, no ETag, no 304.
-          //
-          // GET /api/catalog keeps its validator. That route is management-authenticated
-          // and loopback-scoped, and its representation does not vary by data-key identity.
-          "cache-control": "no-store",
-        };
-        const version = await persistedCodexVersion();
-        if (version) headers["x-opencodex-codex-version"] = version;
-        // No conditional handling: with no validator emitted, an If-None-Match on this route
-        // can only have been guessed or copied from elsewhere, and honoring it would
-        // reintroduce the cross-identity path above. Every request gets the full body.
-        if (serialized.bytes !== undefined) headers["content-length"] = String(serialized.bytes);
-        // HEAD returns identical status and headers with no body.
-        return withRemoteCatalogKeyId(
-          withCors(
-            new Response(req.method === "HEAD" ? null : serialized.body, { status: 200, headers }),
-            req,
-            policy,
-          ),
-          admission,
-        );
+        return renderRemoteCatalog(req, policy, admission);
       }
 
       if (url.pathname === "/v1/usage" && req.method === "GET") {
@@ -1275,18 +1241,21 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         }
         const start = Date.now();
         const requestId = nextRequestLogId(start);
+        const relayUsage = loopbackRelayUsage(admission);
         const logCtx: RequestLogContext = {
           model: "unknown",
           provider: "unknown",
           ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
+          ...(relayUsage ? { apiKeyId: relayUsage.apiKeyId } : {}),
           inboundProtocol: "responses",
         };
         const advisorAdmissionPolicy = captureAdmissionPolicy(config, admission);
-        return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
+        const compactReq = relayUsage?.stripBearer ? withLoopbackRelayBearerRemoved(req, config, admission) : req;
+        return runAdmittedHttpTurn(compactReq, policy, async turnAdmissionLease => {
           let response: Response;
           try {
-            response = await handleResponsesCompact(req, config, logCtx, turnAdmissionLease, admission, {
+            response = await handleResponsesCompact(compactReq, config, logCtx, turnAdmissionLease, admission, {
               advisorAdmissionPolicy,
               onRequestBodyRead: () => disableResponsesRequestTimeout(req, requestServer),
             });
@@ -1308,7 +1277,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         if (isDraining()) {
           return drainingResponse(req, policy);
         }
-        const admission = resolveApiAuth(req, policy);
+        const admission = resolveLoopbackSidecarBearer(req.headers, config, resolveApiAuth(req, policy));
         if (!admission) return withCors(formatErrorResponse(401, "authentication_error", "opencodex API key required"), req, policy);
         if (!isAllowedRequestOrigin(req, policy)) {
           return withCors(formatErrorResponse(403, "origin_rejected", "cross-origin data-plane request blocked"), req, policy);
@@ -1422,7 +1391,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         if (isDraining()) {
           return drainingResponse(req, policy);
         }
-        const admission = resolveApiAuth(req, policy);
+        const admission = resolveLoopbackSidecarBearer(req.headers, config, resolveApiAuth(req, policy));
         if (!admission) return withCors(formatErrorResponse(401, "authentication_error", "opencodex API key required"), req, policy);
         if (!isAllowedRequestOrigin(req, policy)) {
           return withCors(formatErrorResponse(403, "origin_rejected", "cross-origin data-plane request blocked"), req, policy);
@@ -1454,11 +1423,13 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         }
         const start = Date.now();
         const requestId = nextRequestLogId(start);
+        const relayUsage = loopbackRelayUsage(admission);
         const logCtx: RequestLogContext = {
           model: "unknown",
           provider: "unknown",
           ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
+          ...(relayUsage ? { apiKeyId: relayUsage.apiKeyId } : {}),
           inboundProtocol: "responses",
         };
         if (req.headers.get("x-opencodex-grok") === "1") logCtx.surface = "grok";
@@ -1471,18 +1442,33 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           logged = true;
           addFinalRequestLog(requestId, start, logCtx, status, meta);
         };
+        const inboundReq = req;
+        if (relayUsage?.stripBearer) req = withLoopbackRelayBearerRemoved(req, config, admission);
         const sessionReq = withCallerSessionIdentity(withGrokSessionIdentity(req), admission);
+        if (relayUsage?.stripBearer) carryFilteredLoopbackBearerPrincipal(req, sessionReq);
+        const capturedReplayPrincipal = relayUsage?.stripBearer
+          ? resolveFilteredReplayPrincipal(inboundReq, config, admission, sessionReq.headers) : undefined;
+        const replayPrincipal = capturedReplayPrincipal && {
+          get clientPrincipalId() {
+            const principal = capturedReplayPrincipal.clientPrincipalId;
+            return isContextPrincipalCurrent(principal, ctx.config) ? principal : undefined;
+          },
+        };
+        if (relayUsage) markLoopbackRelayRecoveryRequest(sessionReq);
+        if (ingress === "fork-model-api") markForkModelApiRecoveryRequest(sessionReq, forkRecoveryPrincipal(admission));
         // Capture at authentication: runAdmittedHttpTurn can wait for body capacity first (#7859).
         const advisorAdmissionPolicy = captureAdmissionPolicy(config, admission);
         return runAdmittedHttpTurn(sessionReq, policy, async turnAdmissionLease => {
           let response: Response;
           try {
             response = await handleResponses(sessionReq, config, logCtx, {
+              codexSessionIdSynthesized: !inboundReq.headers.has("session_id") && sessionReq.headers.has("session_id"),
               turnAdmissionLease,
               admission,
+              ...(replayPrincipal ? { replayPrincipal } : {}),
               advisorAdmissionPolicy,
-              onRequestBodyRead: () => disableResponsesRequestTimeout(req, requestServer),
-              abortSignal: req.signal,
+              onRequestBodyRead: () => disableResponsesRequestTimeout(inboundReq, requestServer),
+              abortSignal: inboundReq.signal,
               comboSelectionKeepalive: {},
               onFirstOutput: () => recordFirstOutput(logCtx, start),
               onNativePassthroughTerminal: status => {
@@ -1498,20 +1484,19 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           } catch (error) {
             const archiveError = reasoningArchiveErrorResponse(error);
             if (archiveError) return withRequestLogId(
-              withCors(responseWithDeferredRequestLog(archiveError, requestId, start, logCtx), req, policy), requestId,
+              withCors(responseWithDeferredRequestLog(archiveError, requestId, start, logCtx), inboundReq, policy), requestId,
             );
             // A bounded upstream body can fail before handleResponses returns a client response.
             // Finalize before rethrow so accounting observes the physical send while the caller
             // retains the existing reset/rejection instead of receiving a synthesized response.
             finalizeNativePassthroughLog(
-              req.signal.aborted ? 499 : 502,
-              { closeReason: req.signal.aborted ? "client_cancel" : "non_stream" },
+              inboundReq.signal.aborted ? 499 : 502,
+              { closeReason: inboundReq.signal.aborted ? "client_cancel" : "non_stream" },
             );
             throw error;
           }
-          return withRequestLogId(
-            withCors(responseWithDeferredRequestLog(response, requestId, start, logCtx), req, policy),
-            requestId,
+          return withCodexResponseHeaders(
+            responseWithDeferredRequestLog(response, requestId, start, logCtx), inboundReq, policy, requestId,
           );
         }, { requestId, start, logCtx });
       }

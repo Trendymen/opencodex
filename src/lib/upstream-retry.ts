@@ -24,6 +24,8 @@ export { errorDestinationLabel, providerErrorDestinationLabel, errorDestinationT
 import { redactSecretString } from "./redact";
 import { sseFieldValue } from "./sse-fields";
 import { sealTurnReplay, turnReplayRefusal } from "./turn-replay-gate";
+import { decideCodexLocalError, codexLocalGatewayResponse, markCodexLocalFailure, carryCodexLocalFailure, codexLocalFailure, markCodexPreDispatchFailure, isCodexPreDispatchFailure, type ClassifiedLocalFailure } from "../fork/codex-passthrough-local-errors";
+import type { CodexPassthroughPermissions } from "../fork/codex-passthrough-contract";
 
 /**
  * Responses the origin may already be executing. RFC 9110 §9.2.2 forbids an intermediary
@@ -183,7 +185,7 @@ export const UPSTREAM_RESPONSE_REFUSED_CODE = "upstream_response_refused";
  * follows the send-budget precedent and answers 429: the Codex client is configured with
  * `retry_429: false` and `retry_5xx: true` over four attempts, so a 5xx here multiplies
  * the duplicate send the refusal exists to prevent. See
- * structure/transports/responses.md#ambiguous-connection-reset-replay-boundary.
+ * structure/transports/responses-failover.md#ambiguous-connection-reset-replay-boundary.
  */
 export const UPSTREAM_RESET_REPLAY_REFUSED_CODE = "upstream_reset_replay_refused";
 const NON_REPLAYABLE_UPSTREAM_CODES: ReadonlySet<string> = new Set([
@@ -379,6 +381,7 @@ export function carryReplayRefusal<T extends Response>(source: Response, rewrapp
   if (hasClientReplayVeto(source)) clientReplayVetoes.add(rewrapped);
   carryObservedReplayRefusal(source, rewrapped);
   if (source !== rewrapped && hasNoRetryDirective(source)) applyTerminalRefusalClientHeaders(rewrapped.headers);
+  carryCodexLocalFailure(source, rewrapped);
   if (isReplayRefusalResponse(source)) return retainReplayRefusal(rewrapped);
   if (isNonReplayableResponse(source)) markResponseNonReplayable(rewrapped);
   return rewrapped;
@@ -702,15 +705,26 @@ export function invitesResendAfterReplacement(status: number): boolean {
  * opaque-blob rebuild of a 400 or a combo hop on a context overflow, because each of those checks
  * it before sending again.
  */
-export async function settleOperatorReplacement(response: Response, signal?: AbortSignal): Promise<Response> {
+export async function settleOperatorReplacement(
+  response: Response,
+  signal?: AbortSignal,
+  permissions?: CodexPassthroughPermissions,
+): Promise<Response> {
   if (response.ok) return response;
+  if (permissions && codexLocalFailure(response)?.kind === "protected") {
+    markResponseNonReplayable(response);
+    return response;
+  }
   if (await hasUpstreamReplayRefusal(response, signal)) {
     markTerminalResetReplacement(response);
     return response;
   }
   if (invitesResendAfterReplacement(response.status)) {
+    if (permissions?.localErrorPolicies.resetReplayRefusal === false) {
+      markResponseNonReplayable(response); return response;
+    }
     cancelResponseBodyBestEffort(response);
-    return replayRefusalResponse();
+    return replayRefusalResponse(permissions);
   }
   markResponseNonReplayable(response);
   return response;
@@ -752,6 +766,7 @@ export async function fetchWithAttemptDeadline(
 }
 
 export interface ResetRetryOptions {
+  codexPassthroughPermissions?: CodexPassthroughPermissions;
   /**
    * Opt in only when repeating this operation cannot duplicate upstream effects.
    * This permits reset retries, not extra sends: attempts and onSendsConsumed still
@@ -825,6 +840,8 @@ export interface TransientRetryOptions extends ResetRetryOptions {
    * it; a caller that can genuinely wait longer says so and is not cut short.
    */
   retryAfterCeilingMs?: number;
+  /** 配置的发送次数耗尽且最终仍为 transient 状态时通知调用方。 */
+  onTransientExhausted?: () => void;
 }
 
 export type PacedRetryBodyReader = (response: Response, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>;
@@ -895,6 +912,20 @@ export class UpstreamRetryEvidenceError extends Error {
   }
 }
 
+export function isProtectedCodexReplacementFailure(error: unknown): boolean {
+  while (error instanceof UpstreamRetryEvidenceError) error = error.cause;
+  return error instanceof SendBudgetExhaustedError || isCodexPreDispatchFailure(error);
+}
+
+export function preserveCodexReplacementFailure(error: unknown, response: Response,
+  reason: Extract<ClassifiedLocalFailure, { kind: "protected" }>["reason"], permissions?: CodexPassthroughPermissions): Response {
+  if (!permissions || !isProtectedCodexReplacementFailure(error)) return response;
+  for (let evidence = error; evidence instanceof UpstreamRetryEvidenceError; evidence = evidence.cause) {
+    if (evidence.resetSeen) { markResponseNonReplayable(response); break; }
+  }
+  return markCodexLocalFailure(response, { kind: "protected", reason });
+}
+
 /**
  * Opt out of Bun's keep-alive pool after a connection-reset retry or an offline resend.
  *
@@ -927,10 +958,6 @@ export function applyUpstreamRecoveryInit<T extends RequestInit>(
  * account-recovery layer downstream cannot read it as a replayable upstream fault. The raw
  * exception is never exposed: it can carry credentials or request data.
  */
-export function replayRefusalResponse(): Response {
-  return retainReplayRefusal(projectReplayRefusal(UPSTREAM_RESET_REPLAY_REFUSED_CODE));
-}
-
 export const REPLAY_REFUSAL_MESSAGE = "The upstream exchange did not complete reliably. The request may already have been processed; automatic replay was stopped.";
 
 /** The adapter event carries the same client policy as the HTTP projection. */
@@ -958,6 +985,13 @@ export function projectReplayRefusal(code: ReplayRefusalCode, explicitVeto = fal
   markResponseNonReplayable(response);
   replayRefusalProjections.add(response);
   return response;
+}
+
+export function replayRefusalResponse(permissions?: CodexPassthroughPermissions, reason: "reset" | "timeout" = "reset"): Response {
+  const failure = { kind: "reset-refusal", reason, sentAmbiguously: true } as const;
+  const decision = decideCodexLocalError(permissions, failure);
+  if (decision.kind === "gateway") return retainReplayRefusal(codexLocalGatewayResponse(decision, failure));
+  return markCodexLocalFailure(retainReplayRefusal(projectReplayRefusal(UPSTREAM_RESET_REPLAY_REFUSED_CODE)), failure);
 }
 
 /**
@@ -995,24 +1029,33 @@ export async function fetchWithResetRetry(
     // Reported before the await, one physical send at a time: a send that rejects has still
     // been made, and this helper leaves through four exits (return, reset give-up, non-reset
     // rethrow, abort), so a per-send report is the only shape that is correct on all of them.
-    if (opts.onSendsConsumed?.beforeSend && !opts.onSendsConsumed.beforeSend()) throw budgetRefusal();
+    if (opts.onSendsConsumed?.beforeSend && !opts.onSendsConsumed.beforeSend()) {
+      const refusal = budgetRefusal();
+      throw opts.codexPassthroughPermissions && sawReset ? new UpstreamRetryEvidenceError([], refusal, true) : refusal;
+    }
     if (!opts.onSendsConsumed?.beforeSend) opts.onSendsConsumed?.(1);
     try {
       let response: Response;
-      try { const sendRecovery = recovery; const run = () => doFetch(sendRecovery);
+      let entered = false;
+      try { const sendRecovery = recovery; const run = () => { entered = true; return doFetch(sendRecovery); };
         response = await (opts.onSendsConsumed?.execute
           ? opts.onSendsConsumed.execute(run, retryRecoveryAdmission(() => attempt + 1 < attempts, () => { attempt++; }))
           : run()); }
+      catch (error) { if (!entered && opts.codexPassthroughPermissions) markCodexPreDispatchFailure(error); throw error; }
       finally { if (opts.onSendsConsumed?.beforeSend) opts.onSendsConsumed(1); }
-      return spentOperatorReplacement ? await settleOperatorReplacement(response, opts.abortSignal) : response;
+      return spentOperatorReplacement ? await settleOperatorReplacement(response, opts.abortSignal, opts.codexPassthroughPermissions) : response;
     } catch (err) {
       if (offlineFailure && recovery === "offline-resend" && err instanceof SendBudgetExhaustedError) throw offlineFailure.error;
       if (opts.abortSignal?.aborted) throw err;
+      if (opts.codexPassthroughPermissions && isProtectedCodexReplacementFailure(err)) {
+        if (sawReset) throw new UpstreamRetryEvidenceError([], err, true);
+        throw err;
+      }
       if (!isConnectionResetError(err)) {
         // Whatever ended the leg, an operator replacement already went out, so the first send
         // may have run the turn. Settle it as the refusal instead of throwing into a caller
         // whose transport-failure path answers with a client-retryable 502.
-        if (spentOperatorReplacement) return replayRefusalResponse();
+        if (spentOperatorReplacement) return replayRefusalResponse(opts.codexPassthroughPermissions, err instanceof Error && err.name === "TimeoutError" ? "timeout" : "reset");
         if (err instanceof SendBudgetExhaustedError) throw err;
         // A reset that already reached the origin is credential-visible
         // evidence: keep it attached so the terminal rejection cannot be
@@ -1041,7 +1084,7 @@ export async function fetchWithResetRetry(
         // otherwise turn it into a replayable 502 and a combo/account recovery resends it.
         if (attempt + 1 >= attempts || (remainingSends && remainingSends() <= 0) || turnReplayRefusal() !== undefined
           || opts.claimAmbiguousResend?.() !== true) {
-          return replayRefusalResponse();
+          return replayRefusalResponse(opts.codexPassthroughPermissions);
         }
         spentOperatorReplacement = true;
       }
@@ -1282,7 +1325,10 @@ export async function fetchWithTransientRetry(
     }
     // Checked before cancelResponseBodyBestEffort so an already-aborted caller never receives
     // a response whose body we just cancelled.
-    if (!canRetry || opts.abortSignal?.aborted) return res;
+    if (!canRetry || opts.abortSignal?.aborted) {
+      if (remaining() <= 0 && !opts.abortSignal?.aborted) opts.onTransientExhausted?.();
+      return res;
+    }
     const instructedDelay = retryAfterDelayMs(res.headers);
     // The deadline is the CALLER'S, not this module's default. Reading the constant directly
     // broke it in both directions: a caller with a 30s budget slept the full 45s an upstream
