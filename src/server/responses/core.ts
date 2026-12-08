@@ -5,6 +5,7 @@ import type {
   HandleResponsesOptions,
   ResponsesDispatchers,
 } from "./core-options";
+import { captureCodexPassthroughTurn, codexPassthroughSourceRequired, releaseCodexPassthroughTurnSource } from "../../fork/codex-passthrough-turn";
 import { createTranslatorBudget } from "../../lib/translator-budget";
 import { captureExplicitOpenAiCallerAuth } from "../../providers/openai-sidecar";
 import { captureCallerDirectAuth } from "../../providers/caller-authorization";
@@ -40,11 +41,13 @@ export async function handleResponses(
   const translatorBudget = options.translatorBudget ?? createTranslatorBudget();
   const hostedAdvisorSpendScope = captureHostedAdvisorSpendScope(options);
   const abortSignal = options.abortSignal ?? req.signal;
+  const ownsTurn = options.codexPassthroughTurn === undefined;
+  const codexPassthroughTurn = options.codexPassthroughTurn ?? captureCodexPassthroughTurn(config.providers, options.inboundWire ?? "responses");
   const accountLoad = { lease: null as import("../../oauth/kiro-account-load").AccountLease | null,
     cancelled: abortSignal.aborted };
-  function release() { accountLoad.lease?.release(); accountLoad.lease = null; abortSignal.removeEventListener("abort", cancel); }
+  function release() { accountLoad.lease?.release(); accountLoad.lease = null; if (ownsTurn) releaseCodexPassthroughTurnSource(codexPassthroughTurn); abortSignal.removeEventListener("abort", cancel); }
   function cancel() { accountLoad.cancelled = true; release(); }
-  abortSignal.addEventListener("abort", cancel, { once: true });
+  if (abortSignal.aborted) cancel(); else abortSignal.addEventListener("abort", cancel, { once: true });
   try {
     // Once at ingress, spend observer included: a combo child inherits the parent's holder.
     const sendBudget = options.sendBudget ?? createInferenceSendBudget(req, logCtx, hostedAdvisorSpendScope?.ceilings);
@@ -53,6 +56,7 @@ export async function handleResponses(
       ...options, abortSignal,
       plaintextV2Decision: options.plaintextV2Decision ?? isPlaintextV2AgentMessagesEnabled(config),
       advisorAdmissionPolicy: options.advisorAdmissionPolicy ?? captureAdmissionPolicy(config, options.admission, options.admissionScope),
+      codexPassthroughTurn,
       openAiSidecarAuth: options.openAiSidecarAuth === undefined
         ? captureExplicitOpenAiCallerAuth(req.headers, config) : options.openAiSidecarAuth,
       nativeCallerAuth: options.nativeCallerAuth === undefined
@@ -71,8 +75,8 @@ export async function handleResponses(
     }, (req, config, logCtx, options) => withSendAdmissionScope(
       () => handleResponsesInner(req, config, logCtx, options, requestDispatchers))));
     const finalResponse = ownsBudget ? finalizeOwnedTranslatorBudget(response, translatorBudget, abortSignal) : response;
-    if (!accountLoad.lease) { release(); return finalResponse; }
-    return finalizeAccountLease(finalResponse, release);
+    if (!accountLoad.lease && !(ownsTurn && codexPassthroughSourceRequired(codexPassthroughTurn))) { release(); return finalResponse; }
+    return finalizeAccountLease(finalResponse, release, ownsTurn ? () => releaseCodexPassthroughTurnSource(codexPassthroughTurn) : undefined);
   } catch (error) {
     release();
     if (ownsBudget) translatorBudget.dispose();

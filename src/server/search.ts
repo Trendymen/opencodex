@@ -7,27 +7,32 @@ import { isolateCodexPoolClientMetadata, mergeCodexSelectedHeaders } from "../co
  * codex-rs's built-in search client executes CLIENT-SIDE: it POSTs `alpha/search` against the
  * configured base_url with the same ChatGPT bearer auth used for model requests. Under Design B
  * injection base_url is this proxy, so the request otherwise dies on the /v1/* JSON-404 guard.
- * The endpoint is private to the ChatGPT Codex backend, so the honest answer while a forward
- * provider is configured is to copy bytes. When none is, a configured web-search sidecar
+ * The ChatGPT forward provider serves the full search protocol. For a routed third-party
+ * model, the relay can use the configured OpenAI search model. With no forward provider, a sidecar
  * (anthropic / xai / gemini / exa) can still answer — see src/web-search/alpha-search.ts.
  * That fallback never runs while a forward candidate exists, and never borrows a different
  * paid backend than the one the operator named.
  */
 import { formatErrorResponse } from "../bridge";
+import { openaiChatCompletionsUrl } from "../adapters/openai-chat-url";
 import { openAiSidecarCreditRefusal } from "../providers/openai-sidecar-credit";
+import { isOpenAiOperatedResponsesDestination, normalizedOpenAiBaseUrl } from "../providers/openai-tiers-destination";
 import {
   CodexAccountCooldownError,
   codexMainProfileDrainingResponse,
   cooldownErrorResponse,
   CodexAuthContextError,
   CodexMainProfileDrainingError,
+  CodexMainSubstitutionUnavailableError,
   CodexModelAvailabilityError,
   CodexPoolAuthenticationError,
   CodexThreadAffinityExpiredError,
 } from "../codex/auth-context";
 import { codexAccountNamespaceForModel } from "../codex/account-namespace-match";
-import { NATIVE_RESERVE_MODEL } from "../codex/catalog/native-models";
+import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS, NATIVE_RESERVE_MODEL, SUPPORTED_NATIVE_OPENAI_SLUGS } from "../codex/catalog/native-models";
+import { MAIN_CODEX_ACCOUNT_ID } from "../codex/account-id";
 import { isCodexReserveRequestEligible } from "../codex/loopback-target";
+import { nativeMainStartupGateSnapshot } from "../codex/native-profile-startup";
 import type { DataPlaneAdmission } from "./auth-cors";
 import {
   admissionScopeDenial,
@@ -44,7 +49,7 @@ import {
   resolveFirstUsableOpenAiSidecar,
   type ExactOpenAiSidecarAccount,
 } from "../providers/openai-sidecar";
-import { previewRouteModel, routeModel } from "../router";
+import { knownModelIdsForProvider, previewRouteModel, routeModel, type RouteResult } from "../router";
 import { handleAlphaSearchSidecarFallback, handleDevinAlphaSearch } from "../web-search/alpha-search";
 import { readJsonRequestBody, resolveInboundBodyLimitBytes } from "./request-decompress";
 import { ForwardAdmissionCredentialError, validateForwardAdmissionCredential } from "./auth-cors";
@@ -52,7 +57,7 @@ import type { RequestLogContext } from "./request-log";
 import { codexLogAccountId, decodeRequestErrorResponse } from "./responses";
 import type { AdmissionLease } from "../lib/admission";
 import { codexAccountSelectionForTurn } from "./lifecycle";
-import { codexModelAvailabilityErrorResponse } from "./responses/codex-auth-error";
+import { codexModelAvailabilityErrorResponse, nativeMainRefreshFailureResponse } from "./responses/codex-auth-error";
 
 /**
  * Default TOTAL deadline for one search relay. alpha/search is non-streaming JSON — response
@@ -63,6 +68,23 @@ import { codexModelAvailabilityErrorResponse } from "./responses/codex-auth-erro
  */
 const SEARCH_UPSTREAM_TIMEOUT_MS = 200_000;
 export const SEARCH_RESPONSE_MAX_BYTES = 16 * 1024 * 1024;
+
+function isKnownThirdPartySearchRoute(config: OcxConfig, route: RouteResult): boolean {
+  if (route.routeReason !== "explicit-provider-namespace" && route.routeReason !== "model-alias") return false;
+  const { providerName, provider, modelId } = route;
+  const adapter = route.staticPolicy.model.adapter;
+  if (isOpenAiOperatedResponsesDestination({ ...provider, adapter })) return false;
+  if (adapter === "openai-chat") {
+    const endpoint = provider.chatCompletionsPath === undefined
+      ? openaiChatCompletionsUrl(provider.baseUrl)
+      : `${provider.baseUrl.replace(/\/$/, "")}${provider.chatCompletionsPath}`;
+    if (normalizedOpenAiBaseUrl(endpoint) === "https://api.openai.com/v1/chat/completions") return false;
+  }
+  return provider.retainModels?.includes(modelId) === true
+    || Object.hasOwn(provider.modelDisplayNames ?? {}, modelId)
+    || provider.arkKimiResponsesModels?.includes(modelId) === true
+    || knownModelIdsForProvider(providerName, provider, config).includes(modelId);
+}
 
 export async function handleSearch(
   req: Request,
@@ -80,11 +102,14 @@ export async function handleSearch(
   const model = (body as { model?: unknown } | null)?.model;
   if (typeof model === "string" && model) logCtx.model = model;
 
-  if (typeof model === "string" && model.trim()) {
+  const requestedSearchModel = typeof model === "string" && model.trim() ? model : undefined;
+  let requestedRoute: RouteResult | undefined;
+  if (requestedSearchModel) {
     try {
-      const route = previewRouteModel(config, model);
+      const route = previewRouteModel(config, requestedSearchModel);
+      requestedRoute = route;
       if (route.providerName === "devin" || route.staticPolicy.model.adapter === "devin") {
-        const denial = admissionScopeDenial(config, admission, model, route);
+        const denial = admissionScopeDenial(config, admission, requestedSearchModel, route);
         if (denial) return denial;
         logCtx.provider = route.providerName;
         logCtx.routeDecision = route.routeDecision;
@@ -100,23 +125,28 @@ export async function handleSearch(
     }
   }
 
-  try { validateForwardAdmissionCredential(req.headers, config); }
-  catch (err) {
+  const accountNamespace = typeof model === "string"
+    ? codexAccountNamespaceForModel(config.codexAccountNamespaces, model)
+    : undefined;
+  const requestedModel = accountNamespace && typeof model === "string" ? model.slice(accountNamespace.length + 1) : model;
+  try {
+    if (admission?.source !== "bearer" || requestedModel === NATIVE_RESERVE_MODEL) {
+      validateForwardAdmissionCredential(req.headers, config);
+    }
+  } catch (err) {
     if (err instanceof ForwardAdmissionCredentialError) return formatErrorResponse(401, "authentication_error", err.message);
     throw err;
   }
 
   let exactAccount: ExactOpenAiSidecarAccount | undefined;
   let relayBody = body;
-  const accountNamespace = typeof model === "string"
-    ? codexAccountNamespaceForModel(config.codexAccountNamespaces, model)
-    : undefined;
   if (accountNamespace && typeof model === "string") {
     try {
       const route = routeModel(config, model);
       if (!route.codexAccountId || route.codexAccountNamespace !== accountNamespace) {
         return formatErrorResponse(400, "invalid_request_error", "Invalid Codex account-qualified search model");
       }
+      if (route.modelId === NATIVE_RESERVE_MODEL) validateForwardAdmissionCredential(req.headers, config);
       // This branch resolves a model through the router and bills the account it
       // names, so a scoped key is held to the same destination rule it is held
       // to on the inference path.
@@ -129,6 +159,7 @@ export async function handleSearch(
       // account namespace is proxy routing syntax and must not cross the wire.
       relayBody = { ...(body as Record<string, unknown>), model: route.modelId };
     } catch (err) {
+      if (err instanceof ForwardAdmissionCredentialError) return formatErrorResponse(401, "authentication_error", err.message);
       return formatErrorResponse(
         400,
         "invalid_request_error",
@@ -146,12 +177,38 @@ export async function handleSearch(
     return handleAlphaSearchSidecarFallback(body, config, req.signal, logCtx, admission);
   }
 
+  let searchModel = requestedSearchModel;
+  if (!accountNamespace) {
+    const sidecar = config.webSearchSidecar;
+    const helperModel = sidecar?.model;
+    if (sidecar?.enabled !== false
+      && (sidecar?.backend ?? "openai") === "openai"
+      && helperModel && helperModel !== NATIVE_RESERVE_MODEL
+      && SUPPORTED_NATIVE_OPENAI_SLUGS.has(helperModel)
+      && !ACCOUNT_GATED_NATIVE_OPENAI_MODELS.has(helperModel)
+      && requestedRoute && requestedRoute.providerName !== candidates[0]!.providerName
+      && isKnownThirdPartySearchRoute(config, requestedRoute)) {
+      const denial = admissionScopeDenial(config, admission, requestedSearchModel, requestedRoute);
+      if (denial) return denial;
+      searchModel = helperModel;
+      relayBody = { ...(body as Record<string, unknown>), model: searchModel };
+    }
+    const denial = admissionScopeDenial(config, admission, requestedSearchModel, {
+      providerName: candidates[0]!.providerName,
+      modelId: searchModel,
+    });
+    if (denial) return denial;
+  }
+
+  const substituteMainForAdmissionBearer = admission?.source === "bearer" && candidates[0]?.accountMode === "direct" && !exactAccount;
   let upstream: Awaited<ReturnType<typeof resolveFirstUsableOpenAiSidecar>>;
   try {
     upstream = await resolveFirstUsableOpenAiSidecar(candidates, req.headers, config, {
       exactAccount,
       admission,
+      substituteMainForAdmissionBearer,
       beginCodexAccountSelection: codexAccountSelectionForTurn(turnAdmissionLease),
+      signal: req.signal,
     });
     if (!upstream) {
       return formatErrorResponse(
@@ -164,15 +221,27 @@ export async function handleSearch(
       ? `${upstream.providerName}-${accountNamespace}`
       : formatCodexProviderForLog(upstream.providerName, codexLogAccountId(upstream.authContext), config);
   } catch (err) {
+    if (req.signal.aborted) return formatErrorResponse(499, "client_closed_request", "search request canceled by client");
+    if (err instanceof CodexMainSubstitutionUnavailableError || err instanceof ForwardAdmissionCredentialError) {
+      return formatErrorResponse(401, "authentication_error", new ForwardAdmissionCredentialError().message);
+    }
     if (err instanceof CodexInstallationIdUnavailableError) return formatErrorResponse(503, "server_busy", err.message);
     if (err instanceof CodexAccountCooldownError) {
       return cooldownErrorResponse(err, Date.now(), accountNamespace);
     }
-    if (err instanceof CodexMainProfileDrainingError) return codexMainProfileDrainingResponse();
+    if (err instanceof CodexMainProfileDrainingError) {
+      const gate = nativeMainStartupGateSnapshot();
+      if (substituteMainForAdmissionBearer
+        && gate.status === "blocked" && (gate.reason === "foreign-ownership" || gate.reason === "ownership-unknown")) {
+        return formatErrorResponse(401, "authentication_error", new ForwardAdmissionCredentialError().message);
+      }
+      return codexMainProfileDrainingResponse();
+    }
     if (err instanceof CodexThreadAffinityExpiredError) {
       return formatErrorResponse(409, "invalid_request_error", "Codex thread account affinity expired; start a new session");
     }
     if (err instanceof CodexAuthContextError) {
+      if (substituteMainForAdmissionBearer && err.accountId === MAIN_CODEX_ACCOUNT_ID) return nativeMainRefreshFailureResponse(err.cause);
       const safeAccountLabel = accountNamespace
         ? `openai-${accountNamespace}`
         : formatCodexProviderForLog("openai", err.accountId, config);
@@ -185,12 +254,7 @@ export async function handleSearch(
   }
 
   if (!accountNamespace) {
-    // An unqualified search model is never routed: the caller's own string is
-    // relayed to whichever ChatGPT account this upstream resolved to, and that
-    // account is billed for it. The qualified branch above was already judged
-    // against the route it resolved, so it is not judged twice here.
-    const searchModel = typeof model === "string" && model.trim() ? model : undefined;
-    const denial = admissionScopeDenial(config, admission, searchModel, {
+    const denial = admissionScopeDenial(config, admission, requestedSearchModel, {
       providerName: upstream.providerName,
       modelId: searchModel,
     });
@@ -209,6 +273,7 @@ export async function handleSearch(
   const sidecarExit = sidecarEnter("search");
   let upstreamResponse: Response | undefined;
   try {
+    validateForwardAdmissionCredential(headers, config);
     upstream.beforeDispatch?.();
     const send = codexAccountFetch(codexLogAccountId(upstream.authContext), { config });
     upstreamResponse = await send(url, {
@@ -247,6 +312,10 @@ export async function handleSearch(
     if (err instanceof CodexAccountRouteUnavailableError || err instanceof InvalidProviderEgressError || err instanceof ExplicitProxyExemptedError) {
       upstream.releaseProbeLease?.();
       return formatErrorResponse(503, "server_busy", "The configured search network route is unavailable");
+    }
+    if (err instanceof ForwardAdmissionCredentialError) {
+      upstream.releaseProbeLease?.();
+      return formatErrorResponse(401, "authentication_error", err.message);
     }
     if (err instanceof CodexInstallationIdUnavailableError) {
       upstream.releaseProbeLease?.();

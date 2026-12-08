@@ -2,6 +2,7 @@ import { isProjectedNativeTerminalResponse } from "./non-replayable-error";
 import { recordUpstreamProviderErrorDetail, recordUpstreamValidationDetail, type FailureDetail } from "../request-log-failure-detail";
 import { carryPolicyCandidateRefusal } from "./policy-request-scope";
 import { comboFailureEvidence, carryProxyError, carryProxyErrorPresentation, isProxyError, isProxyQuotaExhaustion, proxyErrorPresentation } from "../../lib/client-error-body";
+import { KIMI_PLAINTEXT_AGENT_ERROR_CODE } from "../../fork/spawn-agent-compat";
 import { carryWorkflowRefusal } from "../workflow-refusal";
 import {
   codexAccountModelRefusal,
@@ -24,7 +25,7 @@ import { codexQuotaScopeForModel, getCodexQuotaHealthSnapshot } from "../../code
 import { codexPoolHasConfirmedUsageLimit } from "../../codex/routing/selection";
 import { isCodexAccountGenerationLive } from "../../codex/account-store";
 import type { CodexAuthContext } from "../../codex/auth-context";
-import { readBoundedResponseBody } from "../../lib/bounded-body";
+import { boundedBodyDecodeFailure, readBoundedResponseBody, type BoundedBodyOptions } from "../../lib/bounded-body";
 import { carryAnthropicRefusalCredential } from "../../oauth/anthropic-account-refusal";
 import { carryCodexAccountCooldownResponse } from "../../codex/account-cooldown-response";
 import { codexQuotaFailureMessage, codexQuotaOutcomeMeta } from "./core-codex-account";
@@ -45,7 +46,7 @@ import { resolveClientRetryAfter } from "../../lib/retry-after";
 import { formatErrorResponse } from "../../bridge";
 import { upstreamCodeForComboFailure } from "../../bridge/errors";
 import { OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE } from "../../adapters/ollama-native";
-import { carryReplayRefusal, carryReplayRefusalToClient, hasClientReplayVeto, hasExplicitClientReplayVeto, hasNoRetryDirective, isAutomaticReplayBlocked, isReplayRefusalCode, isReplayRefusalResponse, markResponseNonReplayable, observedReplayRefusalCode, projectReplayRefusal, replayRefusalBodyVerdict, requireClientReplayVeto, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../lib/upstream-retry";
+import { applyTerminalRefusalClientHeaders, carryReplayRefusal, carryReplayRefusalToClient, hasClientReplayVeto, hasExplicitClientReplayVeto, hasNoRetryDirective, isAutomaticReplayBlocked, isReplayRefusalCode, isReplayRefusalResponse, markResponseNonReplayable, observedReplayRefusalCode, projectReplayRefusal, replayRefusalBodyVerdict, requireClientReplayVeto, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../lib/upstream-retry";
 import { MODEL_NOT_ALLOWED_FOR_KEY } from "../admission-model-scope";
 import { usageFromResponsesPayload } from "../request-log";
 import type { ResponsesTerminalStatus } from "../../bridge";
@@ -53,6 +54,9 @@ import { isXaiLegacyPrivacyError, isXaiPrivacyModeRefusal, xaiPrivacyModeRefusal
 import { stampMetaMusePlanRefusal } from "../../providers/meta-muse-plan-refusal";
 import type { RequestFailureCause } from "../../usage/telemetry-contract";
 import { isRewrittenUpstreamError } from "../../adapters/upstream-http-error";
+import { codexPassthroughResponsePermissions, carryCodexPassthroughResponse } from "../../fork/codex-passthrough-turn";
+import { CodexPrivateCredentialProtectionError } from "../../fork/codex-passthrough-secrets";
+import { codexLocalFailure, decideCodexLocalError } from "../../fork/codex-passthrough-local-errors";
 import { configuredAnthropicInstance } from "../../providers/anthropic-instance";
 import { comboPickQuotaBinding, type ComboPick } from "../../combos/resolve";
 import { getAccountSet } from "../../oauth/store";
@@ -348,6 +352,9 @@ export async function consumeComboFailure(
   /** True only when `response` is the provider's own HTTP answer, so its closed error class is evidence. */
   rawUpstream = false,
   grokOAuth = false,
+  protectText?: (text: string, displaySafe: boolean) => string,
+  protectedHeaders?: Headers,
+  bodyDeadlines?: Pick<BoundedBodyOptions, "totalTimeoutMs" | "inactivityTimeoutMs" | "firstByteTimeoutMs">,
 ): Promise<ConsumedComboFailure> {
   // Read before the body: the marker lives on this Response object, and the failure below is
   // rebuilt as a new one that would otherwise lose it.
@@ -365,6 +372,9 @@ export async function consumeComboFailure(
   let replayRefusal = syntheticRefusal;
   let wireRefusalCode = observedReplayRefusalCode(response);
   let bodyVeto = false;
+  const permissions = codexPassthroughResponsePermissions(response);
+  const localFailure = codexLocalFailure(response);
+  const localGateway = localFailure && decideCodexLocalError(permissions, localFailure).kind === "gateway";
   const fallback = `Provider error ${response.status}`;
   let classificationText = fallback;
   let codexModelRefusal: CodexAccountModelRefusal | undefined;
@@ -380,6 +390,7 @@ export async function consumeComboFailure(
   let upstreamRootCode: string | undefined;
   let upstreamMessage: string | undefined;
   let upstreamType: string | undefined;
+  let originalErrorText: string | undefined;
   // Whether the body itself confirms a quota/rate-limit refusal, computed on the SAME read as
   // the classification below. `shouldRetryCodexPoolAccountQuota` cannot be called here without
   // a second body read, so this mirrors its normalization: raw 402/429, or a 5xx whose intact,
@@ -393,8 +404,24 @@ export async function consumeComboFailure(
   try {
     const legacy = comboFailureEvidence(response);
     if (legacy !== undefined) void response.body?.cancel().catch(() => undefined);
-    const body = await readBoundedResponseBody(legacy === undefined ? (projectedTerminal ? response.clone() : response) : new Response(legacy), { signal, reportUtf8Validity: serverError });
-    if (!body.displaySafe || body.truncated) vetoIncompleteBody();
+    const readBody = await readBoundedResponseBody(legacy === undefined ? (projectedTerminal ? response.clone() : response) : new Response(legacy), { ...bodyDeadlines, signal, reportUtf8Validity: serverError || protectText !== undefined, fatalUtf8: protectText !== undefined });
+    if (!readBody.displaySafe || readBody.truncated) vetoIncompleteBody();
+    const protectedText = !protectText ? readBody.text : readBody.oversized
+      ? "" : protectText(readBody.text, readBody.displaySafe && !readBody.truncated);
+    const body = protectText ? { ...readBody, text: protectedText,
+      displaySafe: !readBody.oversized && readBody.displaySafe && !(readBody.text && !protectedText) } : readBody;
+    // The same whole-body rule for the provider-413 hop (#9017): a hard refusal or proxy marker
+    // past the 500-character cut must still keep the combo from sending the turn elsewhere.
+    // A native lane's rewritten envelope (Messages or Chat native) is not the provider's body: its
+    // terminal codes and an oversized original are gone, so only the original read may clear it.
+    // So is a sidecar loop's (web search, image bridge) envelope, whose message is the proxy's own
+    // "Provider error 413" summary of a body it already read.
+    if (response.status === 413) {
+      providerIntakeRefusal = !readBody.oversized && readBody.displaySafe && !readBody.truncated
+        && legacy === undefined && !isRewrittenUpstreamError(response) && !isProxyFormattedFailure(readBody.text)
+        && isProviderIntakeRefusalBody(readBody.text);
+    }
+    if (body.displaySafe && !body.truncated && (permissions?.redactUpstreamErrors === false || localGateway)) originalErrorText = body.text;
     // A 5xx body counts as quota or classification evidence only when it decoded as valid
     // UTF-8, matching shouldRetryCodexPoolAccountQuota. A malformed byte keeps the status-only
     // fallback, with one exception: a cyber-policy refusal must still stop the combo, so the
@@ -445,16 +472,6 @@ export async function consumeComboFailure(
       if (response.status === 400 || response.status === 422) {
         providerModerationRefusal = isProviderModerationRefusal(response.status, body.text, undefined, true);
       }
-      // The same whole-body rule for the provider-413 hop (#9017): a hard refusal or proxy marker
-      // past the 500-character cut must still keep the combo from sending the turn elsewhere.
-      // A native lane's rewritten envelope (Messages or Chat native) is not the provider's body: its
-      // terminal codes and an oversized original are gone, so only the original read may clear it.
-      // So is a sidecar loop's (web search, image bridge) envelope, whose message is the proxy's own
-      // "Provider error 413" summary of a body it already read.
-      if (response.status === 413) {
-        providerIntakeRefusal = legacy === undefined && !isRewrittenUpstreamError(response) && !isProxyFormattedFailure(body.text)
-          && isProviderIntakeRefusalBody(body.text);
-      }
       // Status-independent: the nested record is what normalization selects, so a root verdict
       // beside it has to be captured here or the conflict rule never sees it.
       upstreamRootCode = upstreamEnvelopeRootCode(body.text);
@@ -475,7 +492,9 @@ export async function consumeComboFailure(
       }
     }
   } catch (error) {
+    if (error instanceof CodexPrivateCredentialProtectionError) throw error;
     if (signal?.aborted) throw error;
+    if (protectText && boundedBodyDecodeFailure(error) !== "invalid_utf8") throw new CodexPrivateCredentialProtectionError("private-body-unreadable");
     vetoIncompleteBody();
     classificationText = fallback;
   }
@@ -494,13 +513,15 @@ export async function consumeComboFailure(
     && upstreamCode === UNDECLARED_TOOL_CALL_ERROR_CODE) || undefined;
   const normalizedUpstreamCode = cyberFailure ? CYBER_POLICY_ERROR_CODE
     : replayRefusal && !isReplayRefusalCode(upstreamCode) ? UPSTREAM_RESET_REPLAY_REFUSED_CODE : upstreamCode;
+  const kimiRefusal = nonReplayable && isProxyError(response) && normalizedUpstreamCode === KIMI_PLAINTEXT_AGENT_ERROR_CODE;
   const message = cyberFailure
     ? upstreamMessage
       ?? (isCyberPolicyCode(upstreamCode) ? CYBER_POLICY_FALLBACK_MESSAGE : classificationText)
     : classificationText === fallback
       ? fallback
       : `${fallback}: ${classificationText}`;
-  const upstreamRetryAfter = response.headers.get("retry-after");
+  const responseHeaders = protectedHeaders ?? response.headers;
+  const upstreamRetryAfter = responseHeaders.get("retry-after");
   // Past HTTP dates are an immediate retry directive, just like the numeric value zero.
   // Normalize before the client helper discards them and substitutes a default delay.
   const effectiveRetryAfter = parseRetryAfterMs(upstreamRetryAfter, now) === undefined
@@ -522,22 +543,25 @@ export async function consumeComboFailure(
     now,
     includeDefault: false,
   });
-  const failureResponse = projectedTerminal ? response : replayRefusal
+  const failureResponse = projectedTerminal ? response : (replayRefusal && !(localGateway && originalErrorText !== undefined))
     ? projectReplayRefusal(isReplayRefusalCode(upstreamCode) ? upstreamCode : UPSTREAM_RESET_REPLAY_REFUSED_CODE,
       bodyVeto || hasExplicitClientReplayVeto(response))
     : scopeRefusalBody !== undefined
     ? new Response(scopeRefusalBody, { status: 403, headers: { "Content-Type": "application/json" } })
-    : formatErrorResponse(
+    : originalErrorText === undefined ? formatErrorResponse(
     response.status,
     cyberFailure ? (upstreamType ?? CYBER_POLICY_ERROR_CODE) : "upstream_error",
     message,
     {
       ...(normalizedUpstreamCode !== undefined ? { code: normalizedUpstreamCode } : {}),
+      ...(kimiRefusal ? { classified: true } : {}),
       ...(clientRetryAfter !== undefined ? { retryAfter: clientRetryAfter } : {}),
       fixedMessage: hasClientReplayVeto(response) || hasNoRetryDirective(response),
     },
-  );
+  ) : new Response(originalErrorText, { status: response.status, statusText: response.statusText, headers: responseHeaders });
+  carryCodexPassthroughResponse(response, failureResponse);
   if (nonReplayable) markResponseNonReplayable(failureResponse);
+  if (kimiRefusal) applyTerminalRefusalClientHeaders(failureResponse.headers);
   carryProxyError(response, failureResponse);
   carryWorkflowRefusal(response, failureResponse);
   carryReplayRefusalToClient(response, failureResponse);
@@ -571,7 +595,7 @@ export async function consumeComboFailure(
     // window it was told about. `cyberFailure` stays excluded: a policy block is not a quota.
     ...(!cyberFailure && !replayRefusal
       && (response.status === 429 || response.status === 402 || quotaConfirmedByBody)
-      ? { resetAt: codexQuotaOutcomeMeta(response).resetAt }
+      ? { resetAt: codexQuotaOutcomeMeta(protectedHeaders ? new Response(null, { status: response.status, headers: protectedHeaders }) : response).resetAt }
       : {}),
     ...(usage ? { usage } : {}),
   };

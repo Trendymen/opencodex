@@ -9,7 +9,7 @@ import {
 } from "../../providers/reasoning-metadata";
 import { isAnthropicFastRefusal } from "../../providers/anthropic-fast";
 import type { AdapterRequest } from "../../adapters/base";
-import { isNonReplayableResponse, retainPacedRetryResponse } from "../../lib/upstream-retry";
+import { isNonReplayableResponse, retainPacedRetryResponse, type PacedRetryBodyReader } from "../../lib/upstream-retry";
 import type { OcxParsedRequest } from "../../types";
 import type { RequestLogContext } from "../request-log";
 import { takeLocalFailureState } from "../request-log-failure-detail";
@@ -332,10 +332,10 @@ export function isSelfIdentifiedOpaqueBlobRejection(bodyText: string): boolean {
  * inspects its bounded zero-output prelude even when a restored thread has no serving record;
  * successful native ciphertext remains unchanged and blobless turns do not gain inspection.
  */
-export function retainedReasoningStreamCandidate(parsed: OcxParsedRequest, outboundBody: string | undefined): boolean {
+export function retainedReasoningStreamCandidate(parsed: OcxParsedRequest, outboundBody: string | undefined, retainedKimiNative = false): boolean {
   // A restored thread has no process-local serving record. Inspect its actual outbound
   // opaque state too; only an explicit zero-output rejection can authorize the rebuild.
-  return parsed._stripReasoningEncryptedContent !== true
+  return (parsed._stripReasoningEncryptedContent !== true || retainedKimiNative)
     && outboundResponsesBodyCarriesOpaqueBlob(outboundBody);
 }
 
@@ -348,9 +348,10 @@ export function retainedReasoningStreamRejection(
   parsed: OcxParsedRequest,
   outboundBody: string | undefined,
   preflightLog: RequestLogContext,
+  retainedKimiNative = false,
 ): boolean {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
-  if (!retainedReasoningStreamCandidate(parsed, outboundBody)) return false;
+  if (!retainedReasoningStreamCandidate(parsed, outboundBody, retainedKimiNative)) return false;
   const { type, response } = payload as { type?: unknown; response?: { error?: unknown } };
   if (type !== "error" && type !== "response.failed") return false;
   const envelope = type === "error" ? payload : { error: response?.error };
@@ -497,6 +498,7 @@ export async function consoleGoUploadRejectionBody(
 
 export function prepareOpaqueBlobRecovery(parsed: OcxParsedRequest): void {
   parsed._stripReasoningEncryptedContent = true;
+  parsed._reasoningReplayExplicitRejection = true;
   delete parsed._nativeReasoningRetainedAcrossRoute;
   parsed._stripNativeCompactionEncryptedContent = true;
   // The destination rejected state another serving identity minted. A reasoning item's id names
@@ -569,6 +571,7 @@ export async function attemptOpaqueBlobRecovery<Failure = Response>(
     guard: OpaqueBlobRecoveryGuard;
     signal: AbortSignal;
     preserveResponse?: boolean;
+    readRetryResponseBody?: PacedRetryBodyReader;
   },
   rebuild: (kind: AttemptRecoveryKind, preceding?: Response) => Promise<Response | { failed: Failure }>,
 ): Promise<OpaqueBlobRecoveryResult<Failure>> {
@@ -603,7 +606,7 @@ export async function attemptOpaqueBlobRecovery<Failure = Response>(
   if (!args.preserveResponse) {
     try { void args.response.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
   }
-  const preceding = args.preserveResponse ? await retainPacedRetryResponse(args.response, args.signal) : undefined;
+  const preceding = args.preserveResponse ? await retainPacedRetryResponse(args.response, args.signal, args.readRetryResponseBody) : undefined;
   const result = await rebuild("opaque-blob-rejection", preceding);
   if (result === args.response) return { kind: "skipped" };
   if (result === preceding) return { kind: "recovered", response: result };
