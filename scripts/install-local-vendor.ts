@@ -1,12 +1,18 @@
 import {
-  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
+  chmodSync, constants as fsConstants, existsSync, lstatSync, mkdirSync,
   readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
 } from "node:fs";
-import { createHash } from "node:crypto";
-import { tmpdir } from "node:os";
+import { chmod, copyFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { commandInvocation } from "../src/lib/win-exec";
 import { isRealBunBinary } from "../src/lib/bun-binary-validator.mjs";
+
+export const LOCAL_PREP_PREFIX = ".ocx-local-prep-";
+const COPY_CONCURRENCY = 32;
+const SENSITIVE_ARCHIVE_SEGMENTS = new Set([".env", ".npmrc", ".git", ".gitconfig"]);
+const IGNORED_OS_NOISE_FILES = new Set([".ds_store", "thumbs.db"]);
+const COW_UNSUPPORTED_CODES = new Set(["ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS", "EINVAL"]);
 
 export function bundledDependenciesForLocalPackage(
   dependencies: Record<string, string> | undefined,
@@ -18,8 +24,15 @@ export function bundledDependenciesForLocalPackage(
   ])].sort();
 }
 
+export type LocalPackageRunOptions = Readonly<{ timeoutMs?: number }>;
+export type LocalPackageRunResult = Readonly<{
+  exitCode: number;
+  stdout: string;
+  timedOut: boolean;
+}>;
+
 export type LocalPackageStageOptions = Readonly<{
-  makeTempRoot(prefix: string): string;
+  makePrepRoot(targetParentDir: string): string;
   run(
     command: readonly string[],
     cwd: string,
@@ -29,17 +42,12 @@ export type LocalPackageStageOptions = Readonly<{
   removeTree(path: string): void;
 }>;
 
-export type LocalPackageRunOptions = Readonly<{ timeoutMs?: number }>;
-export type LocalPackageRunResult = Readonly<{
-  exitCode: number;
-  stdout: string;
-  timedOut: boolean;
-}>;
-
 export type PreparedLocalPackage = Readonly<{
-  tarball: string;
-  npmCache: string;
+  prepRoot: string;
+  packageDir: string;
   rootManifestBytes: string;
+  fileCount: number;
+  durationMs: number;
   cleanup(): void;
 }>;
 
@@ -63,8 +71,31 @@ function runCommand(
   };
 }
 
+function assertRegularDirectory(path: string, label: string): void {
+  if (!isAbsolute(path)) throw new Error(`${label} must be an absolute path`);
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch {
+    throw new Error(`${label} does not exist`);
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error(`${label} must be a regular directory`);
+  }
+}
+
+export function createExclusivePrepRoot(targetParentDir: string): string {
+  assertRegularDirectory(targetParentDir, "target parent directory");
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const prepRoot = join(targetParentDir, `${LOCAL_PREP_PREFIX}${stamp}-${randomBytes(4).toString("hex")}`);
+  // Non-recursive mkdir guarantees a fresh exclusive directory that is never reused.
+  mkdirSync(prepRoot, { mode: 0o700 });
+  try { chmodSync(prepRoot, 0o700); } catch { /* Windows projection is best effort. */ }
+  return prepRoot;
+}
+
 export const defaultLocalPackageStageOptions: LocalPackageStageOptions = {
-  makeTempRoot: prefix => mkdtempSync(join(tmpdir(), prefix)),
+  makePrepRoot: createExclusivePrepRoot,
   run: runCommand,
   removeTree: path => rmSync(path, { recursive: true, force: true }),
 };
@@ -80,8 +111,22 @@ export function assertRootManifestUnchanged(
 }
 
 function pathContained(root: string, candidate: string): boolean {
-  const path = relative(root, candidate);
-  return path === "" || (!path.startsWith("..") && !isAbsolute(path));
+  const rel = relative(root, candidate);
+  return rel === ""
+    || (rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\") && !isAbsolute(rel));
+}
+
+function isSensitiveSegment(name: string): boolean {
+  return SENSITIVE_ARCHIVE_SEGMENTS.has(name.toLowerCase());
+}
+
+function isIgnoredOsNoiseFile(name: string): boolean {
+  return IGNORED_OS_NOISE_FILES.has(name.toLowerCase());
+}
+
+function hasSensitivePathSegment(relPath: string): boolean {
+  if (!relPath) return false;
+  return relPath.replaceAll("\\", "/").split("/").some(isSensitiveSegment);
 }
 
 function safeRelativePath(value: unknown): string {
@@ -93,42 +138,6 @@ function safeRelativePath(value: unknown): string {
     throw new Error("package files entry escapes the package root");
   }
   return value;
-}
-
-function copyContainedEntry(
-  source: string,
-  destination: string,
-  containmentRoot: string,
-  active = new Set<string>(),
-): void {
-  const canonicalRoot = realpathSync(containmentRoot);
-  const canonicalSource = realpathSync(source);
-  if (!pathContained(canonicalRoot, canonicalSource)) {
-    throw new Error("package source escapes its contained source root");
-  }
-  const entry = lstatSync(source);
-  if (entry.isSymbolicLink()) {
-    const target = realpathSync(source);
-    if (!pathContained(canonicalRoot, target)) throw new Error("package link escapes its contained source root");
-    copyContainedEntry(target, destination, containmentRoot, active);
-    return;
-  }
-  if (entry.isDirectory()) {
-    const real = realpathSync(source);
-    if (active.has(real)) throw new Error("package source contains a link cycle");
-    active.add(real);
-    mkdirSync(destination, { recursive: true, mode: entry.mode & 0o777 });
-    for (const name of readdirSync(source)) {
-      copyContainedEntry(join(source, name), join(destination, name), containmentRoot, active);
-    }
-    active.delete(real);
-    try { chmodSync(destination, entry.mode & 0o777); } catch { /* Windows projection is best effort. */ }
-    return;
-  }
-  if (!entry.isFile()) throw new Error("package source contains a non-file entry");
-  mkdirSync(dirname(destination), { recursive: true });
-  copyFileSync(source, destination);
-  try { chmodSync(destination, entry.mode & 0o777); } catch { /* Windows projection is best effort. */ }
 }
 
 type PackageManifest = {
@@ -143,65 +152,155 @@ type PackageManifest = {
   [key: string]: unknown;
 };
 
-const SENSITIVE_ARCHIVE_SEGMENTS = new Set([".env", ".npmrc", ".git", ".gitconfig"]);
+type CopyFileTask = Readonly<{
+  source: string;
+  destination: string;
+  mode: number;
+}>;
 
-function validatePackFiles(
-  files: unknown[],
-  manifest: PackageManifest,
-  allowedDependencyRoots: ReadonlySet<string>,
+type CopyPlan = {
+  dirs: Map<string, number>;
+  files: Map<string, CopyFileTask>;
+};
+
+function collectDirectoryPlan(
+  sourceReal: string,
+  destDir: string,
+  canonicalContainmentRoot: string,
+  plan: CopyPlan,
+  active: Set<string>,
+  skipTopLevelNodeModules: boolean,
 ): void {
-  const declared = Array.isArray(manifest.files) ? manifest.files.map(safeRelativePath) : [];
-  const seen = new Set<string>();
-  for (const raw of files) {
-    if (!raw || typeof raw !== "object") throw new Error("npm pack file row must be an object");
-    const path = (raw as { path?: unknown }).path;
-    const normalized = safeRelativePath(path).replaceAll("\\", "/");
-    if (seen.has(normalized)) throw new Error("npm pack file manifest contains a duplicate path");
-    seen.add(normalized);
-    if (normalized.split("/").some(part => SENSITIVE_ARCHIVE_SEGMENTS.has(part))) {
-      throw new Error("npm pack file manifest contains a sensitive path");
-    }
-    const allowedDependency = [...allowedDependencyRoots]
-      .some(root => normalized === root || normalized.startsWith(`${root}/`));
-    const allowed = normalized === "package.json"
-      || declared.some(entry => normalized === entry || normalized.startsWith(`${entry.replaceAll("\\", "/")}/`))
-      || allowedDependency;
-    if (!allowed) throw new Error(`npm pack file is outside the allowed surface: ${normalized}`);
+  if (!pathContained(canonicalContainmentRoot, sourceReal)) {
+    throw new Error("package source escapes its contained source root");
   }
-  if (!seen.has("package.json")) throw new Error("npm pack file manifest omits package.json");
+  if (hasSensitivePathSegment(relative(canonicalContainmentRoot, sourceReal))) {
+    throw new Error("package source contains a sensitive path");
+  }
+  if (active.has(sourceReal)) {
+    throw new Error("package source contains a link cycle");
+  }
+  const dirStat = lstatSync(sourceReal);
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+    throw new Error("package source contains a non-file entry");
+  }
+  active.add(sourceReal);
+  if (!plan.dirs.has(destDir)) {
+    plan.dirs.set(destDir, dirStat.mode & 0o777);
+  }
+  for (const entry of readdirSync(sourceReal, { withFileTypes: true })) {
+    const name = entry.name;
+    if (isSensitiveSegment(name)) {
+      throw new Error("package source contains a sensitive path");
+    }
+    if (skipTopLevelNodeModules && name === "node_modules") continue;
+    const childSource = join(sourceReal, name);
+    const childDest = join(destDir, name);
+    let isLink = entry.isSymbolicLink();
+    let isDir = !isLink && entry.isDirectory();
+    let isFile = !isLink && !isDir && entry.isFile();
+    // On Windows, readdir reports NTFS junctions as directories; on some filesystems d_type is unknown.
+    if ((!isLink && isDir && process.platform === "win32") || (!isLink && !isDir && !isFile)) {
+      const childStat = lstatSync(childSource);
+      isLink = childStat.isSymbolicLink();
+      isDir = !isLink && childStat.isDirectory();
+      isFile = !isLink && !isDir && childStat.isFile();
+    }
+    if (isLink) {
+      const target = realpathSync(childSource);
+      if (!pathContained(canonicalContainmentRoot, target)) {
+        throw new Error("package link escapes its contained source root");
+      }
+      if (hasSensitivePathSegment(relative(canonicalContainmentRoot, target))) {
+        throw new Error("package source contains a sensitive path");
+      }
+      const targetStat = lstatSync(target);
+      if (targetStat.isDirectory()) {
+        collectDirectoryPlan(target, childDest, canonicalContainmentRoot, plan, active, false);
+      } else if (targetStat.isFile()) {
+        if (isIgnoredOsNoiseFile(name)) continue;
+        plan.files.set(childDest, { source: target, destination: childDest, mode: targetStat.mode & 0o777 });
+      } else {
+        throw new Error("package source contains a non-file entry");
+      }
+      continue;
+    }
+    if (isDir) {
+      collectDirectoryPlan(childSource, childDest, canonicalContainmentRoot, plan, active, false);
+      continue;
+    }
+    if (isFile) {
+      if (isIgnoredOsNoiseFile(name)) continue;
+      const fileStat = lstatSync(childSource);
+      plan.files.set(childDest, { source: childSource, destination: childDest, mode: fileStat.mode & 0o777 });
+      continue;
+    }
+    throw new Error("package source contains a non-file entry");
+  }
+  active.delete(sourceReal);
 }
 
-function parsePackTarball(
-  output: string,
-  manifest: PackageManifest,
-  packageRoot: string,
-  allowedDependencyRoots: ReadonlySet<string>,
-): string {
-  let parsed: unknown;
-  try { parsed = JSON.parse(output); } catch { throw new Error("npm pack did not produce JSON output"); }
-  if (!Array.isArray(parsed) || parsed.length !== 1 || !parsed[0] || typeof parsed[0] !== "object") {
-    throw new Error("npm pack JSON must contain exactly one package");
+async function copyFileWithCow(task: CopyFileTask): Promise<void> {
+  try {
+    await copyFile(task.source, task.destination, fsConstants.COPYFILE_FICLONE);
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error
+      && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : undefined;
+    if (!code || !COW_UNSUPPORTED_CODES.has(code)) throw error;
+    await copyFile(task.source, task.destination);
   }
-  const row = parsed[0] as Record<string, unknown>;
-  if (row.name !== manifest.name || row.version !== manifest.version) throw new Error("npm pack package identity mismatch");
-  if (typeof row.integrity !== "string" || typeof row.shasum !== "string" || !Array.isArray(row.files)) {
-    throw new Error("npm pack JSON is missing integrity or file-manifest evidence");
+  if (process.platform !== "win32") {
+    try {
+      await chmod(task.destination, task.mode);
+    } catch {
+      // Best-effort mode projection on filesystems without POSIX mode bits.
+    }
   }
-  if (typeof row.filename !== "string" || !/^[^/\\]+\.tgz$/.test(row.filename)) {
-    throw new Error("npm pack returned an invalid tarball filename");
+}
+
+async function executeCopyPlan(plan: CopyPlan): Promise<void> {
+  const sortedDirs = [...plan.dirs.entries()].sort(([left], [right]) => left.length - right.length);
+  const createdDirs = new Set<string>();
+  for (const [dir, mode] of sortedDirs) {
+    mkdirSync(dir, { recursive: true, mode: (mode | 0o700) & 0o777 });
+    createdDirs.add(dir);
   }
-  const tarball = resolve(packageRoot, row.filename);
-  if (relative(packageRoot, tarball) !== row.filename) throw new Error("tarball path escapes package stage");
-  const stat = lstatSync(tarball);
-  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("packed tarball must be a regular file");
-  const bytes = readFileSync(tarball);
-  const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
-  const shasum = createHash("sha1").update(bytes).digest("hex");
-  if (row.integrity !== integrity || row.shasum !== shasum) {
-    throw new Error("npm pack integrity metadata does not match tarball bytes");
+  const tasks = [...plan.files.values()];
+  for (const task of tasks) {
+    const parent = dirname(task.destination);
+    if (!createdDirs.has(parent)) {
+      mkdirSync(parent, { recursive: true });
+      createdDirs.add(parent);
+    }
   }
-  validatePackFiles(row.files, manifest, allowedDependencyRoots);
-  return tarball;
+
+  let cursor = 0;
+  let firstError: unknown;
+  const workerCount = Math.min(COPY_CONCURRENCY, tasks.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (firstError === undefined) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= tasks.length) return;
+      try {
+        await copyFileWithCow(tasks[index]!);
+      } catch (error) {
+        if (firstError === undefined) firstError = error;
+        return;
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (firstError !== undefined) throw firstError;
+
+  if (process.platform !== "win32") {
+    for (let index = sortedDirs.length - 1; index >= 0; index -= 1) {
+      const [dir, mode] = sortedDirs[index]!;
+      try { chmodSync(dir, mode); } catch { /* best-effort mode projection */ }
+    }
+  }
 }
 
 function scopedPackageParts(name: string): string[] {
@@ -209,10 +308,17 @@ function scopedPackageParts(name: string): string[] {
 }
 
 function resolveInstalledDependency(start: string, name: string, boundary: string): string | null {
+  const parts = scopedPackageParts(name);
+  if (parts.some(part => part.length === 0 || part === "." || part === ".." || part.includes("\\"))) {
+    return null;
+  }
   let directory = start;
   while (pathContained(boundary, directory)) {
-    const candidate = join(directory, "node_modules", ...scopedPackageParts(name));
-    if (existsSync(join(candidate, "package.json"))) return candidate;
+    const nodeModulesDir = join(directory, "node_modules");
+    const candidate = join(nodeModulesDir, ...parts);
+    if (pathContained(nodeModulesDir, candidate) && existsSync(join(candidate, "package.json"))) {
+      return candidate;
+    }
     if (directory === boundary) break;
     const parent = dirname(directory);
     if (parent === directory) break;
@@ -230,31 +336,77 @@ function presentRootOptionalDependencies(
   ));
 }
 
-function collectDependencyPackageRoots(
+export function collectProductionDependencyRoots(
   packageRoot: string,
-  boundary: string,
-  archiveRoot: string,
-  roots = new Set<string>(),
-  visited = new Set<string>(),
-): Set<string> {
-  const real = realpathSync(packageRoot);
-  if (visited.has(real)) return roots;
-  visited.add(real);
-  const manifest = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")) as PackageManifest;
-  for (const name of [
-    ...Object.keys(manifest.dependencies ?? {}),
-    ...Object.keys(manifest.optionalDependencies ?? {}),
-  ]) {
-    const found = resolveInstalledDependency(packageRoot, name, boundary);
-    if (!found) continue;
-    const archivePath = relative(archiveRoot, found).replaceAll("\\", "/");
-    if (!archivePath.startsWith("node_modules/") || archivePath.includes("..")) {
-      throw new Error("dependency package root escapes staged node_modules");
+  canonicalSourceModules = realpathSync(join(packageRoot, "node_modules")),
+): string[] {
+  const root = realpathSync(packageRoot);
+  const roots = new Set<string>();
+  const visited = new Set<string>();
+  const activeCanonical = new Set<string>();
+
+  const visit = (currentPkgDir: string, currentRel: string): void => {
+    if (visited.has(currentRel)) return;
+    const canonicalCurrent = realpathSync(currentPkgDir);
+    if (activeCanonical.has(canonicalCurrent)) {
+      throw new Error("package source contains a link cycle");
     }
-    roots.add(archivePath);
-    collectDependencyPackageRoots(found, boundary, archiveRoot, roots, visited);
-  }
-  return roots;
+    visited.add(currentRel);
+    activeCanonical.add(canonicalCurrent);
+    try {
+      const manifest = JSON.parse(readFileSync(join(currentPkgDir, "package.json"), "utf8")) as PackageManifest;
+      const deps = Object.keys(manifest.dependencies ?? {});
+      const optDeps = manifest.optionalDependencies ?? {};
+      const optDepNames = Object.keys(optDeps);
+
+      const recordDependency = (name: string, required: boolean): void => {
+        const found = resolveInstalledDependency(currentPkgDir, name, root);
+        if (!found) {
+          if (required) throw new Error(`required dependency is not installed: ${name}`);
+          return;
+        }
+        const depRel = safeRelativePath(relative(root, found)).replaceAll("\\", "/");
+        if (!depRel.startsWith("node_modules/")) {
+          throw new Error("dependency package root escapes source node_modules");
+        }
+        if (hasSensitivePathSegment(depRel)) {
+          throw new Error("package source contains a sensitive path");
+        }
+        const canonicalFound = realpathSync(found);
+        if (!pathContained(canonicalSourceModules, canonicalFound)) {
+          throw new Error("package link escapes its contained source root");
+        }
+        if (hasSensitivePathSegment(relative(canonicalSourceModules, canonicalFound))) {
+          throw new Error("package source contains a sensitive path");
+        }
+        const foundManifest = join(found, "package.json");
+        const canonicalManifest = realpathSync(foundManifest);
+        if (!pathContained(canonicalSourceModules, canonicalManifest)
+          || !lstatSync(canonicalManifest).isFile()) {
+          throw new Error("dependency manifest escapes source node_modules");
+        }
+        if (hasSensitivePathSegment(relative(canonicalSourceModules, canonicalManifest))) {
+          throw new Error("package source contains a sensitive path");
+        }
+        roots.add(depRel);
+        visit(found, depRel);
+      };
+
+      for (const name of deps) {
+        const alsoOptional = Object.prototype.hasOwnProperty.call(optDeps, name);
+        recordDependency(name, !alsoOptional);
+      }
+      for (const name of optDepNames) {
+        if (Object.prototype.hasOwnProperty.call(manifest.dependencies ?? {}, name)) continue;
+        recordDependency(name, false);
+      }
+    } finally {
+      activeCanonical.delete(canonicalCurrent);
+    }
+  };
+
+  visit(root, "");
+  return [...roots].sort();
 }
 
 function verifyDependencyClosure(packageRoot: string, boundary: string, visited = new Set<string>()): void {
@@ -262,12 +414,16 @@ function verifyDependencyClosure(packageRoot: string, boundary: string, visited 
   if (visited.has(real)) return;
   visited.add(real);
   const manifest = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")) as PackageManifest;
+  const optionalDeps = manifest.optionalDependencies ?? {};
   for (const dependency of Object.keys(manifest.dependencies ?? {})) {
     const found = resolveInstalledDependency(packageRoot, dependency, boundary);
-    if (!found) throw new Error(`bundled dependency is not runtime-resolvable: ${dependency}`);
+    if (!found) {
+      if (Object.prototype.hasOwnProperty.call(optionalDeps, dependency)) continue;
+      throw new Error(`bundled dependency is not runtime-resolvable: ${dependency}`);
+    }
     verifyDependencyClosure(found, boundary, visited);
   }
-  for (const dependency of Object.keys(manifest.optionalDependencies ?? {})) {
+  for (const dependency of Object.keys(optionalDeps)) {
     const found = resolveInstalledDependency(packageRoot, dependency, boundary);
     if (found) verifyDependencyClosure(found, boundary, visited);
   }
@@ -291,10 +447,17 @@ function verifyInstalledTarget(installedRoot: string, rawTarget: string, label: 
   const target = rawTarget.startsWith("./") ? rawTarget.slice(2) : rawTarget;
   const safe = safeRelativePath(target);
   const path = resolve(installedRoot, safe);
-  if (!pathContained(installedRoot, path) || !existsSync(path)) throw new Error(`installed package ${label} target is missing`);
+  if (!pathContained(installedRoot, path) || !existsSync(path)) {
+    throw new Error(`installed package ${label} target is missing`);
+  }
   const real = realpathSync(path);
-  if (!pathContained(realpathSync(installedRoot), real)) throw new Error(`installed package ${label} target escapes package root`);
-  if (!lstatSync(path).isFile()) throw new Error(`installed package ${label} target must be a regular file`);
+  if (!pathContained(realpathSync(installedRoot), real)) {
+    throw new Error(`installed package ${label} target escapes package root`);
+  }
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error(`installed package ${label} target must be a regular file`);
+  }
 }
 
 export function probeBundledBunBinary(
@@ -316,8 +479,8 @@ export function probeBundledBunBinary(
   }
 }
 
-function verifyInstalledPackage(
-  validationRoot: string,
+function verifyStagedDirectPackage(
+  packageDir: string,
   rootManifest: PackageManifest,
   run: LocalPackageStageOptions["run"],
   requiredBundledDependencies: readonly string[],
@@ -325,43 +488,56 @@ function verifyInstalledPackage(
   if (typeof rootManifest.name !== "string" || typeof rootManifest.version !== "string") {
     throw new Error("package identity must be strings");
   }
-  const installedRoot = join(validationRoot, "node_modules", ...scopedPackageParts(rootManifest.name));
-  const installed = JSON.parse(readFileSync(join(installedRoot, "package.json"), "utf8")) as PackageManifest;
+  const canonicalPackageDir = realpathSync(packageDir);
+  const manifestPath = join(canonicalPackageDir, "package.json");
+  const manifestStat = lstatSync(manifestPath);
+  if (!manifestStat.isFile() || manifestStat.isSymbolicLink()) {
+    throw new Error("staged package manifest must be a regular file");
+  }
+  const installed = JSON.parse(readFileSync(manifestPath, "utf8")) as PackageManifest;
   for (const field of ["name", "version", "main", "exports", "bin"] as const) {
     if (JSON.stringify(installed[field]) !== JSON.stringify(rootManifest[field])) {
       throw new Error(`installed package ${field} differs from source manifest`);
     }
   }
   for (const raw of Array.isArray(rootManifest.files) ? rootManifest.files : []) {
-    const declared = resolve(installedRoot, safeRelativePath(raw));
-    if (!pathContained(installedRoot, declared) || !existsSync(declared)) {
+    const declared = resolve(canonicalPackageDir, safeRelativePath(raw));
+    if (!pathContained(canonicalPackageDir, declared) || !existsSync(declared)) {
       throw new Error("installed package omits a declared files entry");
     }
+    const stat = lstatSync(declared);
+    if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) {
+      throw new Error("installed package declared files entry must be a regular file or directory");
+    }
+    if (!pathContained(canonicalPackageDir, realpathSync(declared))) {
+      throw new Error("installed package declared files entry escapes package root");
+    }
   }
-  if (typeof installed.main === "string") verifyInstalledTarget(installedRoot, installed.main, "main");
-  if (typeof installed.bin === "string") verifyInstalledTarget(installedRoot, installed.bin, "bin");
+  if (typeof installed.main === "string") verifyInstalledTarget(canonicalPackageDir, installed.main, "main");
+  if (typeof installed.bin === "string") verifyInstalledTarget(canonicalPackageDir, installed.bin, "bin");
   else if (installed.bin && typeof installed.bin === "object") {
     for (const target of Object.values(installed.bin as Record<string, unknown>)) {
       if (typeof target !== "string") throw new Error("installed package bin target must be a string");
-      verifyInstalledTarget(installedRoot, target, "bin");
+      verifyInstalledTarget(canonicalPackageDir, target, "bin");
     }
   }
   const exportTargets: string[] = [];
   collectExportTargets(installed.exports, exportTargets);
-  for (const target of exportTargets) verifyInstalledTarget(installedRoot, target, "exports");
-  verifyDependencyClosure(installedRoot, validationRoot);
+  for (const target of exportTargets) verifyInstalledTarget(canonicalPackageDir, target, "exports");
+
+  verifyDependencyClosure(canonicalPackageDir, canonicalPackageDir);
   for (const dependency of requiredBundledDependencies) {
-    if (!resolveInstalledDependency(installedRoot, dependency, validationRoot)) {
-      throw new Error(`bundled dependency is missing after offline validation: ${dependency}`);
+    if (!resolveInstalledDependency(canonicalPackageDir, dependency, canonicalPackageDir)) {
+      throw new Error(`bundled dependency is missing after package verification: ${dependency}`);
     }
   }
   if (requiredBundledDependencies.includes("bun")) {
-    const bunRoot = resolveInstalledDependency(installedRoot, "bun", validationRoot);
+    const bunRoot = resolveInstalledDependency(canonicalPackageDir, "bun", canonicalPackageDir);
     const binary = bunRoot && ["bun.exe", "bun"]
       .map(name => join(bunRoot, "bin", name))
       .find(isRealBunBinary);
     if (!binary) throw new Error("bundled Bun binary missing or incomplete for the current platform");
-    probeBundledBunBinary(binary, installedRoot, run);
+    probeBundledBunBinary(binary, canonicalPackageDir, run);
   }
 }
 
@@ -369,12 +545,17 @@ function throwAggregate(primary: unknown, cleanup: unknown, message: string): ne
   throw new AggregateError([primary, cleanup], message);
 }
 
-export function prepareBundledLocalPackage(
+export async function prepareDirectLocalPackage(
   packageRoot: string,
+  targetParentDir: string,
   options: LocalPackageStageOptions = defaultLocalPackageStageOptions,
   expectedRootManifestBytes?: string,
-): PreparedLocalPackage {
+): Promise<PreparedLocalPackage> {
+  const startedAt = performance.now();
   const root = realpathSync(packageRoot);
+  assertRegularDirectory(targetParentDir, "target parent directory");
+  const canonicalTargetParent = realpathSync(targetParentDir);
+
   const rootManifestPath = join(root, "package.json");
   const observedRootManifestBytes = readFileSync(rootManifestPath, "utf8");
   const rootManifestBytes = expectedRootManifestBytes ?? observedRootManifestBytes;
@@ -385,28 +566,77 @@ export function prepareBundledLocalPackage(
   if (typeof rootManifest.name !== "string" || typeof rootManifest.version !== "string") {
     throw new Error("package manifest requires string name and version");
   }
-  if (!Array.isArray(rootManifest.files)) throw new Error("package manifest requires a files array");
+  if (!Array.isArray(rootManifest.files)) {
+    throw new Error("package manifest requires a files array");
+  }
 
-  const stageRoot = options.makeTempRoot("ocx-local-package-stage-");
-  const stagedPackage = join(stageRoot, "package");
-  const validationRoot = join(stageRoot, "validation");
-  const cacheRoot = join(stageRoot, "npm-cache");
+  const sourceModules = join(root, "node_modules");
+  if (!existsSync(sourceModules)) {
+    throw new Error("installed node_modules is required for local bundling");
+  }
+  const sourceModulesStat = lstatSync(sourceModules);
+  if (!sourceModulesStat.isDirectory() || sourceModulesStat.isSymbolicLink()) {
+    throw new Error("installed node_modules must be a regular directory");
+  }
+  const canonicalSourceModules = realpathSync(sourceModules);
+
+  const prepRoot = options.makePrepRoot(targetParentDir);
+  assertRegularDirectory(prepRoot, "prepared package root");
+  const canonicalPrepRoot = realpathSync(prepRoot);
+  if (canonicalPrepRoot === canonicalTargetParent || !pathContained(canonicalTargetParent, canonicalPrepRoot)) {
+    throw new Error("prepared package root escapes target parent directory");
+  }
+
   try {
-    mkdirSync(stagedPackage, { recursive: true, mode: 0o700 });
+    const stagedPackage = join(prepRoot, "package");
+    mkdirSync(stagedPackage, { recursive: true, mode: 0o755 });
+
+    const plan: CopyPlan = { dirs: new Map(), files: new Map() };
     for (const rawPath of rootManifest.files) {
-      const path = safeRelativePath(rawPath);
-      const source = join(root, path);
-      if (!existsSync(source)) throw new Error(`declared package file is missing: ${path}`);
+      const relPath = safeRelativePath(rawPath);
+      if (hasSensitivePathSegment(relPath)) {
+        throw new Error("package source contains a sensitive path");
+      }
+      const source = join(root, relPath);
+      if (!existsSync(source)) throw new Error(`declared package file is missing: ${relPath}`);
       const entry = lstatSync(source);
-      if (entry.isSymbolicLink()) throw new Error(`declared package file must not be a link: ${path}`);
+      if (entry.isSymbolicLink()) throw new Error(`declared package file must not be a link: ${relPath}`);
       const canonicalSource = realpathSync(source);
-      if (!pathContained(root, canonicalSource)) throw new Error(`declared package file escapes root: ${path}`);
-      const subtree = entry.isDirectory() ? canonicalSource : dirname(canonicalSource);
-      copyContainedEntry(source, join(stagedPackage, path), subtree);
+      if (!pathContained(root, canonicalSource)) throw new Error(`declared package file escapes root: ${relPath}`);
+      if (hasSensitivePathSegment(relative(root, canonicalSource))) {
+        throw new Error("package source contains a sensitive path");
+      }
+      const destination = join(stagedPackage, relPath);
+      if (entry.isDirectory()) {
+        collectDirectoryPlan(canonicalSource, destination, canonicalSource, plan, new Set(), false);
+      } else if (entry.isFile()) {
+        if (!isIgnoredOsNoiseFile(relPath.replaceAll("\\", "/").split("/").at(-1) ?? "")) {
+          plan.files.set(destination, { source: canonicalSource, destination, mode: entry.mode & 0o777 });
+        }
+      } else {
+        throw new Error("package source contains a non-file entry");
+      }
     }
-    const sourceModules = join(root, "node_modules");
-    if (!existsSync(sourceModules)) throw new Error("installed node_modules is required for local bundling");
-    copyContainedEntry(sourceModules, join(stagedPackage, "node_modules"), sourceModules);
+
+    const dependencyRoots = collectProductionDependencyRoots(root, canonicalSourceModules);
+    for (const depRel of dependencyRoots) {
+      const depSource = join(root, depRel);
+      const canonicalDep = realpathSync(depSource);
+      if (!pathContained(canonicalSourceModules, canonicalDep)) {
+        throw new Error("package link escapes its contained source root");
+      }
+      collectDirectoryPlan(
+        canonicalDep,
+        join(stagedPackage, depRel),
+        canonicalSourceModules,
+        plan,
+        new Set(),
+        true,
+      );
+    }
+
+    await executeCopyPlan(plan);
+    assertRootManifestUnchanged(root, rootManifestBytes, "local package copy");
 
     const requiredBundledDependencies = bundledDependenciesForLocalPackage(
       rootManifest.dependencies,
@@ -416,32 +646,22 @@ export function prepareBundledLocalPackage(
       ...rootManifest,
       bundleDependencies: requiredBundledDependencies,
     };
-    writeFileSync(join(stagedPackage, "package.json"), JSON.stringify(stagedManifest, null, 2) + "\n", { mode: 0o600 });
-    const allowedDependencyRoots = collectDependencyPackageRoots(
-      stagedPackage,
-      stagedPackage,
-      stagedPackage,
-    );
-    const pack = options.run(["npm", "pack", "--json", "--ignore-scripts"], stagedPackage, { ...process.env });
-    if (pack.exitCode !== 0) throw new Error(`npm pack failed (${pack.exitCode})`);
-    const tarball = parsePackTarball(pack.stdout, stagedManifest, stagedPackage, allowedDependencyRoots);
-    assertRootManifestUnchanged(root, rootManifestBytes, "local package pack");
+    const stagedManifestPath = join(stagedPackage, "package.json");
+    if (existsSync(stagedManifestPath)) {
+      rmSync(stagedManifestPath, { force: true });
+    }
+    writeFileSync(stagedManifestPath, `${JSON.stringify(stagedManifest, null, 2)}\n`, { mode: 0o644 });
+    const fileCount = plan.files.has(stagedManifestPath) ? plan.files.size : plan.files.size + 1;
 
-    mkdirSync(validationRoot, { recursive: true, mode: 0o700 });
-    mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
-    const install = options.run([
-      "npm", "install", "--ignore-scripts", "--offline", "--no-audit", "--no-fund",
-      "--package-lock=false", "--cache", cacheRoot, "--prefix", validationRoot, tarball,
-    ], stagedPackage, { ...process.env });
-    if (install.exitCode !== 0) throw new Error(`offline package validation failed (${install.exitCode})`);
-    assertRootManifestUnchanged(root, rootManifestBytes, "offline package validation");
-    verifyInstalledPackage(validationRoot, rootManifest, options.run, requiredBundledDependencies);
+    verifyStagedDirectPackage(stagedPackage, rootManifest, options.run, requiredBundledDependencies);
     assertRootManifestUnchanged(root, rootManifestBytes, "local package preparation");
 
     return {
-      tarball,
-      npmCache: cacheRoot,
+      prepRoot,
+      packageDir: stagedPackage,
       rootManifestBytes,
+      fileCount,
+      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
       cleanup: () => {
         let changed: Error | undefined;
         try {
@@ -450,7 +670,7 @@ export function prepareBundledLocalPackage(
           changed = error as Error;
         }
         try {
-          options.removeTree(stageRoot);
+          options.removeTree(prepRoot);
         } catch (cleanupError) {
           if (changed) throwAggregate(changed, cleanupError, "local package cleanup failed after root metadata changed");
           throw cleanupError;
@@ -460,7 +680,7 @@ export function prepareBundledLocalPackage(
     };
   } catch (primaryError) {
     try {
-      options.removeTree(stageRoot);
+      options.removeTree(prepRoot);
     } catch (cleanupError) {
       throwAggregate(primaryError, cleanupError, "local package preparation failed and its staging directory could not be removed");
     }
