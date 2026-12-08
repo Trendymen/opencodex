@@ -29,12 +29,12 @@ description: 相对已 rebase 上游版本的兼容与维护差异。
 
 加密子任务恢复增加 strict backend envelope、原生 transient 5xx 重试耗尽后的单次重放，以及已准入父任务 `MESSAGE` 超时后的无密文通知。拒解密文是终局，不转发到普通第三方路由，也不写 continuation state；恢复保持显式启用。
 
-`install:local` 在打包前修补 GUI 产物 CSS，让状态读屏辅助文字保持在日志表格的滚动区域内。GUI 源码保持原样，单独构建 GUI 不包含这项补丁。
+`install:local` 在同卷组装前修补主界面与 classic 的 GUI 产物 CSS，让状态读屏辅助文字保持在日志表格的滚动区域内。未传 `--force-gui` 且本地忽略的 GUI 指纹缓存与补丁校验均命中时跳过 `build:gui`，但仍执行 `prepare:package` 并复验补丁；GUI 源码保持原样，单独构建 GUI 不包含这项补丁。
 
 Debian 包管理的 Child 需要升级到 Home 的 `ben.N` 版本时，请向维护者取得匹配的 Debian 包，或从对应 Tag 构建，再在 Child 上通过包管理器安装。Fork 发布默认只提供源码归档。
 
-Fork 提供磁盘诊断、独立文本样本开关和 `install:local` 离线 staging。包事务成功后的失败不会自动回滚包；服务或 readiness 失败不会自动恢复 Volta 登记。`ben.N` 先比较上游主版本，再比较 Fork 修订；同主版本 stable 不覆盖 Fork，已发布 Tag 保持不变。
+Fork 提供磁盘诊断、独立文本样本开关和 `install:local` 同卷直装暂存。停服前，`install:local` 直接在目标同卷的独占目录按生产依赖闭包组装预备包（支持 CoW 时零拷贝）并完成包树、内置 Bun、GUI 补丁与隔离 CLI 探针，不再打包 tarball 或执行离线 `npm install`；停服后将该预备包直接移入唯一的官方 `stageRoot`。macOS 使用单次 `plutil` JSON 探针检查 `OCX_DEBUG=1` 和 `OCX_PROVIDER_TEXT_DEBUG=1`。包事务成功后的失败不会自动回滚包；服务或 readiness 失败不会自动恢复 Volta 登记。`ben.N` 先比较上游主版本，再比较 Fork 修订；同主版本 stable 不覆盖 Fork，已发布 Tag 保持不变。
 
 开发和发布候选统一使用 `dev`。已发布版本由不可变 Fork Tag 和正式 GitHub Release 确定；发布前使用官方 workflow 对精确 dev 提交执行完整 `workflow_dispatch` 检查，不再依赖 main push CI。
 
-Standalone web search 标识、真实 backend ciphertext 恢复和 Windows 全局替换/服务恢复仍需绑定实现的端到端验收；官方测试不能证明这些结果。
+Standalone web search 标识、真实 backend ciphertext 恢复、GUI 指纹缓存命中跳过、`--force-gui`、macOS 失败恢复，以及 Windows/Linux 实机全局替换与服务恢复仍需绑定实现的端到端验收（macOS 已完成单次冷缓存 `install:local` 实机验收）；官方测试不能证明这些结果。
