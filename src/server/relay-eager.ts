@@ -527,7 +527,9 @@ export function relaySseEagerBounded(
       if (clientGoneSignal?.aborted) markClientGone();
       if (!synthesizeTerminalFailure || err instanceof CodexPrivateCredentialProtectionError) {
         try { hooks.finishInspection(); } catch { /* preserve the read failure */ }
-        if (canDeliver()) controllerRef?.error(err);
+        if (canDeliver()) {
+          try { controllerRef?.error(err); } catch { /* client already gone */ }
+        }
         if (!hooks.sawTerminal()) syntheticKind = "failed";
         deliveryFallbackSent = true; return;
       }
