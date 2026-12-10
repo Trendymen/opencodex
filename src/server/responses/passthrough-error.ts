@@ -69,7 +69,6 @@ export function formatPassthroughUpstreamError(
      * Provenance from the caller that still holds the response synthesized by this proxy.
      */
     replayRefusal?: boolean;
-    authoritativeOrigin?: boolean;
     /** Surface a permanent vendor quota message without triggering Codex's global 429 UI. */
     renderQuotaAsClientError?: boolean;
   },
