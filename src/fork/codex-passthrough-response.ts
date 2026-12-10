@@ -1,4 +1,5 @@
 import type { SseInspector } from "../server/relay";
+import type { SseBlockRewrite } from "../server/sse-payload-rewrite";
 import type { ResponsesTerminalStatus } from "../bridge";
 import type { CodexPassthroughPermissions } from "./codex-passthrough-contract";
 import { TRANSLATOR_MAX_SSE_EVENT_BYTES } from "../lib/translator-budget";
@@ -84,4 +85,13 @@ export function relayUnmodifiedCodexSse(body: ReadableStream<Uint8Array>, upstre
       void reader.cancel(reason).catch(() => {}); dispose();
     },
   });
+}
+
+// 在客户端流改写阶段旁路采集已修复的响应续接快照。
+export function createPassthroughClientCacheBlockRewrite(inspector: SseInspector): SseBlockRewrite {
+  const encoder = new TextEncoder();
+  return Object.assign((block: string): readonly string[] => {
+    inspector.feed(encoder.encode(`${block}\n\n`));
+    return [block];
+  }, { dispose: () => inspector.dispose() });
 }
