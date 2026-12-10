@@ -632,3 +632,105 @@ export function persistInboundResponsesDebugSummary(args: {
     if (group && !completeProviderDebugCaptureGroup(group)) abandonProviderDebugCaptureGroup(group);
   }
 }
+
+// 统一管理直通响应的上游与下游调试观察和落盘。
+export function createPassthroughResponsesDebugHelper(args: {
+  inboundObserver?: ReturnType<typeof createInboundResponsesDebugObserver>;
+  requestUrl: string;
+  model: string;
+  threadIdTag?: string;
+  httpStatus: number;
+}) {
+  let host = "";
+  let pathname = "";
+  try {
+    const url = new URL(args.requestUrl);
+    host = url.host;
+    pathname = url.pathname;
+  } catch {
+    pathname = "invalid-url";
+  }
+  const downstreamObserver = isDebugEnabled()
+    ? createInboundResponsesDebugObserver({ stage: "downstream-after-rewrite" })
+    : undefined;
+  let inboundPersisted = false;
+  let downstreamPersisted = false;
+  const persistInbound = (): void => {
+    if (inboundPersisted || !args.inboundObserver) return;
+    inboundPersisted = true;
+    persistInboundResponsesDebugSummary({
+      observer: args.inboundObserver,
+      host,
+      pathname,
+      model: args.model,
+      stage: "upstream-inbound",
+      threadIdTag: args.threadIdTag,
+      httpStatus: args.httpStatus,
+    });
+  };
+  const persistDownstream = (): void => {
+    if (downstreamPersisted || !downstreamObserver) return;
+    downstreamPersisted = true;
+    persistInboundResponsesDebugSummary({
+      observer: downstreamObserver,
+      host,
+      pathname,
+      model: args.model,
+      stage: "downstream-after-rewrite",
+      threadIdTag: args.threadIdTag,
+      httpStatus: args.httpStatus,
+    });
+  };
+  const rawInboundSseTap = () => {
+    if (!args.inboundObserver) return undefined;
+    const inspector = createSseInspector({ onParsedPayload: payload => args.inboundObserver!.notePayload(payload) });
+    return {
+      onChunk: (chunk: Uint8Array) => inspector.feed(chunk),
+      onFinish: () => inspector.finish(),
+      onDispose: () => inspector.dispose(),
+    };
+  };
+  const noteInboundJsonText = (text?: string): void => {
+    if (args.inboundObserver) {
+      if (text === undefined) args.inboundObserver.noteJsonResponse({});
+      else {
+        try { args.inboundObserver.noteJsonResponse(JSON.parse(text)); }
+        catch { args.inboundObserver.noteJsonResponse({}); }
+      }
+    }
+    persistInbound();
+  };
+  const noteDownstreamJson = (payload: unknown): void => {
+    if (!downstreamObserver) return;
+    downstreamObserver.noteJsonResponse(payload);
+    persistDownstream();
+  };
+  const noteDownstreamJsonText = (text: string): void => {
+    if (!downstreamObserver) return;
+    try { downstreamObserver.noteJsonResponse(JSON.parse(text)); }
+    catch { downstreamObserver.noteJsonResponse({}); }
+    persistDownstream();
+  };
+  const createDownstreamSseInspector = () => downstreamObserver
+    ? createSseInspector({ onParsedPayload: payload => downstreamObserver.notePayload(payload) })
+    : undefined;
+  const finishDownstreamSseInspector = (inspector?: ReturnType<typeof createSseInspector>): void => {
+    try { inspector?.finish(); } catch { /* 诊断异常不影响正常交付 */ }
+    inspector?.dispose();
+    persistDownstream();
+    persistInbound();
+  };
+  const observeDownstreamSse = (body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> =>
+    observeClientBoundResponsesSse(body, downstreamObserver, persistDownstream);
+  return {
+    persistInbound,
+    persistDownstream,
+    rawInboundSseTap,
+    noteInboundJsonText,
+    noteDownstreamJson,
+    noteDownstreamJsonText,
+    createDownstreamSseInspector,
+    finishDownstreamSseInspector,
+    observeDownstreamSse,
+  };
+}

@@ -6,7 +6,6 @@ import { readCodexPassthroughConfig, resolveCodexPassthroughPermissions, CODEX_P
 import { retainCodexRequestSource, materializeCodexRequestSource, bindCodexRequestSourceItems, type CodexRequestSource } from "./codex-passthrough-source";
 import type { DecodedJsonCapture } from "../server/request-decompress";
 import type { TranslatorBudget } from "../lib/translator-budget";
-import { carryCodexLocalFailure } from "./codex-passthrough-local-errors";
 import { carryCodexOverloadSource } from "./codex-overload-provenance";
 
 declare const turnBrand: unique symbol;
@@ -107,9 +106,7 @@ export function codexPassthroughResponsePermissions(response: Response): CodexPa
 
 export function carryCodexPassthroughResponse(source: Response, target: Response): Response {
   carryCodexOverloadSource(source, target);
-  carryCodexLocalFailure(source, target);
-  if (isNonReplayableResponse(source)) markResponseNonReplayable(target);
-  if (isReplayRefusalResponse(source)) retainReplayRefusal(target);
+  carryReplayRefusal(source, target);
   if (responses.get(source) === null) { responses.set(target, null); return target; }
   return markCodexPassthroughResponse(target, responses.get(source) ?? undefined);
 }
@@ -119,4 +116,4 @@ export function markCodexPassthroughAttemptResponse(response: Response, turn: Co
   if (!responses.has(response)) responses.set(response, resolveCodexPassthroughAttempt(turn, destination) ?? null);
   return response;
 }
-import { isNonReplayableResponse, isReplayRefusalResponse, markResponseNonReplayable, retainReplayRefusal } from "../lib/upstream-retry";
+import { carryReplayRefusal } from "../lib/upstream-retry";
