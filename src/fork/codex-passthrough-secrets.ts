@@ -311,10 +311,10 @@ export async function protectCodexPrivateSse(body: ReadableStream<Uint8Array>, g
 // 封装直通响应路径的私有凭据保护与失败处理。
 export function createCodexPassthroughPrivateDelivery(input: {
   enabled: boolean;
-  outboundHeaders: Headers | Readonly<Record<string, string>>;
+  outboundHeaders?: Headers | Readonly<Record<string, string>>;
   callerHeaders: Headers;
   authCtx: CodexAuthContext | undefined;
-  substituteMainCredential: boolean;
+  substituteMainCredential?: boolean;
   configuredHeaders?: Record<string, string>;
   translatorBudget: TranslatorBudget;
   privateErrorBodyReadDeadline?: boolean;
@@ -333,10 +333,10 @@ export function createCodexPassthroughPrivateDelivery(input: {
   onAbortCleanup: () => void;
   markNonReplayable: (response: Response) => void;
 }) {
-  const guard = input.enabled ? createCodexPrivateCredentialGuard({
+  const guard = input.enabled && input.outboundHeaders ? createCodexPrivateCredentialGuard({
     outboundHeaders: input.outboundHeaders,
     callerHeaders: input.callerHeaders,
-    sources: codexPrivateCredentialSources(input.authCtx, input.substituteMainCredential, input.configuredHeaders),
+    sources: codexPrivateCredentialSources(input.authCtx, input.substituteMainCredential === true, input.configuredHeaders),
     configuredHeaders: input.configuredHeaders,
     translatorBudget: input.translatorBudget,
   }) : undefined;
