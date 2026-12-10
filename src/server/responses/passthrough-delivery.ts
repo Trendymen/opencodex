@@ -171,7 +171,7 @@ import { relaySseEagerBounded } from "../relay-eager";
 import { readBoundedResponseBody } from "../../lib/bounded-body";
 import { idleDeadline } from "../../lib/abort";
 import { explicitStallTimeoutMs, resolveStallTimeoutMs } from "../../stall-timeout";
-import { ExplicitBodyStallError, guardResponseBodyInactivity, isResponseBodyInactivityGuarded } from "../../lib/response-body-inactivity";
+import { guardResponseBodyInactivity, isResponseBodyInactivityGuarded } from "../../lib/response-body-inactivity";
 import {
   createEstimatedUsagePayloadRewrite, ESTIMATED_USAGE_HEADER, estimatedUsageJson, estimatesMissingUsage,
 } from "./estimated-usage";
@@ -200,25 +200,16 @@ import {
 import { bufferedResetSelectionStartedAt } from "./passthrough-completion";
 import { usesVolcengineAgentPlanResponses } from "../../fork/glm-kimi-compat";
 import { rendersArkQuotaAsClientError } from "../../fork/ark-quota-display";
-import {
-  createResponsesMessagePhaseBlockRewrite,
-  rewriteResponsesMessagePhasesInJsonString,
-  routeUsesResponsesMessagePhaseInference,
-} from "../../fork/responses-message-phase";
-import {
-  createNestedExecCallRepairBlockRewrite,
-  createNestedExecClientOutcomeBlockRewrite,
-} from "../responses-nested-exec-call-repair";
+import { createResponsesMessagePhaseBlockRewrite, rewriteResponsesMessagePhasesInJsonString, routeUsesResponsesMessagePhaseInference } from "../../fork/responses-message-phase";
+import { createNestedExecCallRepairBlockRewrite, createNestedExecClientOutcomeBlockRewrite } from "../responses-nested-exec-call-repair";
 import { repairNestedExecCallsInJson } from "../../responses/nested-exec-call-repair";
-import { createInboundResponsesDebugObserver, observeClientBoundResponsesSse, persistInboundResponsesDebugSummary } from "../../fork/inbound-response-debug";
+import { createPassthroughResponsesDebugHelper } from "../../fork/inbound-response-debug";
 import { resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
-import { codexRawJsonSse, relayUnmodifiedCodexSse, replayBufferedSse } from "../../fork/codex-passthrough-response";
-import { codexWebsocketSafety, markCodexOverloadSource } from "../../fork/codex-overload-provenance";
-import { codexPrivateCredentialSources, createCodexPrivateCredentialGuard, readCodexPrivateErrorText,
-  protectCodexPrivateSse, codexPrivateProtectionFailure, CodexPrivateCredentialProtectionError, codexPrivateErrorBodyReadDeadlines } from "../../fork/codex-passthrough-secrets";
+import { codexRawJsonSse, createPassthroughClientCacheBlockRewrite, relayUnmodifiedCodexSse, replayBufferedSse } from "../../fork/codex-passthrough-response";
+import { markCodexOverloadSource, resolveCodexOverloadSource } from "../../fork/codex-overload-provenance";
+import { CodexPrivateCredentialProtectionError, createCodexPassthroughPrivateDelivery } from "../../fork/codex-passthrough-secrets";
 import { createKimiPlaintextAgentGuard, KIMI_PLAINTEXT_AGENT_ERROR_CODE, KIMI_PLAINTEXT_AGENT_ERROR_MESSAGE } from "../../fork/kimi-plaintext-agent-guard";
 import { createKimiSplitAgentCallRepair } from "../../fork/kimi-split-agent-call";
-import { isDebugEnabled } from "../../lib/debug-settings";
 
 const PLAINTEXT_V2_SSE_PREFIX_LIMIT = 4096;
 
@@ -526,78 +517,26 @@ export async function deliverPassthroughResponse(
     if (logCtx.activeAttempt) logCtx.activeAttempt.upstreamHttpStatus = upstreamResponse.status;
   } else delete logCtx.upstreamHttpStatus;
   const codexPermissions = resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire });
-  const privateGuard = codexPermissions ? createCodexPrivateCredentialGuard({ outboundHeaders: nativeExchange.request.headers,
-    callerHeaders: req.headers, sources: codexPrivateCredentialSources(admissionState.authCtx, requestState.substituteMainCredential, route.provider.headers),
-    configuredHeaders: route.provider.headers, translatorBudget }) : undefined;
-  const privateErrorReadOptions = { privateErrorBodyReadDeadline: codexPermissions?.privateErrorBodyReadDeadline,
-    stallTimeoutMs: resolveStallTimeoutMs(config.stallTimeoutSec, { localUpstream: nativeExchange.localUpstream }) };
-  let privateFailureNoted = false;
-  const notePrivateFailure = (error: CodexPrivateCredentialProtectionError): void => {
-    if (privateFailureNoted) return; privateFailureNoted = true;
-    logCtx.errorCode = error.code; logCtx.causeHint = "local-refusal"; logCtx.terminalSource = "synthetic";
-    logCtx.terminalHttpStatus = 502; logCtx.upstreamError = error.message;
-    options.onNativePassthroughTerminal?.("failed");
-  };
-  const privateFailure = (error: CodexPrivateCredentialProtectionError): Response => {
-    notePrivateFailure(error); upstream.abort(error); releaseCodexAuthContextProbeLease(admissionState.authCtx);
-    nestedExecInspection?.dispose(); nestedExecRepairCoordinator?.dispose();
-    const response = codexPrivateProtectionFailure(); markResponseNonReplayable(response); return response;
-  };
-  const protectSse = async (body: ReadableStream<Uint8Array>, upstreamInactivityGuarded = false) => privateGuard ? protectCodexPrivateSse(body, privateGuard, translatorBudget, {
+  const privateDelivery = createCodexPassthroughPrivateDelivery({
+    enabled: codexPermissions !== undefined, outboundHeaders: nativeExchange.request.headers, callerHeaders: req.headers,
+    authCtx: admissionState.authCtx, substituteMainCredential: requestState.substituteMainCredential,
+    configuredHeaders: route.provider.headers, translatorBudget,
+    privateErrorBodyReadDeadline: codexPermissions?.privateErrorBodyReadDeadline,
     privateSseReadDeadline: codexPermissions?.privateSseReadDeadline,
     stallTimeoutMs: resolveStallTimeoutMs(config.stallTimeoutSec, { localUpstream: nativeExchange.localUpstream }),
-    upstreamInactivityGuarded,
-    signal: AbortSignal.any([upstream.signal, options.abortSignal ?? req.signal]), onProtectionFailure: notePrivateFailure,
-  }) : body;
+    upstream, clientSignal: options.abortSignal ?? req.signal, logCtx,
+    onNativePassthroughTerminal: options.onNativePassthroughTerminal,
+    onAbortCleanup: () => { releaseCodexAuthContextProbeLease(admissionState.authCtx); nestedExecInspection?.dispose(); nestedExecRepairCoordinator?.dispose(); },
+    markNonReplayable: markResponseNonReplayable,
+  });
+  const { guard: privateGuard, failure: privateFailure, protectSse } = privateDelivery;
   const canonicalBufferedJson = clientRequestedStream !== true
     && isCanonicalOpenAiForwardProvider(route.provider)
     && codexPermissions?.normalizeRequestParameters !== false;
-  let inboundDebugPersisted = false;
-  const persistInboundDebug = (): void => {
-    if (inboundDebugPersisted || !inboundDebugObserver) return;
-    inboundDebugPersisted = true;
-    let host = "";
-    let pathname = "";
-    try { const url = new URL(nativeExchange.request.url); host = url.host; pathname = url.pathname; }
-    catch { pathname = "invalid-url"; }
-    persistInboundResponsesDebugSummary({
-      observer: inboundDebugObserver,
-      host,
-      pathname,
-      model: route.modelId,
-      stage: "upstream-inbound",
-      threadIdTag: nativeExchange.request.threadIdTag,
-      httpStatus: upstreamResponse.status,
-    });
-  };
-
-  let host = "";
-  let pathname = "";
-  try {
-    const url = new URL(nativeExchange.request.url);
-    host = url.host;
-    pathname = url.pathname;
-  } catch {
-    pathname = "invalid-url";
-  }
-  const inboundDebugContext = { host, pathname, httpStatus: upstreamResponse.status };
-    const downstreamObserver = isDebugEnabled()
-      ? createInboundResponsesDebugObserver({ stage: "downstream-after-rewrite" })
-      : undefined;
-    let downstreamPersisted = false;
-    const persistDownstreamOnce = (): void => {
-      if (downstreamPersisted || !downstreamObserver || !inboundDebugContext) return;
-      downstreamPersisted = true;
-      persistInboundResponsesDebugSummary({
-        observer: downstreamObserver,
-        host: inboundDebugContext.host,
-        pathname: inboundDebugContext.pathname,
-        model: route.modelId,
-        stage: "downstream-after-rewrite",
-        threadIdTag: nativeExchange.request.threadIdTag,
-        httpStatus: inboundDebugContext.httpStatus,
-      });
-    };
+  const debugHelper = createPassthroughResponsesDebugHelper({
+    inboundObserver: inboundDebugObserver, requestUrl: nativeExchange.request.url,
+    model: route.modelId, threadIdTag: nativeExchange.request.threadIdTag, httpStatus: upstreamResponse.status,
+  });
 
   const originalContentType = upstreamResponse.headers.get("content-type");
   if (isUsageDebugEnabled() && originalContentType) logCtx.usageDebugContentType = originalContentType;
@@ -763,10 +702,9 @@ export async function deliverPassthroughResponse(
     const terminalReplacement = isTerminalResetReplacement(upstreamResponse);
     const grokOAuth = isXaiGrokOAuth(route.providerName, route.provider);
     const localFailure = codexLocalFailure(upstreamResponse);
+    const comboPrivate = privateDelivery.comboArgs(passthroughCt, headers);
     if (!upstreamResponse.ok && localFailure && decideCodexLocalError(codexPermissions, localFailure).kind === "gateway") {
-      try { return new Response(privateGuard ? await readCodexPrivateErrorText(upstreamResponse, privateGuard, upstream.signal, privateErrorReadOptions)
-        : relayWithAbort(upstreamResponse.body, upstream), { status: upstreamResponse.status, statusText: upstreamResponse.statusText, headers }); }
-      catch (error) { if (error instanceof CodexPrivateCredentialProtectionError) return privateFailure(error); throw error; }
+      return await privateDelivery.buildProtectedResponse(upstreamResponse, headers, () => relayWithAbort(upstreamResponse.body, upstream));
     }
     if ((terminalReplacement || (isNonReplayableResponse(upstreamResponse) && !isReplayRefusalResponse(upstreamResponse) && !wasPermanentAccountRefusal(upstreamResponse))) && codexPermissions?.redactUpstreamErrors !== false) {
       if (options.comboAttempt) {
@@ -774,10 +712,7 @@ export async function deliverPassthroughResponse(
         // sanitizing the client envelope; projected bodies carry no raw counters.
         const comboCause: Pick<typeof logCtx, "causeHint"> = {};
         let failure: Awaited<ReturnType<typeof consumeComboFailure>>;
-        try { failure = await consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, grokOAuth, privateGuard ? (text, safe) => {
-          if (!safe) throw new CodexPrivateCredentialProtectionError("private-body-unreadable");
-          return passthroughCt?.includes("json") ? privateGuard.protectJson(text, true).text : privateGuard.mask(text);
-        } : undefined, privateGuard ? headers : undefined, privateGuard ? codexPrivateErrorBodyReadDeadlines(privateErrorReadOptions) : undefined); }
+        try { failure = await consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, grokOAuth, comboPrivate?.protect, comboPrivate?.headers, comboPrivate?.deadlines); }
         catch (error) { if (error instanceof CodexPrivateCredentialProtectionError) return privateFailure(error); throw error; }
         if (comboCause.causeHint) logCtx.causeHint = comboCause.causeHint;
         const response = await sanitizeNonReplayableUpstreamError(failure.response, upstream.signal, {
@@ -791,20 +726,11 @@ export async function deliverPassthroughResponse(
       });
     }
     if (upstreamResponse.status >= 300 && upstreamResponse.status < 400) {
-      let body: BodyInit | null;
-      try { body = privateGuard ? await readCodexPrivateErrorText(upstreamResponse, privateGuard, upstream.signal, privateErrorReadOptions) : upstreamResponse.body; }
-      catch (error) { if (error instanceof CodexPrivateCredentialProtectionError) return privateFailure(error); throw error; }
-      return new Response(body, {
-        status: upstreamResponse.status,
-        statusText: upstreamResponse.statusText,
-        headers,
-      });
+      return await privateDelivery.buildProtectedResponse(upstreamResponse, headers, () => upstreamResponse.body);
     }
     if (!upstreamResponse.ok) {
       if (codexPermissions?.redactUpstreamErrors === false && !(upstreamResponse.status === 413 && codexPermissions.synthesizeTerminalFailure)) {
-        try { return new Response(privateGuard ? await readCodexPrivateErrorText(upstreamResponse, privateGuard, upstream.signal, privateErrorReadOptions)
-          : relayWithAbort(upstreamResponse.body, upstream), { status: upstreamResponse.status, statusText: upstreamResponse.statusText, headers }); }
-        catch (error) { if (error instanceof CodexPrivateCredentialProtectionError) return privateFailure(error); throw error; }
+        return await privateDelivery.buildProtectedResponse(upstreamResponse, headers, () => relayWithAbort(upstreamResponse.body, upstream));
       }
       if (options.comboAttempt) {
         // No pre-read guard here: `consumeComboFailure` -> `readBoundedResponseBody` reads
@@ -818,10 +744,7 @@ export async function deliverPassthroughResponse(
         const comboCause: Pick<typeof logCtx, "causeHint"> = {};
         // Protect the same bounded read before classification; no extra body access.
         let failure: Awaited<ReturnType<typeof consumeComboFailure>>;
-        try { failure = await consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, grokOAuth, privateGuard ? (text, safe) => {
-          if (!safe) throw new CodexPrivateCredentialProtectionError("private-body-unreadable");
-          return passthroughCt?.includes("json") ? privateGuard.protectJson(text, true).text : privateGuard.mask(text);
-        } : undefined, privateGuard ? headers : undefined, privateGuard ? codexPrivateErrorBodyReadDeadlines(privateErrorReadOptions) : undefined); }
+        try { failure = await consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, grokOAuth, comboPrivate?.protect, comboPrivate?.headers, comboPrivate?.deadlines); }
         catch (error) { if (error instanceof CodexPrivateCredentialProtectionError) return privateFailure(error); throw error; }
         if (comboCause.causeHint) logCtx.causeHint = comboCause.causeHint;
         options.onConsumedComboFailure?.(failure);
@@ -830,8 +753,7 @@ export async function deliverPassthroughResponse(
       // The bounded reader owns the original body, deadline, abort settlement, and lock.
       // Unsafe partial data falls back to #452's non-empty status-only JSON.
       let errorText: string;
-      try { errorText = privateGuard ? await readCodexPrivateErrorText(upstreamResponse, privateGuard, upstream.signal, privateErrorReadOptions)
-        : await readDisplaySafeErrorText(upstreamResponse, upstream.signal, ""); }
+      try { errorText = await privateDelivery.readErrorText(upstreamResponse, () => readDisplaySafeErrorText(upstreamResponse, upstream.signal, "")); }
       catch (error) { if (error instanceof CodexPrivateCredentialProtectionError) return privateFailure(error); throw error; }
       const refusal = projectResponsesUpstreamRefusal(upstreamResponse, errorText, grokOAuth ? logCtx : undefined);
       if (refusal) return refusal;
@@ -935,27 +857,14 @@ export async function deliverPassthroughResponse(
       // Repair must observe the raw first leg before the bridge suppresses an intercepted search
       // lifecycle. Otherwise a provider that leaves that complete call open never arms repair's
       // grace timer, so the bridge cannot execute the search or begin its continuation.
-      const rawInboundSseTap = () => {
-        if (!inboundDebugObserver) return undefined;
-        const inspector = createSseInspector({ onParsedPayload: payload => inboundDebugObserver.notePayload(payload) });
-        return {
-          onChunk: (chunk: Uint8Array) => inspector.feed(chunk),
-          onFinish: () => inspector.finish(),
-          onDispose: () => inspector.dispose(),
-        };
-      };
       nativeExchange.inboundDebugUsesRawTerminalRepairTap = !!inboundDebugObserver
         && (useTerminalRepair || webSearchBridgePlan !== undefined);
-      let protectedBody: ReadableStream<Uint8Array> = nativeSseBody;
-      try {
-        if (privateGuard) protectedBody = await protectSse(nativeSseBody,
-          !canonicalBufferedJson && (nativeSseStallMs > 0 || isResponseBodyInactivityGuarded(upstreamResponse)));
-      }
-      catch (error) {
-        if (error instanceof CodexPrivateCredentialProtectionError) return privateFailure(error);
-        if (!(error instanceof ExplicitBodyStallError) || canonicalBufferedJson) throw error;
-        protectedBody = new ReadableStream<Uint8Array>({ start(controller) { controller.error(error); } });
-      }
+      const protectedSse = await privateDelivery.protectNativeSse(nativeSseBody, {
+        canonicalBufferedJson,
+        upstreamInactivityGuarded: nativeSseStallMs > 0 || isResponseBodyInactivityGuarded(upstreamResponse),
+      });
+      if ("failed" in protectedSse) return protectedSse.failed;
+      const protectedBody = protectedSse.body;
       let passthroughSseBody = terminalRepairPolicy && useTerminalRepair
         ? relayResponsesSseWithTerminalRepair(
           protectedBody,
@@ -964,7 +873,7 @@ export async function deliverPassthroughResponse(
           translatorBudget,
           options.responsesTerminalRepairScheduler,
           logCtx,
-          rawInboundSseTap(),
+          debugHelper.rawInboundSseTap(),
         )
         : protectedBody;
       passthroughSseBody = webSearchBridgePlan
@@ -1015,7 +924,7 @@ export async function deliverPassthroughResponse(
                 translatorBudget,
                 options.responsesTerminalRepairScheduler,
                 logCtx,
-                rawInboundSseTap(),
+                debugHelper.rawInboundSseTap(),
               ),
               guardedContinuation,
             );
@@ -1219,17 +1128,14 @@ export async function deliverPassthroughResponse(
           : undefined,
       ].filter((rewrite): rewrite is NonNullable<typeof rewrite> => rewrite !== undefined);
       // Publish validated continuation items after wire repairs and before image display projection.
-      const clientCacheInspector = !canonicalBufferedJson && !grokUpstreamEchoEnabled
+      const clientCacheRewrite = !canonicalBufferedJson && !grokUpstreamEchoEnabled
         && (splitAgentCalls !== undefined || opaqueAgentGuard !== undefined || responseEffects.plaintextV2AgentMessageToolNames.size > 0 || !!codexPermissions && !!rememberPassthroughResponse && blockRewrites.length > 0)
-        ? createSseInspector({ allowResponseDone: codexPermissions?.synthesizeTerminalFailure === false,
+        ? createPassthroughClientCacheBlockRewrite(createSseInspector({
+          allowResponseDone: codexPermissions?.synthesizeTerminalFailure === false,
           onTerminal: nativeExchange.notePlaintextClientTerminal,
-          onCompletedResponse: rememberPassthroughResponseChecked }) : undefined;
-      if (clientCacheInspector) {
-        const encoder = new TextEncoder();
-        blockRewrites.push(Object.assign((block: string): readonly string[] => {
-          clientCacheInspector.feed(encoder.encode(`${block}\n\n`)); return [block];
-        }, { dispose: () => clientCacheInspector.dispose() }));
-      }
+          onCompletedResponse: rememberPassthroughResponseChecked,
+        })) : undefined;
+      if (clientCacheRewrite) blockRewrites.push(clientCacheRewrite);
       if (codexPermissions?.normalizeHostedImages !== false && (!canonicalBufferedJson || !options.comboAttempt)
         && isLocalCodexImageClient(req.headers, options.admission?.kind, options.inboundWire)) blockRewrites.push(createHostedImageDisplayRewrite());
       if (estimateUsage && !canonicalBufferedJson) {
@@ -1518,10 +1424,7 @@ export async function deliverPassthroughResponse(
             rememberPassthroughResponseChecked(client.terminal.response);
             nestedExecRepairCoordinator?.markClientCommitted();
           }
-          if (downstreamObserver) {
-            downstreamObserver.noteJsonResponse(client.terminal.response);
-            persistDownstreamOnce();
-          }
+          debugHelper.noteDownstreamJson(client.terminal.response);
         } finally {
           disposeBufferedState();
         }
@@ -1557,12 +1460,11 @@ export async function deliverPassthroughResponse(
       // branch retained bytes without a bound. Force the existing bounded,
       // single-reader relay before tee; HTTP fallback responses stay unmarked.
       const forceCodexWsEagerRelay = isCodexWsUpstreamResponse(upstreamResponse);
-      const overloadSource = codexPermissions?.synthesizeTerminalFailure === false
-        && options.inboundTransport !== "websocket" && (options.inboundWire ?? "responses") === "responses"
-        && clientRequestedStream === true && !canonicalBufferedJson
-        ? { safety: forceCodexWsEagerRelay ? codexWebsocketSafety(upstreamResponse) ?? { unsafe: true } : undefined,
-          retryAfter: headers.get("retry-after"), signal: upstream.signal, maskCredential: privateGuard?.mask }
-        : undefined;
+      const overloadSource = resolveCodexOverloadSource({
+        enabled: codexPermissions?.synthesizeTerminalFailure === false && options.inboundTransport !== "websocket"
+          && (options.inboundWire ?? "responses") === "responses" && clientRequestedStream === true && !canonicalBufferedJson,
+        isWebsocketUpstream: forceCodexWsEagerRelay, upstreamResponse, headers, signal: upstream.signal, maskCredential: privateGuard?.mask,
+      });
       const phaseBarrierRequiresEagerRelay = inferResponsesMessagePhases;
       const inlineEagerRewrite = needsClientRewrite
         && (forceCodexWsEagerRelay || win32EagerRewrite || eagerPath?.useEagerRelay === true || phaseBarrierRequiresEagerRelay);
@@ -1593,20 +1495,18 @@ export async function deliverPassthroughResponse(
           allowResponseDone: codexPermissions?.synthesizeTerminalFailure === false,
           onTerminal: reportNativeTerminal,
           logCtx,
-          onCompletedResponse: !clientCacheInspector && rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
+          onCompletedResponse: !clientCacheRewrite && rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
           onParsedPayload: noteInspectedPayload,
           onFirstOutput: options.onFirstOutput,
           pinCompletedResponseIdToFirstSeen: githubCopilotRepairEnabled,
         });
-        const clientInspector = downstreamObserver
-          ? createSseInspector({ onParsedPayload: payload => downstreamObserver.notePayload(payload) })
-          : undefined;
+        const clientInspector = debugHelper.createDownstreamSseInspector();
         const eagerBody = relaySseEagerBounded(passthroughSseBody, turnAc, {
           inspectChunk: chunk => inspector.feed(chunk),
           finishInspection: () => inspector.finish(),
           disposeInspection: () => {
             inspector.dispose();
-            persistInboundDebug();
+            debugHelper.persistInbound();
             nestedExecInspection?.dispose();
           },
           ...(clientInspector ? { onClientChunk: (chunk: Uint8Array) => clientInspector.feed(chunk) } : {}),
@@ -1636,10 +1536,7 @@ export async function deliverPassthroughResponse(
             options.onNativePassthroughCancel?.();
           },
           onDone: () => {
-            try { clientInspector?.finish(); } catch { /* Diagnostics must not interrupt delivery. */ }
-            clientInspector?.dispose();
-            persistDownstreamOnce();
-            persistInboundDebug();
+            debugHelper.finishDownstreamSseInspector(clientInspector);
             nestedExecInspection?.dispose();
             unregisterTurn(turnAc);
           },
@@ -1713,7 +1610,7 @@ export async function deliverPassthroughResponse(
           reportNativeTerminal,
           turnAc.signal,
           () => {
-            persistInboundDebug();
+            debugHelper.persistInbound();
             nestedExecInspection?.dispose();
             unregisterTurn(turnAc);
           },
@@ -1722,7 +1619,7 @@ export async function deliverPassthroughResponse(
             responseEffects.responseCompletionCancelled = true;
             options.onNativePassthroughCancel?.();
           },
-          !clientCacheInspector && rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
+          !clientCacheRewrite && rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
           options.onFirstOutput,
           inspectionConsumerOptions,
         );
@@ -1732,11 +1629,11 @@ export async function deliverPassthroughResponse(
           logCtx,
           turnAc.signal,
           () => {
-            persistInboundDebug();
+            debugHelper.persistInbound();
             nestedExecInspection?.dispose();
             unregisterTurn(turnAc);
           },
-          !clientCacheInspector && rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
+          !clientCacheRewrite && rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
           options.onFirstOutput,
           inspectionConsumerOptions,
         );
@@ -1748,7 +1645,7 @@ export async function deliverPassthroughResponse(
       const rewrittenBody = clientBlockRewrite !== undefined
         ? relaySseWithBlockRewrite(nativeBody, clientBlockRewrite, translatorBudget)
         : nativeBody;
-      const clientBody = observeClientBoundResponsesSse(codexPermissions?.synthesizeTerminalFailure === false
+      const clientBody = debugHelper.observeDownstreamSse(codexPermissions?.synthesizeTerminalFailure === false
         ? relayUnmodifiedCodexSse(rewrittenBody, upstream, createSseInspector({ allowResponseDone: true }), reason => {
           responseEffects.responseCompletionCancelled = true;
           clientGone.abort(reason);
@@ -1762,7 +1659,7 @@ export async function deliverPassthroughResponse(
           },
           { upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential: synthesizedCopyMask, redactForwardedEvidence: forwardedEvidenceRedaction,
             onSyntheticTail: (payload, verdict) => noteRelaySyntheticTail(logCtx, payload, verdict) },
-        ), downstreamObserver, persistDownstreamOnce);
+        ));
       const result = markNativePassthroughSseResponse(new Response(clientBody, {
         status: upstreamResponse.status,
         headers,
@@ -1780,20 +1677,17 @@ export async function deliverPassthroughResponse(
       const bounded = await readBoundedResponseBody(upstreamResponse, UPSTREAM_JSON_BODY_READ_OPTIONS);
       // A failed bounded read still carries the upstream's own no-retry verdict.
       if (bounded.oversized) {
-        inboundDebugObserver?.noteJsonResponse({});
-        persistInboundDebug();
+        debugHelper.noteInboundJsonText();
         return carryReplayRefusal(upstreamResponse, formatErrorResponse(502, "upstream_error", "upstream JSON response exceeded the safe body limit"));
       }
       if (bounded.truncated) {
-        inboundDebugObserver?.noteJsonResponse({});
-        persistInboundDebug();
+        debugHelper.noteInboundJsonText();
         return carryReplayRefusal(upstreamResponse, formatErrorResponse(502, "upstream_error", "upstream JSON response stalled before completing"));
       }
       let text = bounded.text;
       try { if (privateGuard) text = privateGuard.protectJson(text).text; }
       catch (error) { if (error instanceof CodexPrivateCredentialProtectionError) return privateFailure(error); throw error; }
-      try { inboundDebugObserver?.noteJsonResponse(JSON.parse(text)); } catch { inboundDebugObserver?.noteJsonResponse({}); }
-      persistInboundDebug();
+      debugHelper.noteInboundJsonText(text);
       inspectResponseLogJson(logCtx, text);
       const { refusalCode, explicitVeto } = replayRefusalBodyVerdict(text);
       if (refusalCode) return carryReplayRefusal(upstreamResponse, projectReplayRefusal(refusalCode, explicitVeto || hasExplicitClientReplayVeto(upstreamResponse)));
@@ -2017,7 +1911,7 @@ export async function deliverPassthroughResponse(
           const sseHeaders = new Headers(headers);
           sseHeaders.set("content-type", "text/event-stream");
           sseHeaders.set("cache-control", "no-store");
-          return new Response(observeClientBoundResponsesSse(stream, downstreamObserver, persistDownstreamOnce), {
+          return new Response(debugHelper.observeDownstreamSse(stream), {
             status: upstreamResponse.status,
             statusText: upstreamResponse.statusText,
             headers: sseHeaders,
@@ -2042,11 +1936,7 @@ export async function deliverPassthroughResponse(
           }
         })()
         : clientJson;
-      if (downstreamObserver) {
-        try { downstreamObserver.noteJsonResponse(JSON.parse(outboundJson)); }
-        catch { downstreamObserver.noteJsonResponse({}); }
-        persistDownstreamOnce();
-      }
+      debugHelper.noteDownstreamJsonText(outboundJson);
       return new Response(outboundJson, {
         status: upstreamResponse.status,
         statusText: upstreamResponse.statusText,
