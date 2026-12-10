@@ -59,7 +59,17 @@ export async function maybeRecoverNativeEncryptedAgentTask<TFailure>({
     || !isCanonicalOpenAiForwardProvider(provider)
     || !hasStrictBackendEncryptedAgentTask(input)) return { kind: "skipped" };
 
-  if (await hasUpstreamReplayRefusal(upstreamResponse, abortSignal, { requireCompleteBody: true })) {
+  const signal = abortSignal && abortSignal !== req.signal
+    ? AbortSignal.any([abortSignal, req.signal])
+    : (abortSignal ?? req.signal);
+  const replayRefused = await hasUpstreamReplayRefusal(upstreamResponse, signal, { requireCompleteBody: true });
+  if (abortSignal?.aborted || req.signal.aborted) {
+    return {
+      kind: "aborted",
+      reason: abortSignal?.reason ?? req.signal.reason ?? new DOMException("client disconnected", "AbortError"),
+    };
+  }
+  if (replayRefused) {
     return { kind: "skipped" };
   }
 
