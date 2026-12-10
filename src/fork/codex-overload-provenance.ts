@@ -107,3 +107,21 @@ export function carryCodexOverloadSource(source: Response, target: Response): vo
   const committed = committedResponses.get(source);
   if (committed) committedResponses.set(target, committed);
 }
+
+// 构造流式直通响应的 Codex 过载重试来源信息。
+export function resolveCodexOverloadSource(input: {
+  enabled: boolean;
+  isWebsocketUpstream: boolean;
+  upstreamResponse: Response;
+  headers: Headers;
+  signal: AbortSignal;
+  maskCredential?: (text: string) => string;
+}): CodexOverloadSource | undefined {
+  if (!input.enabled) return undefined;
+  return {
+    safety: input.isWebsocketUpstream ? codexWebsocketSafety(input.upstreamResponse) ?? { unsafe: true } : undefined,
+    retryAfter: input.headers.get("retry-after"),
+    signal: input.signal,
+    maskCredential: input.maskCredential,
+  };
+}
