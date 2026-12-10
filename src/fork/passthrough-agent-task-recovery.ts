@@ -1,6 +1,6 @@
 import type { OcxConfig, OcxParsedRequest, OcxProviderConfig } from "../types";
 import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers";
-import { isNonReplayableResponse, isTransientUpstreamStatus } from "../lib/upstream-retry";
+import { hasUpstreamReplayRefusal, isAutomaticReplayBlocked, isTransientUpstreamStatus } from "../lib/upstream-retry";
 import { markBodyNonPersistable } from "../responses/state";
 import { parseRequest } from "../responses/parser";
 import { agentTaskRecoveryConfig, recoverEncryptedAgentTask } from "../server/responses/agent-task-recovery";
@@ -52,12 +52,16 @@ export async function maybeRecoverNativeEncryptedAgentTask<TFailure>({
   const input = (parsed._rawBody as { input?: unknown } | undefined)?.input;
   if (!transientRetryExhausted
     || !isTransientUpstreamStatus(upstreamResponse.status)
-    || isNonReplayableResponse(upstreamResponse)
+    || isAutomaticReplayBlocked(upstreamResponse)
     || inboundWire !== "responses"
     || !threadSpawn
     || comboAttempt
     || !isCanonicalOpenAiForwardProvider(provider)
     || !hasStrictBackendEncryptedAgentTask(input)) return { kind: "skipped" };
+
+  if (await hasUpstreamReplayRefusal(upstreamResponse, abortSignal, { requireCompleteBody: true })) {
+    return { kind: "skipped" };
+  }
 
   let recovered = false;
   try {
