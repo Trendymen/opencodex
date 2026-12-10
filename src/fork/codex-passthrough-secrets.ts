@@ -1,7 +1,7 @@
 import { SENSITIVE_KEY_PATTERN } from "../lib/redact";
 import { readBoundedResponseBody, readBoundedResponseBytes, boundedBodyDecodeFailure, BOUNDED_BODY_MAX_BYTES, BOUNDED_BODY_TIMEOUT_MS, type BoundedBodyOptions } from "../lib/bounded-body";
 import { TranslatorBudgetExceededError, type TranslatorBudget } from "../lib/translator-budget";
-import { guardResponseBodyInactivity } from "../lib/response-body-inactivity";
+import { ExplicitBodyStallError, guardResponseBodyInactivity } from "../lib/response-body-inactivity";
 import { isLocalUpstream } from "../lib/local-upstream";
 import { resolveStallTimeoutMs } from "../stall-timeout";
 import type { AdapterRequest } from "../adapters/base";
@@ -306,4 +306,111 @@ export async function protectCodexPrivateSse(body: ReadableStream<Uint8Array>, g
       catch (error) { output.error(error); primed.releaseLock(); } },
     cancel(reason) { void primed.cancel(reason).catch(() => {}); try { primed.releaseLock(); } catch { /* pending read */ } },
   }, { highWaterMark: 0 });
+}
+
+// 封装直通响应路径的私有凭据保护与失败处理。
+export function createCodexPassthroughPrivateDelivery(input: {
+  enabled: boolean;
+  outboundHeaders: Headers | Readonly<Record<string, string>>;
+  callerHeaders: Headers;
+  authCtx: CodexAuthContext | undefined;
+  substituteMainCredential: boolean;
+  configuredHeaders?: Record<string, string>;
+  translatorBudget: TranslatorBudget;
+  privateErrorBodyReadDeadline?: boolean;
+  privateSseReadDeadline?: boolean;
+  stallTimeoutMs: number;
+  upstream: AbortController;
+  clientSignal: AbortSignal;
+  logCtx: {
+    errorCode?: string;
+    causeHint?: string;
+    terminalSource?: string;
+    terminalHttpStatus?: number;
+    upstreamError?: string;
+  };
+  onNativePassthroughTerminal?: (status: "failed") => void;
+  onAbortCleanup: () => void;
+  markNonReplayable: (response: Response) => void;
+}) {
+  const guard = input.enabled ? createCodexPrivateCredentialGuard({
+    outboundHeaders: input.outboundHeaders,
+    callerHeaders: input.callerHeaders,
+    sources: codexPrivateCredentialSources(input.authCtx, input.substituteMainCredential, input.configuredHeaders),
+    configuredHeaders: input.configuredHeaders,
+    translatorBudget: input.translatorBudget,
+  }) : undefined;
+  const errorReadOptions = {
+    privateErrorBodyReadDeadline: input.privateErrorBodyReadDeadline,
+    stallTimeoutMs: input.stallTimeoutMs,
+  };
+  let failureNoted = false;
+  const noteFailure = (error: CodexPrivateCredentialProtectionError): void => {
+    if (failureNoted) return;
+    failureNoted = true;
+    input.logCtx.errorCode = error.code;
+    input.logCtx.causeHint = "local-refusal";
+    input.logCtx.terminalSource = "synthetic";
+    input.logCtx.terminalHttpStatus = 502;
+    input.logCtx.upstreamError = error.message;
+    input.onNativePassthroughTerminal?.("failed");
+  };
+  const failure = (error: CodexPrivateCredentialProtectionError): Response => {
+    noteFailure(error);
+    input.upstream.abort(error);
+    input.onAbortCleanup();
+    const response = codexPrivateProtectionFailure();
+    input.markNonReplayable(response);
+    return response;
+  };
+  const protectSse = async (body: ReadableStream<Uint8Array>, upstreamInactivityGuarded = false) =>
+    guard ? protectCodexPrivateSse(body, guard, input.translatorBudget, {
+      privateSseReadDeadline: input.privateSseReadDeadline,
+      stallTimeoutMs: input.stallTimeoutMs,
+      upstreamInactivityGuarded,
+      signal: AbortSignal.any([input.upstream.signal, input.clientSignal]),
+      onProtectionFailure: noteFailure,
+    }) : body;
+  const protectNativeSse = async (
+    body: ReadableStream<Uint8Array>,
+    options: { canonicalBufferedJson: boolean; upstreamInactivityGuarded: boolean },
+  ): Promise<{ body: ReadableStream<Uint8Array> } | { failed: Response }> => {
+    if (!guard) return { body };
+    try {
+      return { body: await protectSse(body, !options.canonicalBufferedJson && options.upstreamInactivityGuarded) };
+    } catch (error) {
+      if (error instanceof CodexPrivateCredentialProtectionError) return { failed: failure(error) };
+      if (!(error instanceof ExplicitBodyStallError) || options.canonicalBufferedJson) throw error;
+      return { body: new ReadableStream<Uint8Array>({ start(controller) { controller.error(error); } }) };
+    }
+  };
+  const comboArgs = (contentType: string | null, headers: Headers) => guard ? {
+    protect: (text: string, safe: boolean) => {
+      if (!safe) throw new CodexPrivateCredentialProtectionError("private-body-unreadable");
+      return contentType?.includes("json") ? guard.protectJson(text, true).text : guard.mask(text);
+    },
+    headers,
+    deadlines: codexPrivateErrorBodyReadDeadlines(errorReadOptions),
+  } : undefined;
+  const readErrorBody = (response: Response, fallback: () => BodyInit | null): Promise<BodyInit | null> =>
+    guard ? readCodexPrivateErrorText(response, guard, input.upstream.signal, errorReadOptions) : Promise.resolve(fallback());
+  const readErrorText = (response: Response, fallback: () => Promise<string>): Promise<string> =>
+    guard ? readCodexPrivateErrorText(response, guard, input.upstream.signal, errorReadOptions) : fallback();
+  const buildProtectedResponse = async (
+    response: Response,
+    headers: Headers,
+    fallback: () => BodyInit | null,
+  ): Promise<Response> => {
+    try {
+      return new Response(await readErrorBody(response, fallback), {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    } catch (error) {
+      if (error instanceof CodexPrivateCredentialProtectionError) return failure(error);
+      throw error;
+    }
+  };
+  return { guard, errorReadOptions, failure, protectSse, protectNativeSse, comboArgs, readErrorBody, readErrorText, buildProtectedResponse };
 }
