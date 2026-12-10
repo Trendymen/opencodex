@@ -518,7 +518,7 @@ export async function deliverPassthroughResponse(
   } else delete logCtx.upstreamHttpStatus;
   const codexPermissions = resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire });
   const privateDelivery = createCodexPassthroughPrivateDelivery({
-    enabled: codexPermissions !== undefined, outboundHeaders: nativeExchange.request.headers, callerHeaders: req.headers,
+    enabled: codexPermissions !== undefined, outboundHeaders: nativeExchange.request?.headers, callerHeaders: req.headers,
     authCtx: admissionState.authCtx, substituteMainCredential: requestState.substituteMainCredential,
     configuredHeaders: route.provider.headers, translatorBudget,
     privateErrorBodyReadDeadline: codexPermissions?.privateErrorBodyReadDeadline,
@@ -534,8 +534,8 @@ export async function deliverPassthroughResponse(
     && isCanonicalOpenAiForwardProvider(route.provider)
     && codexPermissions?.normalizeRequestParameters !== false;
   const debugHelper = createPassthroughResponsesDebugHelper({
-    inboundObserver: inboundDebugObserver, requestUrl: nativeExchange.request.url,
-    model: route.modelId, threadIdTag: nativeExchange.request.threadIdTag, httpStatus: upstreamResponse.status,
+    inboundObserver: inboundDebugObserver, requestUrl: nativeExchange.request?.url,
+    model: route.modelId, threadIdTag: nativeExchange.request?.threadIdTag, httpStatus: upstreamResponse.status,
   });
 
   const originalContentType = upstreamResponse.headers.get("content-type");
