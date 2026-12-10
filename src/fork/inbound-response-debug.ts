@@ -636,7 +636,7 @@ export function persistInboundResponsesDebugSummary(args: {
 // 统一管理直通响应的上游与下游调试观察和落盘。
 export function createPassthroughResponsesDebugHelper(args: {
   inboundObserver?: ReturnType<typeof createInboundResponsesDebugObserver>;
-  requestUrl: string;
+  requestUrl?: string;
   model: string;
   threadIdTag?: string;
   httpStatus: number;
@@ -644,7 +644,7 @@ export function createPassthroughResponsesDebugHelper(args: {
   let host = "";
   let pathname = "";
   try {
-    const url = new URL(args.requestUrl);
+    const url = new URL(args.requestUrl ?? "");
     host = url.host;
     pathname = url.pathname;
   } catch {
