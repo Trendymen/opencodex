@@ -53,6 +53,7 @@ const egressWebsocketDowngradeWarned = new Set<string>();
 /** A provider name is configuration-controlled, so the notice set is bounded like any cache. */
 const EGRESS_DOWNGRADE_NOTICE_LIMIT = 64;
 const pacingWebsocketDowngradeWarned = new Set<string>();
+const providerFetchPermissions = new WeakMap<object, import("../../fork/codex-passthrough-contract").CodexPassthroughPermissions>();
 /**
  * Marks an init whose provider egress route an outer physical-send boundary already decided.
  *
@@ -647,7 +648,12 @@ export function providerFetch(
     registerAdapterSupportExecutor(paceAware as ProviderFetch, getSupport);
     registerAdapterSupportExecutor(paceAware.unpacedFetch, () => getSupport().unpacedFetch ?? getSupport());
   }
-  return markPhysicalSendReceiptExecutor(paceAware as ProviderFetch);
+  const result = markPhysicalSendReceiptExecutor(paceAware as ProviderFetch);
+  if (permissions) {
+    providerFetchPermissions.set(result, permissions);
+    if (result.unpacedFetch) providerFetchPermissions.set(result.unpacedFetch, permissions);
+  }
+  return result;
 }
 
 
@@ -704,6 +710,11 @@ export function storedPoolReplayDispatchNotifier(
       return executor.fetchWithPacingSlot!(slot, input, init);
     } } : {}),
   }) as ProviderFetch;
+  const carriedPermissions = providerFetchPermissions.get(executor);
+  if (carriedPermissions) {
+    providerFetchPermissions.set(notifying, carriedPermissions);
+    if (unpaced) providerFetchPermissions.set(unpaced, carriedPermissions);
+  }
   return inheritAdapterSupportExecutor(notifying, executor);
 }
 
@@ -773,7 +784,8 @@ export async function fetchWithHeaderTimeout(
       if (init.method?.toUpperCase() === "POST" && ownDeadlineError && timeout.signal.aborted
         && dispatchInit.signal.reason === ownDeadlineError
         && (error === ownDeadlineError || (error instanceof Error && error.cause === ownDeadlineError))) {
-        return replayRefusalResponse();
+        const permissions = providerFetchPermissions.get(executor) ?? providerFetchPermissions.get(fetchExecutor);
+        return replayRefusalResponse(permissions, "timeout");
       }
       throw error;
     }
