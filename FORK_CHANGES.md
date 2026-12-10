@@ -1,7 +1,7 @@
 # Trendymen Fork 差异
 
 记录当前代码相对 [lidge-jun/opencodex](https://github.com/lidge-jun/opencodex) 已 rebase 基线的剩余能力。
-当前基线为 `v2.100.19`（`202d93b9593928ba81e0323fbde30926f1449e4f`）。CLI 与桌面包的版本源由仓库工具统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。[包版本](package.json) · [版本同步工具](scripts/release-version-sources.ts)
+当前基线为 `v2.100.20`（`0d2826049e422e5023daaf7f6a704dbbae361387`）。CLI 与桌面包的版本源由仓库工具统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。[包版本](package.json) · [版本同步工具](scripts/release-version-sources.ts)
 
 官方文档保留上游原文。Fork 结构约束见 [structure/fork-extensions.md](structure/fork-extensions.md)，配置用法见 [Fork reference](docs-site/src/content/docs/reference/fork-extensions.md)，发布补充见 [FORK_MAINTAINERS.md](FORK_MAINTAINERS.md)。
 能力变化时原地更新本文；历史设计、执行步骤、冲突和验证流水从 Git 历史、任务材料及 Release Notes 查阅。
