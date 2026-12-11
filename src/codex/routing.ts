@@ -8,7 +8,6 @@ import { codexAccountLogLabel } from "./account-label";
 import { isCodexAccountPaused } from "./account-pause";
 import { clearCodexAccountPin, pinnedCodexAccountId } from "./account-priority";
 import { isCodexAccountUsable } from "./account-usability";
-import type { CodexAccountSelectionOptions } from "./routing/selection";
 import { markAccountNeedsReauth } from "./account-runtime-state";
 import { codexAccountPinDrainReason } from "./routing/pin-drain";
 import { POOL_KEY_CODEX, notePoolRotationFailure } from "./pool-rotation";
@@ -130,7 +129,7 @@ import {
   sharesActiveSelection,
   strategySelectionOptionsForModelDetour,
   shouldFailover,
-  peekAlternateCodexAccount,
+  peekAlternateCodexAccount, type CodexAccountSelectionOptions,
 } from "./routing/selection";
 import { mayRebindAffinityForQuota } from "./routing/cache-affinity";
 import {
