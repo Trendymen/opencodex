@@ -17,7 +17,9 @@ export interface UsageSourceFilter { client: UsageSourceClient; device: UsageDev
 
 export const KEY_ATTRIBUTION_ADMISSION_KINDS = ["configured", "loopback"] as const;
 
-export function hasUsageKeyAttribution(entry: PersistedUsageEntry): entry is PersistedUsageEntry & { apiKeyId: string } {
+export function hasUsageKeyAttribution<T extends Pick<PersistedUsageEntry, "apiKeyId" | "admissionKind">>(
+  entry: T,
+): entry is T & { apiKeyId: string } {
   return Boolean(entry.apiKeyId) && KEY_ATTRIBUTION_ADMISSION_KINDS.some(kind => kind === entry.admissionKind);
 }
 
