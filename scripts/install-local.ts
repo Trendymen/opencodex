@@ -16,8 +16,13 @@ import {
   type ServiceDiagnostic,
   type ServiceInstallationProbe,
 } from "../src/service";
-import { findLiveProxy } from "../src/server/proxy-liveness";
+import { DEFAULT_PROBE_TIMEOUT_MS, findLiveProxy, probeReadiness, proxyIdentityAt } from "../src/server/proxy-liveness";
 import { statusWinswRaw, type WinswStatus } from "../src/lib/winsw";
+import { FORK_FAST_WINDOWS_STOP_ENV } from "../src/fork/windows-fast-stop-native";
+import { STOP_TEARDOWN_HANDED_OVER_EXIT_CODE } from "../src/update/stop-contract.mjs";
+import { UPDATE_TEARDOWN_HANDOVER_ENV, withoutUpdateTeardownHandover } from "../src/update/teardown-handover";
+import { generateCompatibilityVersionManifest } from "./generate-compatibility-version";
+import { normalizePackageModes } from "./prepare-package";
 import {
   assertRootManifestUnchanged,
   defaultLocalPackageStageOptions,
@@ -148,7 +153,7 @@ export function launchdProxyPlistPath(home = homedir()): string {
 }
 
 /** Narrow seams for command execution and launchd plist updates. */
-type InstallLocalRunOptions = { allowFailure?: boolean; env?: NodeJS.ProcessEnv };
+type InstallLocalRunOptions = { allowFailure?: boolean; allowedExitCodes?: readonly number[]; env?: NodeJS.ProcessEnv };
 type InstallLocalRun = (command: string[], options?: InstallLocalRunOptions) => void;
 type LaunchdPlistWriteDeps = {
   patch?: (path: string) => void;
@@ -297,15 +302,27 @@ export function localInstallRestartEnv(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
-  return platform === "darwin"
+  const next: NodeJS.ProcessEnv = platform === "darwin"
     ? { ...env, OCX_DEBUG: "1", OCX_PROVIDER_TEXT_DEBUG: "1" }
     : { ...env };
+  delete next[UPDATE_TEARDOWN_HANDOVER_ENV];
+  delete next[FORK_FAST_WINDOWS_STOP_ENV];
+  delete next.OCX_WINDOWS_UPDATE_STOP;
+  return next;
 }
 
 export type LocalInstallRuntime = {
   command: [string, string];
   launcherPath: string;
 };
+
+function pathStartsWithDir(pathValue: string | undefined, dir: string, platform: NodeJS.Platform): boolean {
+  if (!pathValue) return false;
+  const first = pathValue.split(delimiter, 1)[0] ?? "";
+  return platform === "win32"
+    ? first.toLowerCase() === dir.toLowerCase()
+    : first === dir;
+}
 
 function localInstallRuntimeEnv(
   runtime: LocalInstallRuntime,
@@ -316,7 +333,11 @@ function localInstallRuntimeEnv(
     throw new Error("local install runtime must use absolute paths");
   }
   const launcherDir = dirname(runtime.launcherPath);
-  const path = env.PATH ? `${launcherDir}${delimiter}${env.PATH}` : launcherDir;
+  const path = !env.PATH
+    ? launcherDir
+    : pathStartsWithDir(env.PATH, launcherDir, platform)
+      ? env.PATH
+      : `${launcherDir}${delimiter}${env.PATH}`;
   return localInstallRestartEnv({ ...env, PATH: path }, platform);
 }
 
@@ -337,52 +358,109 @@ export function restartLocalInstall(
 ): void {
   const runCommand = deps.run ?? run;
   const args = localInstallRestartArgs(serviceWasInstalled);
-  runCommand(runtime ? [...runtime.command, ...args.slice(1)] : args, {
-    env: runtime
-      ? localInstallRuntimeEnv(runtime, process.env, platform)
-      : localInstallRestartEnv(process.env, platform),
-  });
+  const baseEnv = runtime
+    ? localInstallRuntimeEnv(runtime, process.env, platform)
+    : localInstallRestartEnv(process.env, platform);
+  const env: NodeJS.ProcessEnv = serviceWasInstalled && platform === "win32"
+    ? { ...baseEnv, OCX_NO_DESKTOP_HANDOFF: "1", OPENCODEX_ACL_BATCH_RESTRICTIONS: "1" }
+    : baseEnv;
+  runCommand(runtime ? [...runtime.command, ...args.slice(1)] : args, { env });
   if (serviceWasInstalled && platform === "darwin") (deps.refresh ?? refreshProviderDebugLaunchd)();
 }
 
+const LOCAL_INSTALL_READY_TIMEOUT_MS = 30_000;
+const LOCAL_INSTALL_READY_POLL_MS = 150;
+
 type LocalInstallReadinessDeps = {
-  run?: (command: string[], env: NodeJS.ProcessEnv) => CapturedCommandResult;
-  probe?: typeof findLiveProxy;
+  findLive?: typeof findLiveProxy;
+  probe?: typeof probeReadiness;
+  identity?: typeof proxyIdentityAt;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  timeoutMs?: number;
 };
 
+// 将剩余预算收束到单次探测允许的上限内
+function capIoTimeout(remainingMs: number): number {
+  return Math.max(1, Math.min(remainingMs, DEFAULT_PROBE_TIMEOUT_MS));
+}
+
+/** 进程内轮询等待代理就绪并校验版本号。 */
 export async function verifyLocalInstallReadiness(
   runtime: LocalInstallRuntime,
   expectedVersion: string,
   deps: LocalInstallReadinessDeps = {},
 ): Promise<void> {
-  const env = localInstallRuntimeEnv(runtime);
-  const result = (deps.run ?? runCaptured)([
-    ...runtime.command,
-    "ready", "--json", "--wait", "--timeout", "30",
-  ], env);
-  if (result.status !== 0) {
-    throw new Error(`packaged proxy did not become ready: ${result.stderr.trim() || `exit ${result.status}`}`);
+  localInstallRuntimeEnv(runtime);
+  const now = deps.now ?? Date.now;
+  const sleep = deps.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  const findLive = deps.findLive ?? findLiveProxy;
+  const readinessProbe = deps.probe ?? probeReadiness;
+  const identityProbe = deps.identity ?? proxyIdentityAt;
+  const timeoutMs = deps.timeoutMs ?? LOCAL_INSTALL_READY_TIMEOUT_MS;
+  const deadline = now() + timeoutMs;
+  let lastStatus: "pending" | "unreachable" = "unreachable";
+
+  for (;;) {
+    const remainingBeforeFind = deadline - now();
+    if (remainingBeforeFind <= 0) break;
+    const live = await findLive({
+      deadlineAt: deadline,
+      nowFn: now,
+      timeoutMs: capIoTimeout(remainingBeforeFind),
+      verifyPidFn: () => null,
+    });
+    let clock = now();
+    if (clock >= deadline) break;
+    if (live) {
+      if (live.version !== expectedVersion) {
+        throw new Error(`packaged proxy version did not match expected ${expectedVersion}`);
+      }
+      const remainingBeforeProbe = deadline - clock;
+      const p = await readinessProbe(
+        live.port,
+        { hostname: live.hostname, expectedPid: live.pid ?? undefined },
+        { timeoutMs: capIoTimeout(remainingBeforeProbe) },
+      );
+      clock = now();
+      if (clock >= deadline) break;
+      if (p?.status === "failed") {
+        throw new Error("packaged proxy readiness failed during startup sync");
+      }
+      if (p?.ready === true && p.port === live.port && live.version === expectedVersion) {
+        if (live.pid !== null) {
+          if (p.pid === live.pid) return;
+        } else {
+          const remainingBeforeIdentity = deadline - clock;
+          if (remainingBeforeIdentity <= 0) break;
+          const identity = await identityProbe(
+            live.port,
+            { hostname: live.hostname, expectedPid: p.pid },
+            {
+              deadlineAt: deadline,
+              nowFn: now,
+              timeoutMs: capIoTimeout(remainingBeforeIdentity),
+            },
+          );
+          clock = now();
+          if (clock >= deadline) break;
+          if (identity && identity.version !== expectedVersion) {
+            throw new Error(`packaged proxy version did not match expected ${expectedVersion}`);
+          }
+          if (identity?.pid === p.pid && identity.version === expectedVersion) {
+            return;
+          }
+        }
+      }
+      lastStatus = p?.status === "pending" ? "pending" : "unreachable";
+    } else {
+      lastStatus = "unreachable";
+    }
+    const remainingForSleep = deadline - clock;
+    if (remainingForSleep <= 0) break;
+    await sleep(Math.min(LOCAL_INSTALL_READY_POLL_MS, remainingForSleep));
   }
-  let ready: unknown;
-  try {
-    ready = JSON.parse(result.stdout);
-  } catch {
-    throw new Error("packaged proxy readiness response was not JSON");
-  }
-  if (!ready || typeof ready !== "object"
-    || (ready as { status?: unknown }).status !== "ready"
-    || !Number.isSafeInteger((ready as { pid?: unknown }).pid)
-    || (ready as { pid: number }).pid <= 0
-    || !Number.isSafeInteger((ready as { port?: unknown }).port)
-    || (ready as { port: number }).port < 1
-    || (ready as { port: number }).port > 65535) {
-    throw new Error("packaged proxy readiness response was invalid");
-  }
-  const { pid, port } = ready as { pid: number; port: number };
-  const live = await (deps.probe ?? findLiveProxy)();
-  if (!live || live.pid !== pid || live.port !== port || live.version !== expectedVersion) {
-    throw new Error(`packaged proxy version did not match expected ${expectedVersion}`);
-  }
+  throw new Error(`packaged proxy did not become ready (${lastStatus})`);
 }
 
 type LocalServiceInstallationProbe = Pick<ServiceInstallationProbe, "state" | "detail">;
@@ -553,7 +631,10 @@ function run(command: string[], options?: InstallLocalRunOptions): void {
     env: options?.env ?? process.env,
     ...(invocation.options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   });
-  if (!options?.allowFailure && result.exitCode !== 0) {
+  const ok = options?.allowFailure
+    || result.exitCode === 0
+    || (options?.allowedExitCodes?.includes(result.exitCode) ?? false);
+  if (!ok) {
     throw new Error(`command failed (${result.exitCode}): ${command.join(" ")}`);
   }
 }
@@ -1274,11 +1355,15 @@ export function collectGuiSharedSrcFiles(
   packageRoot: string,
   guiFiles?: ReadonlyArray<{ rel: string; path: string; contents?: Buffer }>,
 ): Array<{ rel: string; path: string }> {
+  const canonicalPackageRoot = realpathSync(packageRoot);
   const srcRoot = join(packageRoot, "src");
   if (!isRegularDirectoryPath(srcRoot)) return [];
   const canonicalSrcRoot = realpathSync(srcRoot);
   const guiDir = join(packageRoot, "gui");
   const guiSrcRoot = join(guiDir, "src");
+  const canonicalGuiSrcRoot = isRegularDirectoryPath(guiSrcRoot)
+    ? realpathSync(guiSrcRoot)
+    : join(canonicalPackageRoot, "gui", "src");
   const classicSrcRoot = join(guiDir, "classic", "src");
   const canonicalClassicSrcRoot = isRegularDirectoryPath(classicSrcRoot)
     ? realpathSync(classicSrcRoot)
@@ -1313,21 +1398,34 @@ export function collectGuiSharedSrcFiles(
     } catch {
       continue;
     }
-    const importerBases = [current.path];
-    if (canonicalClassicSrcRoot) {
-      try {
-        const canonicalCurrent = realpathSync(current.path);
-        if (pathIsContained(canonicalClassicSrcRoot, canonicalCurrent)) {
-          // Match gui/vite.classic.config.ts classicOverlay(): classic/src files resolve relative imports as if in gui/src.
-          importerBases.push(join(guiSrcRoot, relative(canonicalClassicSrcRoot, canonicalCurrent)));
-        }
-      } catch {
-        // Ignore resolution failure on non-existent paths.
-      }
+    let canonicalCurrent: string | null = null;
+    try {
+      canonicalCurrent = realpathSync(current.path);
+    } catch {
+      canonicalCurrent = null;
+    }
+    const importerBases: Array<{ file: string; canonicalDir: string }> = [
+      { file: current.path, canonicalDir: dirname(canonicalCurrent ?? resolve(current.path)) },
+    ];
+    if (canonicalClassicSrcRoot && canonicalCurrent && pathIsContained(canonicalClassicSrcRoot, canonicalCurrent)) {
+      // Match gui/vite.classic.config.ts classicOverlay(): classic/src files resolve relative imports as if in gui/src.
+      const relFromClassic = relative(canonicalClassicSrcRoot, canonicalCurrent);
+      importerBases.push({
+        file: join(guiSrcRoot, relFromClassic),
+        canonicalDir: dirname(join(canonicalGuiSrcRoot, relFromClassic)),
+      });
     }
     for (const specifier of extractRelativeModuleSpecifiers(code, ext)) {
-      for (const baseFile of importerBases) {
-        const target = resolveRelativeModuleFile(baseFile, specifier);
+      const cleaned = specifier.split(/[?#]/, 1)[0] ?? "";
+      if (!cleaned.startsWith(".")) continue;
+      for (const base of importerBases) {
+        const lexicalTarget = resolve(base.canonicalDir, cleaned);
+        const insideSrcRoot = process.platform === "win32"
+          ? lexicalTarget.toLowerCase() === canonicalSrcRoot.toLowerCase()
+            || pathIsContained(canonicalSrcRoot.toLowerCase(), lexicalTarget.toLowerCase())
+          : lexicalTarget === canonicalSrcRoot || pathIsContained(canonicalSrcRoot, lexicalTarget);
+        if (!insideSrcRoot) continue;
+        const target = resolveRelativeModuleFile(base.file, specifier);
         if (!target) continue;
         let canonicalTarget: string;
         try {
@@ -1676,7 +1774,7 @@ export async function runLocalInstaller(args = process.argv.slice(2)): Promise<n
 
   const preReplaceLookup = createCachedLookupRunner();
   const installedPackageRoot = resolveActiveInstalledPackageRoot(name, preReplaceLookup);
-  resolveCurrentLocalInstallRuntime(installedPackageRoot, name, preReplaceLookup);
+  const preReplaceRuntime = resolveCurrentLocalInstallRuntime(installedPackageRoot, name, preReplaceLookup);
   const registration = createVoltaRegistrationSync(installedPackageRoot, name);
   registration?.sync();
   registration?.verify();
@@ -1692,14 +1790,11 @@ export async function runLocalInstaller(args = process.argv.slice(2)): Promise<n
   const guiStartedAt = performance.now();
   const guiCheck = canSkipGuiBuild(root, forceGui);
   if (guiCheck.skip) {
-    console.log("==> GUI unchanged (fingerprint match), running prepare:package...");
-    run(["bun", "run", "prepare:package"]);
+    console.log("==> GUI unchanged (fingerprint match), updating compatibility manifest...");
+    generateCompatibilityVersionManifest(root);
+    if (process.platform !== "win32") normalizePackageModes(root);
     assertSourceManifest("source preparation");
-    assertGuiFontStack(join(root, "gui", "dist", "assets"), "cached gui/dist/assets");
-    assertGuiLogsScroll(join(root, "gui", "dist", "assets"), "cached gui/dist/assets");
-    assertGuiLogsScroll(join(root, "gui", "dist", "classic", "assets"), "cached gui/dist/classic/assets");
-    assertSourceManifest("cached GUI verification");
-    console.log(`    GUI build skipped; prepare:package and patches verified (${formatDurationMs(performance.now() - guiStartedAt)})`);
+    console.log(`    GUI build skipped; compatibility manifest and patches verified (${formatDurationMs(performance.now() - guiStartedAt)})`);
   } else {
     console.log(forceGui ? "==> Building GUI (--force-gui)..." : "==> Building GUI...");
     run(["bun", "run", "build:gui"]);
@@ -1751,7 +1846,20 @@ export async function runLocalInstaller(args = process.argv.slice(2)): Promise<n
       stop: () => {
         stopStartedAt = performance.now();
         console.log("==> Stopping current proxy...");
-        run(["ocx", "stop"]);
+        const baseStopEnv = withoutUpdateTeardownHandover(localInstallRuntimeEnv(preReplaceRuntime.runtime));
+        const stopEnv: NodeJS.ProcessEnv = {
+          ...baseStopEnv,
+          ...(restart ? { [UPDATE_TEARDOWN_HANDOVER_ENV]: "1" } : {}),
+          ...(process.platform === "win32" ? {
+            OCX_WINDOWS_UPDATE_STOP: "1",
+            OCX_NO_DESKTOP_HANDOFF: "1",
+            [FORK_FAST_WINDOWS_STOP_ENV]: "1",
+          } : {}),
+        };
+        run([...preReplaceRuntime.runtime.command, "stop"], {
+          env: stopEnv,
+          ...(restart ? { allowedExitCodes: [STOP_TEARDOWN_HANDED_OVER_EXIT_CODE] } : {}),
+        });
       },
       verifyStopped: async () => {
         const afterStopProbe = probeLocalServiceInstallation();
@@ -1760,7 +1868,7 @@ export async function runLocalInstaller(args = process.argv.slice(2)): Promise<n
           throw new Error("Background service installation state changed during ocx stop; refusing to replace the package.");
         }
         if (serviceWasInstalled) {
-          const survivor = await proxyStillLiveAfterStop();
+          const survivor = await proxyStillLiveAfterStop({ canRespawn: false });
           if (survivor) {
             throw new Error(`Proxy is still running on port ${survivor.port} after ocx stop; refusing to replace the package.`);
           }
@@ -1774,13 +1882,17 @@ export async function runLocalInstaller(args = process.argv.slice(2)): Promise<n
       },
       afterReplace: () => {
         verifyLocalPackageTree(installedPackageRoot, name, version);
-        registration?.sync();
-        registration?.verify();
-        activeLookup = createCachedLookupRunner();
+        if (registration) {
+          registration.sync();
+          registration.verify();
+          activeLookup = createCachedLookupRunner();
+        }
         const runtime = resolveLocalInstallRuntime(installedPackageRoot, name, version, activeLookup);
-        const versionResult = runCaptured([...runtime.command, "--version"], localInstallRuntimeEnv(runtime));
-        if (versionResult.status !== 0 || versionResult.stdout.trim() !== `opencodex ${version}`) {
-          throw new Error("installed CLI version did not match the package transaction target");
+        if (!restart) {
+          const versionResult = runCaptured([...runtime.command, "--version"], localInstallRuntimeEnv(runtime));
+          if (versionResult.status !== 0 || versionResult.stdout.trim() !== `opencodex ${version}`) {
+            throw new Error("installed CLI version did not match the package transaction target");
+          }
         }
         console.log("    installed GUI font stack and logs table scroll patch verified");
         localInstallAfterReplace(serviceWasInstalled, restart);

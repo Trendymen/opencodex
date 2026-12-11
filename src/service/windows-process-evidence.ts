@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 
 import { resolveTrustedWindowsPowerShellExe, resolveTrustedWindowsSystemDirectory } from "../lib/windows-elevation";
+import { isForkFastWindowsStopEnabled, readWindowsProcessSnapshotNative } from "../fork/windows-fast-stop-native";
 import { windowsLauncherPaths, windowsServiceScriptPath } from "./state";
 import { commandLineHasPathToken } from "./windows-command-line-token";
 import type { WindowsProcessEntry } from "./windows-guarded-manager";
@@ -292,15 +293,29 @@ function observeNativeSnapshot(native: WindowsProcessNativeApi, deadline: number
 
 /** Every process with its creation time, or null when the table cannot be read. */
 export async function windowsProcessSnapshot(options: WindowsEvidenceOptions): Promise<WindowsStopProcessEntry[] | null> {
+  const startedAt = performance.now();
+  let effectiveTimeoutMs = options.timeoutMs;
+  if (!options.run && !windowsProcessPlatformSimulated() && isForkFastWindowsStopEnabled()) {
+    const nativeTable = readWindowsProcessSnapshotNative(options.timeoutMs);
+    if (nativeTable !== null && (!options.reportFailure || nativeTable.length > 0)) return nativeTable;
+    if (Number.isFinite(options.timeoutMs)) {
+      const remainingTimeoutMs = options.timeoutMs - (performance.now() - startedAt);
+      if (remainingTimeoutMs <= 0) {
+        if (options.reportFailure) throw new WindowsSnapshotReadError("timeout");
+        return null;
+      }
+      effectiveTimeoutMs = Math.max(1, remainingTimeoutMs);
+    }
+  }
   const run = runnerFor(options);
   if (!run) return null;
-  const deadline = Number.isFinite(options.timeoutMs) ? performance.now() + options.timeoutMs : 0;
+  const deadline = Number.isFinite(effectiveTimeoutMs) ? performance.now() + effectiveTimeoutMs : 0;
   try {
     let helperError: unknown;
     const output = await run({
       program: "powershell",
-      args: powershellArgs(windowsProcessSnapshotScript(options.timeoutMs)),
-      timeoutMs: options.timeoutMs,
+      args: powershellArgs(windowsProcessSnapshotScript(effectiveTimeoutMs)),
+      timeoutMs: effectiveTimeoutMs,
       maxBufferBytes: SNAPSHOT_MAX_BUFFER,
       allowPartialOutput: true,
     }).catch((error: unknown) => {
