@@ -30,6 +30,7 @@ import {
   CodexThreadAffinityExpiredError,
 } from "../codex/auth-context";
 import { hardLockSearchAlternative } from "./hard-lock-search";
+import { getMainAccountHardLockStatus } from "../codex/main-account-hard-lock";
 import { codexAccountNamespaceForModel } from "../codex/account-namespace-match";
 import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS, NATIVE_RESERVE_MODEL, SUPPORTED_NATIVE_OPENAI_SLUGS } from "../codex/catalog/native-models";
 import { MAIN_CODEX_ACCOUNT_ID } from "../codex/account-id";
@@ -52,7 +53,7 @@ import {
   type ExactOpenAiSidecarAccount,
 } from "../providers/openai-sidecar";
 import { knownModelIdsForProvider, previewRouteModel, routeModel, type RouteResult } from "../router";
-import { handleAlphaSearchSidecarFallback, handleDevinAlphaSearch } from "../web-search/alpha-search";
+import { handleAlphaSearchSidecarFallback, handleDevinAlphaSearch, resolveAlphaSearchSidecar } from "../web-search/alpha-search";
 import { readJsonRequestBody, resolveInboundBodyLimitBytes } from "./request-decompress";
 import { ForwardAdmissionCredentialError, validateForwardAdmissionCredential } from "./auth-cors";
 import type { RequestLogContext } from "./request-log";
@@ -179,7 +180,9 @@ export async function handleSearch(
     return handleAlphaSearchSidecarFallback(body, config, req.signal, logCtx, admission);
   }
 
+  const substituteMainForAdmissionBearer = admission?.source === "bearer" && candidates[0]?.accountMode === "direct" && !exactAccount;
   let searchModel = requestedSearchModel;
+  let deferredOpenAiDenial: Response | undefined;
   if (!accountNamespace) {
     const sidecar = config.webSearchSidecar;
     const helperModel = sidecar?.model;
@@ -199,10 +202,18 @@ export async function handleSearch(
       providerName: candidates[0]!.providerName,
       modelId: searchModel,
     });
-    if (denial) return denial;
+    if (denial) {
+      const canHardLockReroute = resolveAlphaSearchSidecar(config).status === "ready"
+        && getMainAccountHardLockStatus(config).state === "blocked";
+      if (!canHardLockReroute) return denial;
+      if (substituteMainForAdmissionBearer) {
+        const alternative = await hardLockSearchAlternative(req, config, body, logCtx, admission, false);
+        return alternative ?? denial;
+      }
+      deferredOpenAiDenial = denial;
+    }
   }
 
-  const substituteMainForAdmissionBearer = admission?.source === "bearer" && candidates[0]?.accountMode === "direct" && !exactAccount;
   let upstream: Awaited<ReturnType<typeof resolveFirstUsableOpenAiSidecar>>;
   try {
     upstream = await resolveFirstUsableOpenAiSidecar(candidates, req.headers, config, {
@@ -213,6 +224,7 @@ export async function handleSearch(
       signal: req.signal,
     });
     if (!upstream) {
+      if (deferredOpenAiDenial) return deferredOpenAiDenial;
       return formatErrorResponse(
         401,
         "authentication_error",
@@ -224,15 +236,16 @@ export async function handleSearch(
       : formatCodexProviderForLog(upstream.providerName, codexLogAccountId(upstream.authContext), config);
   } catch (err) {
     if (req.signal.aborted) return formatErrorResponse(499, "client_closed_request", "search request canceled by client");
-    if (err instanceof CodexMainSubstitutionUnavailableError || err instanceof ForwardAdmissionCredentialError) {
-      return formatErrorResponse(401, "authentication_error", new ForwardAdmissionCredentialError().message);
-    }
-    if (err instanceof CodexInstallationIdUnavailableError) return formatErrorResponse(503, "server_busy", err.message);
     if (err instanceof CodexMainAccountHardLockError) {
       // A proven routed session's search may use the operator-named web-search backend instead.
       const alternative = await hardLockSearchAlternative(req, config, body, logCtx, admission, exactAccount !== undefined);
       if (alternative) return alternative;
     }
+    if (deferredOpenAiDenial) return deferredOpenAiDenial;
+    if (err instanceof CodexMainSubstitutionUnavailableError || err instanceof ForwardAdmissionCredentialError) {
+      return formatErrorResponse(401, "authentication_error", new ForwardAdmissionCredentialError().message);
+    }
+    if (err instanceof CodexInstallationIdUnavailableError) return formatErrorResponse(503, "server_busy", err.message);
     if (err instanceof CodexAccountCooldownError) {
       return cooldownErrorResponse(err, Date.now(), accountNamespace);
     }
