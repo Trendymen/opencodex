@@ -31,32 +31,17 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `AGENTS.local.md` | Fork 开发约束与文档维护规则；新增、移动或删除 Fork 文档时更新本表。 |
-| `FORK_CHANGES.md` | 当前能力差异总览，包含官方基线、实现入口和主要验证边界。 |
-| `FORK_MAINTAINERS.md` | Fork 分支、版本和发布规则补充；完整同步流程链接到下方同步政策。 |
-| `structure/fork-extensions.md` | 当前实现合同、源码边界和结构登记方式。 |
-| `docs-site/src/content/docs/reference/fork-extensions.md` | 英文用户能力概览。 |
-| `docs-site/src/content/docs/reference/configuration/fork-extensions.md` | 英文配置、默认值和操作说明。 |
-| `docs-site/src/content/docs/zh-cn/reference/fork-extensions.md` | 对应能力概览的简体中文译文。 |
-| `docs-site/src/content/docs/zh-cn/reference/configuration/fork-extensions.md` | 对应配置页的简体中文译文。 |
-| `docs-site/src/content/docs/es/reference/fork-extensions.md` | 对应能力概览的西班牙语译文。 |
-| `docs-site/src/content/docs/es/reference/configuration/fork-extensions.md` | 对应配置页的西班牙语译文。 |
+| `AGENTS.local.md` | Fork 开发约束与文档维护规则；变动 Fork 文档入口时同步本表。 |
+| `FORK_CHANGES.md` | Fork 能力差异、配置速查与验收缺口的唯一真源。 |
 | `FORK_SYNC_AUTOMATION.md` | 现行同步、候选验证与发布流程的规则真源。 |
 
-### 新增与形式
+### 维护规则
 
-- 上游已有文档保持当前官方基线 Tag 原文，包含 `MAINTAINERS.md`、`docs-site/` 页面和 `structure/INDEX.md`。需要说明 Fork 差异时，在对应官方文件的同目录另起文件；不得给官方正文、译文或索引插入 Fork 段落。
-- 优先更新上表中职责相符的现有文件。确需新增独立主题时，根目录使用 `FORK_<TOPIC>.md`，其余目录使用 `fork-<topic>.md`；登记路径和职责，并从现有 Fork 文档提供可点击入口。同一合同只维护一处正文，其他页面链接到它。
-- 文档使用 Markdown，以短段落、表格和必要示例说明当前差异、适用条件及证据边界。总览的每项能力保留实现入口，并说明测试覆盖边界；详细配置、合同和流程放在各自负责的页面，避免重复整段说明。文档站页面沿用现有 Astro/Starlight frontmatter。
-- Spec/Plan、审查包、冲突账本、执行记录和测试流水默认放 Git 忽略的 `.tmp/`；只有用户明确要求才进入仓库。版本发布记录放 Release Notes，当前能力不追加版本章节或候选 SHA 流水。历史材料从 Git 查阅。
-
-### 更新与核对
-
-- 能力新增、修复、上游化或撤回时，原地更新对应条目，并核对相关配置、合同和链接；验证缺口继续明确标注。以“官方已覆盖”为由删除 Fork 差异条目或实现时，须有官方代码与测试的等价证据。
-- 英文文档站 Fork 页面为正文来源；修改时同步对应简体中文和西班牙语页面，字段、默认值、条件和验证范围一致。其他官方语言页面继续采用上游版本。
-- 同步新官方基线时，以新的官方 Tag 恢复官方文档原文，再核对仍有效的 Fork 差异；删除已失效的条目和孤立文件，更新本表及链接。
-- `structure/` 新增或移动 Fork 文档时，按本目录规则更新 `structure/manifest.json` 并标记 `forkOnly: true`；完整接受结构门禁，生成的官方索引阅读顺序与源码映射排除这些条目。官方 contract registry 保持上游内容。
-- 完成文档变更前，核对所有官方文档相对基线无修改/删除差异，并检查新文档的路径和链接；涉及 `structure/` 时按规则先暂存，再运行 `bun run structure:check`；涉及文档站时按目录规则运行构建。只改本文件的维护规则时，核对文档清单、职责和约束一致性，不重复运行未受影响的构建。
+- 所有上游文档（含 `MAINTAINERS.md`、`docs-site/` 与 `structure/`）一律保持当前官方基线 Tag 原文，不在 `docs-site/` 或 `structure/` 维护 Fork 页面或副本。`scripts/structure-ssot.ts` 仅保留对 `src/fork/` 的 1 行门禁豁免，使 `src/fork/` 由 `FORK_CHANGES.md` 统一说明。
+- 能力新增、修复、上游化或撤回时，原地更新 `FORK_CHANGES.md` 对应条目并标注验收缺口；同一事实只维护一处，保留实现入口与适用边界。删除 Fork 差异条目或补丁时，须有官方代码与测试的等价证据。
+- Spec/Plan、审查包、冲突账本与测试流水默认放 Git 忽略的 `.tmp/`（仅用户明确要求时入仓）；版本发布记录放 Release Notes，`FORK_CHANGES.md` 不追加版本流水或候选 SHA 记录。
+- 同步新官方基线时，以新官方 Tag 保持官方文档原文，再核对 `FORK_CHANGES.md` 中仍有效的差异并清理已失效条目。
+- 完成文档变更前须全部通过：核对所有官方文档相对当前官方基线零差异；核对 `FORK_CHANGES.md` 的相对链接与页内锚点全部有效；改动 `structure/`、`src/` 顶层目录或 `scripts/structure-ssot.ts` 时运行 `bun run structure:check`；改动 `scripts/structure-ssot.ts` 等受 `.github/scripts/release-evidence-policy.json` 固定清单约束的文件时，保留旧条目并在末尾追加新策略指纹条目，且运行 `node .github/scripts/release-evidence.cjs policy-check` 与 `node --test .github/scripts/release-evidence.test.cjs` 通过。
 
 ## changed 模式基准
 
