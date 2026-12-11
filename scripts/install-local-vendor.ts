@@ -328,6 +328,10 @@ function collectDirectoryPlan(
 }
 
 async function copyFileWithCow(task: CopyFileTask): Promise<void> {
+  if (process.platform === "win32") {
+    await copyFile(task.source, task.destination);
+    return;
+  }
   try {
     await copyFile(task.source, task.destination, fsConstants.COPYFILE_FICLONE);
   } catch (error) {
@@ -338,12 +342,10 @@ async function copyFileWithCow(task: CopyFileTask): Promise<void> {
     if (!code || !COW_UNSUPPORTED_CODES.has(code)) throw error;
     await copyFile(task.source, task.destination);
   }
-  if (process.platform !== "win32") {
-    try {
-      await chmod(task.destination, task.mode);
-    } catch {
-      // Best-effort mode projection on filesystems without POSIX mode bits.
-    }
+  try {
+    await chmod(task.destination, task.mode);
+  } catch {
+    // Best-effort mode projection on filesystems without POSIX mode bits.
   }
 }
 
