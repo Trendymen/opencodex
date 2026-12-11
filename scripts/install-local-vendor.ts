@@ -7,12 +7,17 @@ import { randomBytes } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { commandInvocation } from "../src/lib/win-exec";
 import { isRealBunBinary } from "../src/lib/bun-binary-validator.mjs";
+import { CHILD_RELEASE_DIGESTS_PATH } from "../src/link/child-binary-cache-fill.mjs";
 
 export const LOCAL_PREP_PREFIX = ".ocx-local-prep-";
 const COPY_CONCURRENCY = 32;
 const SENSITIVE_ARCHIVE_SEGMENTS = new Set([".env", ".npmrc", ".git", ".gitconfig"]);
 const IGNORED_OS_NOISE_FILES = new Set([".ds_store", "thumbs.db"]);
 const COW_UNSUPPORTED_CODES = new Set(["ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS", "EINVAL"]);
+// Release-CI-injected digest manifest that is absent in source checkouts.
+const RELEASE_ONLY_OPTIONAL_PACKAGE_FILES = new Set([
+  CHILD_RELEASE_DIGESTS_PATH.replaceAll("\\", "/"),
+]);
 
 export function bundledDependenciesForLocalPackage(
   dependencies: Record<string, string> | undefined,
@@ -138,6 +143,88 @@ function safeRelativePath(value: unknown): string {
     throw new Error("package files entry escapes the package root");
   }
   return value;
+}
+
+function normalizeRelativePackagePath(relPath: string): string {
+  return relPath.replaceAll("\\", "/");
+}
+
+function isReleaseOnlyOptionalPackageFile(normalizedRelPath: string): boolean {
+  return RELEASE_ONLY_OPTIONAL_PACKAGE_FILES.has(normalizedRelPath);
+}
+
+function errnoCode(error: unknown): string | undefined {
+  return error && typeof error === "object" && "code" in error
+    && typeof (error as { code?: unknown }).code === "string"
+    ? (error as { code: string }).code
+    : undefined;
+}
+
+function assertOptionalSourceParentsSafe(
+  root: string,
+  normalizedRel: string,
+  relPath: string,
+): void {
+  let current = root;
+  for (const segment of normalizedRel.split("/").slice(0, -1)) {
+    current = join(current, segment);
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch (error) {
+      if (errnoCode(error) === "ENOENT") return;
+      throw error;
+    }
+    let canonical: string;
+    try {
+      canonical = realpathSync(current);
+    } catch (error) {
+      const code = errnoCode(error);
+      if (stat.isSymbolicLink() && (code === "ENOENT" || code === "ENOTDIR")) {
+        throw new Error(`declared package file must not be a link: ${relPath}`);
+      }
+      throw error;
+    }
+    if (!pathContained(root, canonical)) {
+      throw new Error(`declared package file escapes root: ${relPath}`);
+    }
+    if (hasSensitivePathSegment(relative(root, canonical))) {
+      throw new Error("package source contains a sensitive path");
+    }
+    const targetStat = stat.isSymbolicLink() ? lstatSync(canonical) : stat;
+    if (!targetStat.isDirectory()) {
+      throw new Error(`declared package file parent must be a directory: ${relPath}`);
+    }
+  }
+}
+
+function verifyStagedParentDirectories(
+  canonicalPackageDir: string,
+  normalizedRel: string,
+  relPath: string,
+  allowMissing: boolean,
+): boolean {
+  let current = canonicalPackageDir;
+  for (const segment of normalizedRel.split("/").slice(0, -1)) {
+    current = join(current, segment);
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch (error) {
+      if (errnoCode(error) === "ENOENT") {
+        if (allowMissing) return false;
+        throw new Error("installed package omits a declared files entry");
+      }
+      throw error;
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`installed package declared file parent must be a regular directory: ${relPath}`);
+    }
+    if (!pathContained(canonicalPackageDir, realpathSync(current))) {
+      throw new Error("installed package declared files entry escapes package root");
+    }
+  }
+  return true;
 }
 
 type PackageManifest = {
@@ -479,11 +566,12 @@ export function probeBundledBunBinary(
   }
 }
 
-function verifyStagedDirectPackage(
+export function verifyStagedDirectPackage(
   packageDir: string,
   rootManifest: PackageManifest,
   run: LocalPackageStageOptions["run"],
   requiredBundledDependencies: readonly string[],
+  omittedOptionalFiles: ReadonlySet<string> = new Set(),
 ): void {
   if (typeof rootManifest.name !== "string" || typeof rootManifest.version !== "string") {
     throw new Error("package identity must be strings");
@@ -501,13 +589,45 @@ function verifyStagedDirectPackage(
     }
   }
   for (const raw of Array.isArray(rootManifest.files) ? rootManifest.files : []) {
-    const declared = resolve(canonicalPackageDir, safeRelativePath(raw));
-    if (!pathContained(canonicalPackageDir, declared) || !existsSync(declared)) {
-      throw new Error("installed package omits a declared files entry");
+    const relPath = safeRelativePath(raw);
+    const normalizedRel = normalizeRelativePackagePath(relPath);
+    const optionalReleaseFile = isReleaseOnlyOptionalPackageFile(normalizedRel);
+    const declared = resolve(canonicalPackageDir, normalizedRel);
+    if (!pathContained(canonicalPackageDir, declared)) {
+      throw new Error("installed package declared files entry escapes package root");
     }
-    const stat = lstatSync(declared);
-    if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) {
-      throw new Error("installed package declared files entry must be a regular file or directory");
+    if (optionalReleaseFile && omittedOptionalFiles.has(normalizedRel)) {
+      if (!verifyStagedParentDirectories(canonicalPackageDir, normalizedRel, relPath, true)) {
+        continue;
+      }
+      let unexpectedEntry = false;
+      try {
+        lstatSync(declared);
+        unexpectedEntry = true;
+      } catch (error) {
+        if (errnoCode(error) !== "ENOENT") throw error;
+      }
+      if (unexpectedEntry) {
+        throw new Error(`installed package unexpectedly contains omitted declared file: ${relPath}`);
+      }
+      continue;
+    }
+    verifyStagedParentDirectories(canonicalPackageDir, normalizedRel, relPath, false);
+    let stat;
+    try {
+      stat = lstatSync(declared);
+    } catch (error) {
+      if (errnoCode(error) === "ENOENT") {
+        throw new Error("installed package omits a declared files entry");
+      }
+      throw error;
+    }
+    if (stat.isSymbolicLink() || (optionalReleaseFile ? !stat.isFile() : (!stat.isFile() && !stat.isDirectory()))) {
+      throw new Error(
+        optionalReleaseFile
+          ? "installed package declared release file must be a regular file"
+          : "installed package declared files entry must be a regular file or directory",
+      );
     }
     if (!pathContained(canonicalPackageDir, realpathSync(declared))) {
       throw new Error("installed package declared files entry escapes package root");
@@ -592,25 +712,45 @@ export async function prepareDirectLocalPackage(
     mkdirSync(stagedPackage, { recursive: true, mode: 0o755 });
 
     const plan: CopyPlan = { dirs: new Map(), files: new Map() };
+    const omittedOptionalFiles = new Set<string>();
     for (const rawPath of rootManifest.files) {
       const relPath = safeRelativePath(rawPath);
       if (hasSensitivePathSegment(relPath)) {
         throw new Error("package source contains a sensitive path");
       }
-      const source = join(root, relPath);
-      if (!existsSync(source)) throw new Error(`declared package file is missing: ${relPath}`);
-      const entry = lstatSync(source);
+      const normalizedRel = normalizeRelativePackagePath(relPath);
+      const optionalReleaseFile = isReleaseOnlyOptionalPackageFile(normalizedRel);
+      if (optionalReleaseFile) {
+        assertOptionalSourceParentsSafe(root, normalizedRel, relPath);
+      }
+      const source = join(root, normalizedRel);
+      let entry;
+      try {
+        entry = lstatSync(source);
+      } catch (error) {
+        if (errnoCode(error) === "ENOENT") {
+          if (optionalReleaseFile) {
+            omittedOptionalFiles.add(normalizedRel);
+            continue;
+          }
+          throw new Error(`declared package file is missing: ${relPath}`);
+        }
+        throw error;
+      }
       if (entry.isSymbolicLink()) throw new Error(`declared package file must not be a link: ${relPath}`);
       const canonicalSource = realpathSync(source);
       if (!pathContained(root, canonicalSource)) throw new Error(`declared package file escapes root: ${relPath}`);
       if (hasSensitivePathSegment(relative(root, canonicalSource))) {
         throw new Error("package source contains a sensitive path");
       }
-      const destination = join(stagedPackage, relPath);
+      if (optionalReleaseFile && !entry.isFile()) {
+        throw new Error(`declared package file must be a regular file: ${relPath}`);
+      }
+      const destination = join(stagedPackage, normalizedRel);
       if (entry.isDirectory()) {
         collectDirectoryPlan(canonicalSource, destination, canonicalSource, plan, new Set(), false);
       } else if (entry.isFile()) {
-        if (!isIgnoredOsNoiseFile(relPath.replaceAll("\\", "/").split("/").at(-1) ?? "")) {
+        if (!isIgnoredOsNoiseFile(normalizedRel.split("/").at(-1) ?? "")) {
           plan.files.set(destination, { source: canonicalSource, destination, mode: entry.mode & 0o777 });
         }
       } else {
@@ -653,7 +793,13 @@ export async function prepareDirectLocalPackage(
     writeFileSync(stagedManifestPath, `${JSON.stringify(stagedManifest, null, 2)}\n`, { mode: 0o644 });
     const fileCount = plan.files.has(stagedManifestPath) ? plan.files.size : plan.files.size + 1;
 
-    verifyStagedDirectPackage(stagedPackage, rootManifest, options.run, requiredBundledDependencies);
+    verifyStagedDirectPackage(
+      stagedPackage,
+      rootManifest,
+      options.run,
+      requiredBundledDependencies,
+      omittedOptionalFiles,
+    );
     assertRootManifestUnchanged(root, rootManifestBytes, "local package preparation");
 
     return {
