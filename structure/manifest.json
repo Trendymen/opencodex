@@ -507,7 +507,6 @@
       "scope": "Type-filtered Chat discovery, seeded models and attribution headers bound to the preset destination.",
       "documents": ["src/providers/registry/entries-gateways.ts", "src/providers/registry.ts", "src/providers/registry-static-headers.ts", "src/providers/routed-config.ts", "src/oauth/index.ts"]
     },
-    {"path":"fork-extensions.md","tier":4,"title":"Trendymen Fork Extensions","scope":"Fork-only runtime, diagnostics and maintenance contracts.","documents":["src/fork/","src/types/agent-task-recovery.ts","src/claude/intercept/picker-listener.ts",".github/workflows/ci.yml","src/server/responses/core-combo.ts","src/codex/websocket-activity.ts","src/server/responses/request-prepare.ts","src/server/request-log.ts","src/usage/log.ts","src/server/index/serve-options.ts","src/adapters/openai-responses/passthrough.ts"],"forkOnly":true},
     {
       "path": "providers/jev-decision.md",
       "tier": 4,
