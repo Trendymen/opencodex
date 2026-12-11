@@ -8,8 +8,8 @@ import { preparedInputRefusal } from "./input-admission-response";
 import { clientFacingModelLabel, clientFacingModelText } from "../../lib/error-destination";
 import { markProxyError } from "../../lib/client-error-body";
 import { completeClaudeBridgePoolIdentity } from "../claude-bridge-pool-session";
-import { captureParsedCodexSource, prepareCanonicalCodexRequest, rewriteCodexAnnotationInstructions, sanitizeCanonicalCodexInput, CodexContinuationUnavailableError } from "../../fork/codex-passthrough-request";
-import { bindCodexRequestHistory, CodexRecoveredInputUnavailableError } from "../../fork/codex-passthrough-source";
+import { captureParsedCodexSource, prepareCanonicalCodexTurnAttempt, recordCodexContinuationRefusal, rewriteCodexAnnotationInstructions, sanitizeCanonicalCodexInput } from "../../fork/codex-passthrough-request";
+import { bindCodexRequestHistory } from "../../fork/codex-passthrough-source";
 import { codexPassthroughSourceRequired, retainCodexPassthroughTurnSource, codexPassthroughRequestSource, resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
 import { routedCodexPassthroughPermissions } from "../../fork/codex-passthrough-routing";
 import { codexAccountSoftPrecheckOptions } from "../../fork/codex-passthrough-local-errors";
@@ -1614,50 +1614,36 @@ export async function prepareResponsesRequest(
   }
   const codexPermissions = resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire });
   admissionState.codexPassthroughPermissions = codexPermissions;
-  const recordContinuationRefusal = (code: string): void => {
-    logCtx.provider = route.providerName;
-    logCtx.model = route.modelId;
-    logCtx.errorCode = code;
-    if (recoveryAttempts) (logCtx.attempts ??= []).push(...recoveryAttempts);
-    if (logCtx.attempts?.some(attempt => attempt.sendCount > 0)) logCtx.terminalSource = "synthetic";
-    else markLocalRequestLogRefusal(logCtx, code);
-  };
   if (deferredReplayFailure) {
     if (codexPermissions?.expandRequestHistory !== false) {
       failLinkTurnExpansion(options.linkTurn, req, logCtx, linkExpansionBody, deferredReplayFailure.reason);
-      if (strictReplay || recoveryAttempts?.length) recordContinuationRefusal(deferredReplayFailure.code);
+      if (strictReplay || recoveryAttempts?.length) recordCodexContinuationRefusal(logCtx, route, recoveryAttempts, deferredReplayFailure.code);
       return markProxyError(formatErrorResponse(400, deferredReplayFailure.code, "Continuation state is unavailable or corrupt; resend the full conversation without previous_response_id."));
     }
     if (!options.comboReplaySnapshot) observeLinkTurnExpansion(options.linkTurn, req, logCtx, linkExpansionBody, "unexpanded");
   }
   let commitCanonicalEffects: (() => void) | undefined;
   if (options.codexPassthroughTurn !== undefined && inboundWire === "responses" && isCanonicalOpenAiForwardProvider(route.provider)) {
-    if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
-    const source = codexPassthroughRequestSource(options.codexPassthroughTurn);
-    if (!source || !codexPermissions) return formatErrorResponse(503, "codex_request_source_unavailable", "Original Codex request source is unavailable; retry the request.");
-    try {
-      const prepared = await prepareCanonicalCodexRequest(source, codexPermissions, { req, config, route, logCtx, translatorBudget, replayThreadId, replayOwnerKey,
-        skillsScopeKey: skillsSnapshotScopeKey ?? undefined, previousParsed: parsed,
-        modelOverride: parsed._wireModelOverride ?? route.modelId, deferredGuidanceReasoning,
-        adoptParsedRequest(next) {
-          adoptParsedRequest(next);
-          body = next._rawBody;
-          translatorBudget.releaseRetained(toolBridgeRetainedBytes, { kind: "retained_collectors" });
-          toolBridgeMaps = buildToolBridgeMaps(next, translatorBudget);
-          rebindCacheDiagnosticBody(body, logCtx.cacheDiagnosticDraft);
-        },
-      });
-      commitCanonicalEffects = prepared.commitPreparedEffects;
-      hasUnexpandedPreviousResponse = codexPermissions.expandRequestHistory && !!parsed.previousResponseId && parsed._previousResponseInputExpanded !== true;
-    } catch (error) {
-      if (error instanceof CodexContinuationUnavailableError) {
-        markLinkTurnMissing(logCtx);
-        recordContinuationRefusal("previous_response_not_found");
-        return markProxyError(formatErrorResponse(400, "previous_response_not_found", error.message));
-      }
-      if (error instanceof CodexRecoveredInputUnavailableError) return unreadableEncryptedAgentTaskResponse("input_changed");
-      throw error;
+    const attempt = await prepareCanonicalCodexTurnAttempt(options.codexPassthroughTurn, codexPermissions, options.abortSignal, {
+      req, config, route, logCtx, translatorBudget, replayThreadId, replayOwnerKey,
+      skillsScopeKey: skillsSnapshotScopeKey ?? undefined, previousParsed: parsed,
+      modelOverride: parsed._wireModelOverride ?? route.modelId, deferredGuidanceReasoning,
+      adoptParsedRequest(next) {
+        adoptParsedRequest(next); body = next._rawBody;
+        translatorBudget.releaseRetained(toolBridgeRetainedBytes, { kind: "retained_collectors" });
+        toolBridgeMaps = buildToolBridgeMaps(next, translatorBudget);
+        rebindCacheDiagnosticBody(body, logCtx.cacheDiagnosticDraft);
+      },
+    });
+    if (attempt.kind === "cancelled") return clientCancelledResponse();
+    if (attempt.kind === "source_unavailable") return formatErrorResponse(503, "codex_request_source_unavailable", "Original Codex request source is unavailable; retry the request.");
+    if (attempt.kind === "continuation_unavailable") {
+      markLinkTurnMissing(logCtx); recordCodexContinuationRefusal(logCtx, route, recoveryAttempts, "previous_response_not_found");
+      return markProxyError(formatErrorResponse(400, "previous_response_not_found", attempt.message));
     }
+    if (attempt.kind === "recovered_input_unavailable") return unreadableEncryptedAgentTaskResponse("input_changed");
+    commitCanonicalEffects = attempt.commitPreparedEffects;
+    hasUnexpandedPreviousResponse = attempt.hasUnexpandedPreviousResponse;
   }
   // ChatGPT rejects previous_response_id. Refuse a replay miss before dispatch so Codex can
   // recognize previous_response_not_found and resend the full conversation (#702).
@@ -1669,7 +1655,7 @@ export async function prepareResponsesRequest(
     const code = "previous_response_not_found";
     // A recovery send already finished on its own model and status. Keep it off activeAttempt,
     // which the log finalizer stamps with the continuation's terminal outcome.
-    recordContinuationRefusal(code);
+    recordCodexContinuationRefusal(logCtx, route, recoveryAttempts, code);
     return markProxyError(formatErrorResponse(
       400,
       code,
@@ -1975,14 +1961,10 @@ export async function prepareResponsesRequest(
     advisorAdmissionPolicy,
     advisorCallerPrincipal: replayPrincipal,
     translatorBudget,
-    get parsed(): OcxParsedRequest {
-      return parsed;
-    },
+    get parsed(): OcxParsedRequest { return parsed; },
     adoptParsedRequest,
     get toolBridgeMaps() { return toolBridgeMaps; },
-    set toolBridgeMaps(value: typeof toolBridgeMaps) {
-      toolBridgeMaps = value;
-    },
+    set toolBridgeMaps(value: typeof toolBridgeMaps) { toolBridgeMaps = value; },
     responseStateOptions,
     rememberKiroDeliveredFinalAnswer,
     route,
