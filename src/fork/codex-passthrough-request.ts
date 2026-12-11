@@ -1,9 +1,10 @@
 import type { OcxConfig, OcxParsedRequest } from "../types";
 import type { RouteResult } from "../router";
-import type { RequestLogContext } from "../server/request-log";
+import { markLocalRequestLogRefusal, type RequestLogContext } from "../server/request-log";
+import type { PersistedUsageAttempt } from "../usage/log";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import type { CodexPassthroughPermissions } from "./codex-passthrough-contract";
-import { materializeCodexRequestSource, bindCodexRequestHistory, bindCodexRequestSourceItems, captureParsedCodexRequest, replayCodexSourceRecovery, type CodexRequestSource } from "./codex-passthrough-source";
+import { materializeCodexRequestSource, bindCodexRequestHistory, bindCodexRequestSourceItems, captureParsedCodexRequest, replayCodexSourceRecovery, CodexRecoveredInputUnavailableError, type CodexRequestSource } from "./codex-passthrough-source";
 import { codexPassthroughRequestSource, codexPassthroughSourceRequired, retainCodexPassthroughTurnSource, type CodexPassthroughTurn } from "./codex-passthrough-turn";
 import { expandPreviousResponseInput, previousResponseReplayFailure, markBodyNonPersistable } from "../responses/state";
 import { parseRequest } from "../responses/parser";
@@ -174,4 +175,49 @@ export async function prepareCanonicalCodexRequest(source: CodexRequestSource, p
       commitSkills?.();
     } };
   } catch (error) { copy.release(); throw error; }
+}
+
+export type CanonicalCodexTurnAttemptResult =
+  | { kind: "ready"; commitPreparedEffects(): void; hasUnexpandedPreviousResponse: boolean }
+  | { kind: "cancelled" }
+  | { kind: "source_unavailable" }
+  | { kind: "continuation_unavailable"; message: string }
+  | { kind: "recovered_input_unavailable" };
+
+export function recordCodexContinuationRefusal(
+  logCtx: RequestLogContext,
+  route: Pick<RouteResult, "providerName" | "modelId">,
+  recoveryAttempts: PersistedUsageAttempt[] | undefined,
+  code: string,
+): void {
+  logCtx.provider = route.providerName;
+  logCtx.model = route.modelId;
+  logCtx.errorCode = code;
+  if (recoveryAttempts) (logCtx.attempts ??= []).push(...recoveryAttempts);
+  if (logCtx.attempts?.some(attempt => attempt.sendCount > 0)) logCtx.terminalSource = "synthetic";
+  else markLocalRequestLogRefusal(logCtx, code);
+}
+
+export async function prepareCanonicalCodexTurnAttempt(
+  turn: CodexPassthroughTurn,
+  permissions: CodexPassthroughPermissions | undefined,
+  abortSignal: AbortSignal | undefined,
+  context: CanonicalRequestPreparationContext,
+): Promise<CanonicalCodexTurnAttemptResult> {
+  if (abortSignal?.aborted || context.req.signal.aborted) return { kind: "cancelled" };
+  const source = codexPassthroughRequestSource(turn);
+  if (!source || !permissions) return { kind: "source_unavailable" };
+  try {
+    const prepared = await prepareCanonicalCodexRequest(source, permissions, context);
+    return {
+      kind: "ready",
+      commitPreparedEffects: prepared.commitPreparedEffects,
+      hasUnexpandedPreviousResponse: permissions.expandRequestHistory
+        && !!prepared.parsed.previousResponseId && prepared.parsed._previousResponseInputExpanded !== true,
+    };
+  } catch (error) {
+    if (error instanceof CodexContinuationUnavailableError) return { kind: "continuation_unavailable", message: error.message };
+    if (error instanceof CodexRecoveredInputUnavailableError) return { kind: "recovered_input_unavailable" };
+    throw error;
+  }
 }
