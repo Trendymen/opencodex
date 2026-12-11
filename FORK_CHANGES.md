@@ -1,7 +1,7 @@
 # Trendymen Fork 差异
 
 记录当前代码相对 [lidge-jun/opencodex](https://github.com/lidge-jun/opencodex) 已 rebase 基线的剩余能力。
-当前基线为 `v2.100.20`（`0d2826049e422e5023daaf7f6a704dbbae361387`）。CLI 与桌面包的版本源由仓库工具统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。[包版本](package.json) · [版本同步工具](scripts/release-version-sources.ts)
+当前基线为 `v2.100.21`（`239bfd4806d02ca832568c09a893be70cd8c67a6`）。CLI 与桌面包的版本源由仓库工具统一更新。正式发布状态以 Fork Tag 和对应的 Release 为准。[包版本](package.json) · [版本同步工具](scripts/release-version-sources.ts)
 
 官方文档保留上游原文。Fork 结构约束见 [structure/fork-extensions.md](structure/fork-extensions.md)，配置用法见 [Fork reference](docs-site/src/content/docs/reference/fork-extensions.md)，发布补充见 [FORK_MAINTAINERS.md](FORK_MAINTAINERS.md)。
 能力变化时原地更新本文；历史设计、执行步骤、冲突和验证流水从 Git 历史、任务材料及 Release Notes 查阅。
@@ -91,6 +91,7 @@ Pool 安装身份改写后的 turn metadata 将超出 U+00FF 的字符转为 JSO
 - Codex WebSocket 增量上传沿用官方调用方隔离、已确认前缀和物理发送预算。关闭终态合成时，[原始 `response.done`](src/fork/codex-passthrough-response.ts) 保留载荷，按官方规则识别其中的有效错误。同一响应的首个原样终态决定内部结算和续接状态，合法后继响应独立结算。开启合成时保留官方完成帧的错误判定。恢复和切换账号只在实际发出请求后记入对应尝试。
 - 转译 Combo compact 产出正文后，沿用官方缓冲期限与流式静默时限。后续静默时报告 `incomplete`。Fork 在首段正文前保留有界等待与取消，并在工具检查前修复当前请求声明的 nested exec 参数。
 - Provider 设置继续支持 Fork 的 Codex 透传许可，并保留官方订阅重试与模型发现。每 Provider 的超时覆盖用于官方转译入口，原生直通仍使用全局设置。
+- `v2.100.21` 的按窗口主账号硬锁与路由侧改道、Ultra Fast 选号、优先使用包含额度、模型拒收避让、无 Key 回环搜索重放及用量来源筛选索引均采用官方实现；Fork 的延迟多代理指引同步套用硬锁名单过滤，主账号硬锁且非 OpenAI 搜索后端就绪时独立搜索延后 OpenAI 范围拒绝以允许路由会话改道并按实际搜索后端校验受限 Key，`hasUsageKeyAttribution` 泛化兼容筛选索引投影字段，透传许可与回环 Key 归因保持不变。
 - Antigravity Chat/Messages direct lane、main-account hard-lock 最早 retry 提示及 Qoder keypool 预算继续采用官方实现。启用 `repairResponseToolCalls` 时，工具修复沿用官方的 namespace 规范化与未声明调用拒绝条件；显式空目录仅在原工具守卫适用的入站和目的地执行 deny-all。订阅许可只适用于原生 Responses 的最终官方目的地，不扩大到第三方或转译入站；model-scope `model_not_allowed_for_key` 403 和硬预算始终保留。模型与服务商回退采用官方 [fallback policy](src/routing/fallback-policy.ts)，订阅许可不跳过回退授权。AgentAssertion 采用官方 [认证边界](src/lib/authorization-scheme.ts)，附加断言只随调用方原有 Bearer 发往官方 Direct，Pool 替换凭据不携带该断言。
 - Claude picker 的上传拒绝与有界 linger 采用官方 [listener](src/claude/intercept/picker-listener.ts)。Fork 保留无 body 的 H1 400/503 同 socket 复用、其他上传/H2 sibling 和拒绝后重复 shutdown 的行为。
 - 官方 [生命周期重放标记](src/lib/upstream-retry.ts)、same-target retry hold、逻辑回合重放封存、模型计划拒绝与本地账号冷却身份通过 Fork 的预算、透传响应包装和账号 lease 保留，并继续携带实际订阅许可和本地失败身份。EOF、读取失败与取消都会释放资源。上游在输出前已明确拒绝的 [Codex WebSocket 请求](src/server/responses/codex-ws-wire.ts)可以越过单次慢请求限制，仍受取消和重试预算约束。上游明确禁止重放时，[WebSocket 拒绝投影](src/server/responses/codex-ws-exchange.ts)保留该判定，同账号重试与 Pool 换号均以此为准。JEV committed stream 失败解 pin、SSE 分片扫描以及 Fork 的 EOF flush 保持有效。
