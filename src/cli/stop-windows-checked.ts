@@ -35,6 +35,7 @@ import {
   windowsStopRemainingMs,
 } from "../service/windows-service-stop";
 import { WINDOWS_STOP_CAPS } from "../service/windows-stop-budget";
+import { fastWindowsStopHoldFloorMs } from "../fork/windows-fast-stop-native";
 import type { StopRunRecord } from "./stop-report";
 
 const EVIDENCE_SNAPSHOT_TIMEOUT_MS = 5_000;
@@ -226,7 +227,12 @@ export async function stopWindowFailed(record: StopRunRecord): Promise<boolean> 
     console.error("   Skipping shared teardown: restoring client config while the proxy runs leaves both pointing at each other.");
     return true;
   }
-  const result = await confirmWindowsServiceStop({ port: state.port ?? windowsServiceStopPort(), remainingMs: windowsStopRemainingMs() });
+  const holdFloorMs = fastWindowsStopHoldFloorMs(state.result);
+  const result = await confirmWindowsServiceStop({
+    port: state.port ?? windowsServiceStopPort(),
+    remainingMs: windowsStopRemainingMs(),
+    ...(holdFloorMs !== undefined ? { holdFloorMs } : {}),
+  });
   record.portHeldByForeign = result.portHeldByForeign;
   if (result.outcome === "freed") return false;
   if (result.outcome === "port-held-by-foreign") {
@@ -293,9 +299,11 @@ export async function stopGuardedManager(io: {
 /** The guarded Part B, after settle, on the approved endpoint. Off Windows: nothing to do. */
 export async function confirmGuardedFreed(record: StopRunRecord): Promise<boolean> {
   if (!windows() || state.snapshotless || state.result?.outcome !== "stopped" || state.port === null) return true;
+  const holdFloorMs = fastWindowsStopHoldFloorMs(state.result);
   const result = await confirmWindowsServiceStop({
     port: state.port,
     remainingMs: windowsStopRemainingMs(),
+    ...(holdFloorMs !== undefined ? { holdFloorMs } : {}),
     snapshot: async timeoutMs => {
       const snapshot = await windowsProcessSnapshot({ timeoutMs });
       state.partBSnapshot = snapshot;

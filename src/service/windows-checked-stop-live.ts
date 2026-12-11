@@ -27,6 +27,7 @@ import { decodeWindowsTextBytes } from "../lib/windows-text";
 import { parseScQcBinaryPathName, scBinaryPathNamesExecutable } from "../service-manager-probe";
 import { parseListenPidsFromNetstat, type ListenPidScan } from "../server/port-reclaim";
 import { dropWindowsTcpRowsForLocalPort } from "../server/windows-tcp-drop";
+import { isForkFastWindowsStopEnabled, scanWindowsListenPidsNative } from "../fork/windows-fast-stop-native";
 import { TASK, windowsLauncherPaths, windowsServiceScriptPath } from "./state";
 import { ancestorWrapperPids } from "./windows-guarded-manager";
 import type { WindowsCheckedStopDeps, WindowsTaskEndResult, WindowsWinswScmState, WindowsWinswStopResult } from "./windows-checked-stop";
@@ -37,7 +38,7 @@ import {
   windowsProcessSnapshot,
   type WindowsStopProcessEntry,
 } from "./windows-process-evidence";
-import { windowsProcessNative, type WindowsProcessNativeApi, type WindowsTerminateResult } from "./windows-process-native";
+import { windowsProcessNative, windowsProcessPlatformSimulated, type WindowsProcessNativeApi, type WindowsTerminateResult } from "./windows-process-native";
 import type { WindowsListenerIdentity, WindowsPortSample, WindowsStopConfirmDeps } from "./windows-stop-confirm";
 import { windowsSchedulerCsvIncludesTask } from "./windows-scheduler";
 import { windowsTaskInstanceStopScript, verifyWindowsTaskEngineProof, verifyWindowsTaskStopProof } from "./windows-task-instance-stop";
@@ -458,6 +459,10 @@ const WINDOWS_STOP_SCAN_MAX_BUFFER = 4 * 1024 * 1024;
 export function scanWindowsStopListenPids(port: number, timeoutMs: number): Promise<ListenPidScan> {
   const whole = wholeTimeoutMs(timeoutMs);
   if (whole === null) return Promise.resolve({ ok: false, error: "no positive timeout to sample with" });
+  if (!windowsProcessPlatformSimulated() && isForkFastWindowsStopEnabled()) {
+    const nativePids = scanWindowsListenPidsNative(port);
+    if (nativePids !== null) return Promise.resolve({ ok: true, pids: nativePids });
+  }
   let netstat: string;
   try {
     netstat = join(resolveTrustedWindowsSystemDirectory(), "netstat.exe");
