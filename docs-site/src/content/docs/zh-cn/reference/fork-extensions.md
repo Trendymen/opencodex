@@ -20,6 +20,7 @@ description: 相对已 rebase 上游版本的兼容与维护差异。
 - 对应处理许可开启时，SSE flush 和终态处理保留有效上游错误与单枚 `[DONE]`。Canonical 转发只在构造上游 WebSocket 帧时桥接 Lite header，显式 HTTP 值优先同名 metadata。HTTP 请求 metadata 保持原样。
 - Ark quota 错误保留原消息和 reset，阻止自动重试。BigModel Codex 发现接受 `models[].slug`。
 - Codex 独立网页搜索接受 OCX Bearer key，使用配置的搜索后端或 ChatGPT 账号。当前 key 没有可用的其他图片后端时，Direct 模式的独立图片可使用已登录的主账号。加入客户端创建的语音通话时，用 `x-opencodex-api-key` 提交 OCX key，用 `Authorization` 提交原 ChatGPT 账号的 Bearer，并用 `chatgpt-account-id` 提交与之匹配的账号 ID。
+- 经 `/v1/chat/completions` 转译（含经内部 Chat 桥接的入站）发往官方 ChatGPT Codex 端点且最终模型为 `gpt-6.2-sol` 或 `gpt-6.2-astra` 的非压缩请求，会把非空顶层 `instructions` 字符串移到出站 `input` 数组首位作为 `developer` 消息，让系统提示词参与 GPT-6.2 前缀缓存。原生 `/v1/responses`、压缩请求、非官方 ChatGPT Codex 目的地、无顶层 `instructions` 的请求及 `parsed._rawBody` 保持不变。不新增 Fork 专项单测；既有上游回归不直接覆盖该 Chat 前插路径，当前通过类型检查与隔离运行探针验证，已在 macOS 实机验证 `/v1/chat/completions` 调用 `gpt-6.2-sol` 的续轮前缀缓存命中，`gpt-6.2-astra` 及其他桥接入站仍待实机验收。
 
 ## 恢复与维护
 
@@ -37,4 +38,4 @@ Fork 提供磁盘诊断、独立文本样本开关和 `install:local` 同卷直�
 
 开发和发布候选统一使用 `dev`。已发布版本由不可变 Fork Tag 和正式 GitHub Release 确定；发布前使用官方 workflow 对精确 dev 提交执行完整 `workflow_dispatch` 检查，不再依赖 main push CI。
 
-Standalone web search 标识、真实 backend ciphertext 恢复、GUI 指纹缓存命中跳过、`--force-gui`、macOS 失败恢复，以及 Windows/Linux 实机全局替换与服务恢复仍需绑定实现的端到端验收（macOS 已完成单次冷缓存 `install:local` 实机验收）；官方测试不能证明这些结果。
+Standalone web search 标识、`gpt-6.2-astra` 及其他桥接 Chat 入站的真实前缀缓存命中（`/v1/chat/completions` 的 `gpt-6.2-sol` 已在 macOS 实机验收）、真实 backend ciphertext 恢复、GUI 指纹缓存命中跳过、`--force-gui`、macOS 失败恢复，以及 Windows/Linux 实机全局替换与服务恢复仍需绑定实现的端到端验收（macOS 已完成单次冷缓存 `install:local` 实机验收）；官方测试不能证明这些结果。

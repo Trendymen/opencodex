@@ -595,11 +595,11 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
       }
       finalBody = applyConfiguredResponsesMaxOutputTokens(finalBody, provider, parsed.modelId, parsed);
       if (isCanonicalOpenAiForwardProvider(provider)) {
-        if (parsed._anthropicInbound === true && !parsed._compactionRequest && isPlainObject(finalBody)
+        if ((parsed._anthropicInbound === true || parsed._chatCompletionsInput === true) && !parsed._compactionRequest && isPlainObject(finalBody)
           && (finalBody.model === NATIVE_GPT62_SOL_MODEL || finalBody.model === NATIVE_GPT62_ASTRA_MODEL || finalBody.model === NATIVE_GPT63_ASTRA_MODEL)
           && typeof finalBody.instructions === "string" && finalBody.instructions.length > 0
           && Array.isArray(finalBody.input)) {
-          // GPT-6.2 and GPT-6.3 can reuse the Claude system prompt when it is part of the input prefix.
+          // GPT-6.2 and GPT-6.3 can reuse a translated system prompt when it is part of the input prefix.
           const { instructions, input, ...rest } = finalBody;
           finalBody = {
             ...rest,

@@ -25,6 +25,7 @@
 - OpenAI Chat、Google、Command Code、Anthropic、Kiro 和 Cursor 适配器在各自工具条件满足时为请求加入进度提示；tool-catalog 提示只使用当前可见工具。模型 catalog 及派生缓存和原生 Responses 不自动追加这些提示，模型是否输出可见进度不作保证。code-mode 结果回显和宿主提示沿用官方处理；代理不合成进度、不执行或自动重试补丁，空成功输出的提示不能覆盖失败输出。
 - `src/fork/annotation-instructions.ts` 改写入站 annotation chip 说明；输出侧保留代码块及其他正文，并去除规范指令的反引号。
 - `src/claude/intercept/picker-listener.ts` 的上传拒绝与有界 linger 沿用[官方 picker 合同](clients/claude-desktop.md#picker-mode-the-desktop-egress-proxy)。无 body 的 HTTP/1.1 400/503 可复用同一 socket，其他上传与 HTTP/2 sibling 不受拒绝影响，拒绝后可重复 shutdown。
+- `src/adapters/openai-responses/passthrough.ts` 在 `isCanonicalOpenAiForwardProvider(provider)` 目的地、最终模型为 `gpt-6.2-sol` 或 `gpt-6.2-astra` 且 `!parsed._compactionRequest` 时，将 `parsed._chatCompletionsInput === true`（来自 `inboundWire === "chat"`，含经内部 Chat 桥接的入站）纳入与 `_anthropicInbound` 相同的出站处理：当 `finalBody.input` 为数组且顶层 `instructions` 为非空字符串时，移除顶层 `instructions` 并将文本作为 `input[0]` 的 `{ type: "message", role: "developer", content: [{ type: "input_text", text }] }` 前插。原生 `/v1/responses`、`/v1/responses/compact`、`_compactionRequest`、无顶层 `instructions` 的请求、非官方 ChatGPT Codex 目的地及 `parsed._rawBody` 不受影响。
 
 ## 官方订阅逐项许可
 
