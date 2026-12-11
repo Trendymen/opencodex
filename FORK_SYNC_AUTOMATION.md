@@ -62,7 +62,16 @@ CI 的官方基线准备步骤验证正式 Release、导入精确官方 Tag 并�
 
 若当前版本的 Fork Tag 已在本地、仓库为浅克隆且尚不能证明该 Tag 是 HEAD 祖先，准备步骤先固定 HEAD，再执行 `git fetch --unshallow --no-tags --no-write-fetch-head origin <固定的HEAD>`。完整仓库、已可证明祖先或尚无当前 Fork Tag 时不补取历史；fetch 失败拒绝继续，补全后仍由原版本 guard 拒绝真实非祖先。此步骤不改变 checkout、分支、Tag 或 FETCH_HEAD。
 
-candidate CI 失败、缺失或指向旧 SHA 时，暂不建 Tag 或发布，继续定位并修复。远端 dev 保留无 Tag 候选；实现变化后形成新审查轮次，以最新远端 dev 的精确 lease 再推并取得新 SHA CI。同一候选的基础设施故障有界恢复，保留已通过 jobs 和历史失败证据。推送结果不确定时先读实际 OID；dispatch 结果不确定时先查对应 run，不重复触发。发布仍提交完整三引用原子集合，即使 dev 已等于候选，也保留其 refspec 和精确 lease。
+candidate CI 失败、缺失或指向旧 SHA 时，暂不建 Tag 或发布，继续定位并修复。远端 dev 保留无 Tag 候选；实现变化后形成新审查轮次，以最新远端 dev 的精确 lease 再推并取得新 SHA CI。同一候选的基础设施故障有界恢复，保留已通过 jobs 和历史失败证据（容量受限时的夜间低频节奏见下方“CI 容量受限时段退避”）。推送结果不确定时先读实际 OID；dispatch 结果不确定时先查对应 run，不重复触发。发布仍提交完整三引用原子集合，即使 dev 已等于候选，也保留其 refspec 和精确 lease。
+
+### CI 容量受限时段退避
+
+仅适用于 GitHub 托管 runner 容量受限或基础设施类失败（如 0-step `cancelled`、runner 分配排队超时、API 5xx）；真实代码或测试断言失败不进入退避，立即定位修复。
+
+- **高峰与恢复窗口**：北京时间（`Asia/Shanghai`）`22:00`–次日 `08:59` 为欧美白天高峰窗口；`09:00` 起为美国夜间谷期高频恢复窗口。
+- **切入低频**：高峰窗口内，同一候选的 `--failed` 重跑连续 2 次零新增通过作业，且失败项全为容量或基础设施异常时，切入低频模式；将 `ciBackoff`（含 `mode: "low-frequency"`、`consecutiveZeroProgress`、`nextRetryAt`、`resumeHighFreqAt`）原子写入 `.tmp/fork-sync-inspections/current.json` 与本轮 `ci/RN/` 记录。
+- **低频节奏与防重入**：低频期间仅每 `2.5` 小时（150 分钟）执行一次 `--failed` 重跑并更新 `nextRetryAt`，通过 `schedule` 定时到 `min(nextRetryAt, 次日 09:00)` 自动唤醒。未到 `nextRetryAt` 时，每小时整点巡检命中 `activeSync` 直接按 `DONT_NOTIFY` 静默跳过，不提前重跑、不叠加定时器、不重复通知。
+- **恢复高频**：到达北京时间 `09:00`，或任一次低频探测出现新通过作业（表明容量松动）时，立即清除 `ciBackoff` 恢复正常高频有界检查（12–20 分钟）与 `--failed` 重跑，直至全绿完成发布。
 
 <!-- fork-release-lifecycle:start -->
 rebase_branch=dev
