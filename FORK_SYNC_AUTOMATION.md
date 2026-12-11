@@ -44,11 +44,11 @@
 
 实现、rebase 与验证在本地 dev 上进行。双审完成前不创建 Tag 或更新远端发布引用；双审通过后普通同步先只推 dev 候选取得 CI。压缩任务沿用专用 candidate 规则。发布动作使用下列唯一完整 refset：
 
-<!-- official-atomic-refset:start -->
-branch|dev|leased-force|RELEASE_COMMIT:refs/heads/dev
-tag|official|no-force-no-lease|refs/tags/vX.Y.Z:refs/tags/vX.Y.Z
-tag|fork|no-force-no-lease|refs/tags/vX.Y.Z-ben.N:refs/tags/vX.Y.Z-ben.N
-<!-- official-atomic-refset:end -->
+| 目标 | refspec | 推送约束 |
+| --- | --- | --- |
+| 候选/发布分支 | `RELEASE_COMMIT:refs/heads/dev` | 允许 ref-scoped 精确 expected-OID 的 `--force-with-lease` |
+| 官方基线 Tag | `refs/tags/vX.Y.Z:refs/tags/vX.Y.Z` | 禁止 force、不带 lease |
+| Fork 修订 Tag | `refs/tags/vX.Y.Z-ben.N:refs/tags/vX.Y.Z-ben.N` | 禁止 force、不带 lease |
 
 普通稳定版同步的 candidate push 只用于取得最终 `RELEASE_COMMIT_RN` 的 GitHub CI：先核对双审均为 `PASS`、工作树干净、远端 dev 的 expected OID 与候选来源，再以 `--force-with-lease=refs/heads/dev:<expected>` 只推候选。它不创建 Tag。
 
@@ -73,66 +73,15 @@ candidate CI 失败、缺失或指向旧 SHA 时，暂不建 Tag 或发布，继
 - **低频节奏与防重入**：低频期间仅每 `2.5` 小时（150 分钟）执行一次 `--failed` 重跑并更新 `nextRetryAt`，通过 `schedule` 定时到 `min(nextRetryAt, 次日 09:00)` 自动唤醒。未到 `nextRetryAt` 时，每小时整点巡检命中 `activeSync` 直接按 `DONT_NOTIFY` 静默跳过，不提前重跑、不叠加定时器、不重复通知。
 - **恢复高频**：到达北京时间 `09:00`，或任一次低频探测出现新通过作业（表明容量松动）时，立即清除 `ciBackoff` 恢复正常高频有界检查（12–20 分钟）与 `--failed` 重跑，直至全绿完成发布。
 
-<!-- fork-release-lifecycle:start -->
-rebase_branch=dev
-rebase_request=full_steps_1_to_15_unless_user_explicitly_stops
-release_pointer=immutable-annotated-fork-tag-and-formal-release
-release_instant_dev=must-equal-RELEASE_COMMIT
-post_release_advanced_dev=must-not-reset
-dev_update=exact-oid-leased-force-to-RELEASE_COMMIT
-final_convergence=local-remote-dev-fork-tag-equal-RELEASE_COMMIT
-<!-- fork-release-lifecycle:end -->
+### 压缩发布与引用事务约束
 
-<!-- sync-audit-ref-policy:start -->
-ref_scope=dev-only-development-and-candidate
-legacy_refs=no-new-main-preview-sync-or-marker
-release_instant=dev-fork-tag-equal-RELEASE_COMMIT
-<!-- sync-audit-ref-policy:end -->
+压缩发布任务沿用以下专用规则：
 
-<!-- same-base-ben-preflight:start -->
-scope=strict-local-and-remote-vX.Y.Z-ben.N
-snapshot=name-raw-peeled
-pre_local_tag=freeze-local-baseline-and-remote-baseline
-pre_push=local-baseline-plus-exact-target-and-remote-baseline
-post_push=remote-baseline-or-remote-baseline-plus-exact-target
-higher_revision=fail-closed-at-every-checkpoint
-other_drift=fail-closed
-post_success=required-before-github-release
-serialization=single-publisher-required
-toctou=final-recheck-to-push-window-is-residual-risk
-<!-- same-base-ben-preflight:end -->
+- **固定输入与仅追加记录**：任务开始时固定 `OFFICIAL_COMMIT`、`INITIAL_SOURCE_HEAD`、`INITIAL_SOURCE_TREE` 与 `SQUASH_TARGET_COUNT=N`（`N>=2`），并仅追加记录内容快照 `SK`（`C1`..`C_(N-1)` 树清单）与推送尝试 `AJ`（内容快照、`C_N`、candidate push 与 CI）。末尾 `C_N` 仅修改 `FORK_CHANGES.md` 且父提交为 `C_(N-1)`。
+- **门禁顺序与重试边界**：candidate push 前先对内容快照中的 `ci.yml` blob 执行显式工作流安全审查并获 `PASS`。CI 或审查失败时，只有同 tree 重试才 amend `C_N` 的候选尝试标记，实质修复必须折回所属提交并重建全部后继（开启新 `SK`/`AJ`），任何阶段都不得追加 `C_(N+1)`。
+- **发布绑定与失败处理**：candidate push 仅用精确 expected-OID lease 更新 `dev`，并须取得同一最终 `C_N` SHA 的 `workflow_dispatch`（`ref=dev`、`lane=all`）aggregate `ci` `completed success` 及随后绑定同一 `C_N` SHA 的常规双审 `PASS`，才允许进入 Tag、promotion 和 GitHub Release。已打 Tag 后的失败会消耗该修订号并阻止发布；过程证据存放在任务记录与 Release Notes，不混入候选树。Tag 已存在而 Release 缺失时，仍须证明同一 peeled SHA 的成功 candidate CI，不得复用旧 SHA 或较早 run。
 
-<!-- local-ref-cas-transaction:start -->
-transport=git-update-ref-stdin
-transaction=start-prepare-commit
-local_update=dev-already-at-verified-candidate
-legacy_cleanup=single-transaction-exact-old-oid-after-source-verification
-atomicity=all-or-none
-<!-- local-ref-cas-transaction:end -->
-
-<!-- fork-squash-release-policy:start -->
-target_count=task-fixed-N-ge-2
-task_inputs=OFFICIAL_COMMIT,INITIAL_SOURCE_HEAD,INITIAL_SOURCE_TREE,SQUASH_TARGET_COUNT
-content_snapshot=append-only-SK-source-tree-manifests-C1-through-CN-minus-1
-push_attempt=append-only-AJ-content-snapshot-CN-candidate-push-ci
-final_commit=CN-docs-only-FORK_CHANGES-parent-CN-minus-1
-same_tree_retry=amend-CN-attempt-marker-no-N-plus-1
-material_fix=fold-into-owner-and-rebuild-all-successors-new-SK-AJ
-candidate_push=dev-exact-oid-force-with-lease
-candidate_ci=exact-workflow-dispatch-dev-lane-all-head-sha-completed-success-aggregate-ci
-workflow_security_review=pre-candidate-push-content-snapshot-ci-yml-blob-pass
-regular_reviews=post-candidate-ci-final-CN-sha-pass
-pre_release_ci=exact-dev-candidate-ci-success-same-CN-sha
-tagged_failure=immutable-tag-consumed-revision-release-blocked
-external_evidence=task-and-release-notes-not-candidate-tree
-<!-- fork-squash-release-policy:end -->
-
-压缩发布任务开始后固定 `SQUASH_TARGET_COUNT=N`（`N>=2`）。CI 或审查失败时，只有同 tree
-重试才 amend `C_N` 的候选尝试标记；实质修复必须折回所属提交并重建全部后继，任何阶段都
-不得追加 `C_(N+1)`。candidate push 仅用精确 expected-OID lease 更新 `dev`；Tag、promotion
-和 GitHub Release 只能绑定最终 `C_N`。Tag 已存在而 Release 缺失时，仍须证明同一 peeled SHA 的成功 candidate CI，不得复用旧 SHA 或较早 run。
-
-发布时 dev 使用 ref-scoped 精确 expected-OID lease，两个 Tag 不 force、不使用 lease。任何漂移、Tag 冲突、atomic 不支持或不确定结果都拒绝该次写入，先核对实际状态再恢复，禁止拆分推送。dev 已是当前 checkout 的候选，不重写到其他内容；旧分支清理若涉及多个本地 ref，使用携带各自 expected-old OID 的一个 `start/prepare/commit` update-ref transaction，任一不匹配则全部保持原状。
+发布时 dev 使用 ref-scoped 精确 expected-OID lease，两个 Tag 不 force、不使用 lease。任何漂移、Tag 冲突、atomic 不支持或不确定结果都拒绝该次写入，先核对实际状态再恢复，禁止拆分推送。dev 已是当前 checkout 的候选，不重写到其他内容；旧分支清理若涉及多个本地 ref，使用 `git update-ref --stdin` 的单次 `start/prepare/commit` 原子事务（携带各自 expected-old OID，all-or-none），任一不匹配则全部保持原状。
 
 同基线维护发布还必须枚举本地与 origin 远端完整的 `refs/tags/vX.Y.Z-ben.*` 名称空间，
 仅按与 `X.Y.Z-ben.N` 解析器等价的严格规则接受有效 revision，并将每个 Tag 冻结为名称、raw
@@ -226,23 +175,7 @@ abandoned task evidence，不得占用 `RN`，也不写入 `PRIOR_FINDINGS`。�
 最新一轮必须重新绑定完整验证和三层 diff。正文其他位置未带 `_RN` 的
 `IMPLEMENTATION_HEAD` / `RELEASE_COMMIT`，均指当前最新轮次的别名，不允许借此覆盖历史值。
 
-审查包必须同时包含以下机器契约，不得用一段总括性“双方保留”描述代替：
-
-<!-- rebase-review-package:start -->
-fixed_shas=task:OLD_OFFICIAL,NEW_OFFICIAL,PRE_REBASE_DEV,POST_REBASE_HEAD;round:IMPLEMENTATION_HEAD_RN,RELEASE_COMMIT_RN
-path_sets=OFFICIAL_CHANGED_PATHS,OLD_FORK_NET_PATHS,OLD_FORK_TOUCHED_PATHS,NET_OVERLAP_PATHS,OVERLAP_PATHS,CONTENT_CONFLICTS,NON_OVERLAP_CONFLICTS,AUTO_MERGES
-conflict_ledger=one-entry-per-content-conflict-path
-conflict_fields=path,symbols,official_change,fork_change,resolution,official_coverage,conflict_snapshots,focused_tests,residual_risk
-risk_fields=on-specific-reviewer-evidence-request-only:downstream_consumers,failure_paths,state_edges,ordering_edges,risk_domains
-full_fork_diff=FULL_FORK_DIFF:git-diff-NEW_OFFICIAL-to-RELEASE_COMMIT_RN
-rebase_resolution_diff=REBASE_RESOLUTION_DIFF:git-range-diff-OLD_OFFICIAL..PRE_REBASE_DEV-to-NEW_OFFICIAL..POST_REBASE_HEAD
-post_rebase_fix_diff=POST_REBASE_FIX_DIFF:git-diff-POST_REBASE_HEAD-to-IMPLEMENTATION_HEAD_RN
-spec_recomputation=required-independent-for-endpoint-and-touched-sets
-conflict_reconciliation=captured-stop-union-plus-conditional-shadow-replay
-review_rounds=append-only-latest-round-binds-review
-review_verdicts=PASS,FAIL
-quality_named_risks=required
-<!-- rebase-review-package:end -->
+审查包必须围绕上述 6 个固定 SHA、下述 8 个机械重算路径集合、逐冲突账本、三层 diff 及命名风险清单完整组装，不得用一段总括性“双方保留”描述代替。
 
 ### 逐冲突证据账本
 
@@ -298,20 +231,6 @@ stage snapshot，不得仅凭 `OVERLAP_PATHS` 推导，也不得为了满足子�
 固定 SHA 不可读取、snapshot 缺失、count 不是从集合计算、账本漏项，或触发 shadow replay 后
 主/影证据不一致时，正式 verdict 必须为 `SPEC_COMPLIANCE: FAIL`。
 
-<!-- mechanical-recomputation:start -->
-official_changed_paths=git-diff-name-only-no-renames-OLD_OFFICIAL-to-NEW_OFFICIAL
-old_fork_net_paths=git-diff-name-only-no-renames-OLD_OFFICIAL-to-PRE_REBASE_DEV
-old_fork_touched_paths=union-of-per-nonmerge-commit-no-renames-paths
-net_overlap_paths=OFFICIAL_CHANGED_PATHS-intersect-OLD_FORK_NET_PATHS
-overlap_paths=OFFICIAL_CHANGED_PATHS-intersect-OLD_FORK_TOUCHED_PATHS
-content_conflicts=captured-union-from-all-rebase-stops
-non_overlap_conflicts=CONTENT_CONFLICTS-minus-OVERLAP_PATHS-retained-and-explained
-auto_merges=OVERLAP_PATHS-minus-CONTENT_CONFLICTS
-counts=derived-from-recomputed-sets
-copied_constants=forbidden
-verdict=SPEC_COMPLIANCE:FAIL-on-missing-or-mismatch
-<!-- mechanical-recomputation:end -->
-
 ### 冲突 stop 与条件式 shadow replay
 
 主 rebase 开始前固定 replay 输入：Git version、原始与有效 rebase invocation、会影响
@@ -339,30 +258,12 @@ SHA 唯一证明；使用 `--rebase-merges`、merge commit、custom/external mer
 重排提交；机械集合出现不一致；reviewer 根据具体证据要求复核。普通线性、来源明确且逐 stop
 证据完整的 rebase 不重复重放。
 
-触发时，在 `mktemp -d` 的隔离临时 clone 中按 manifest 从相同固定 SHA 重放同一 commit 序列，
+触发时，先通过 `git cat-file` 核验共享源对象可读，再在 `mktemp -d` 的隔离临时 clone（保留 `PRE_REBASE_DEV`）中按 manifest 从相同固定 SHA 重放同一 commit 序列，
 显式禁用 rerere。每个 shadow stop 独立捕获路径、stage mode+blob 与 hunk，再恢复主流程记录的
 resolved index tree 并执行同一 `resolution_action`。动作序列、commit/dropped 映射、每个生成
 commit 的 tree、post-action tree、最终 tree，以及主/影 stop、路径、`hunk_id` 并集必须一致，
 否则拒绝该候选进入 review，继续修复证据或重放差异。未触发时，review package 写明未触发的逐项依据，reviewer 只核对固定 SHA、
 主流程 stop 证据和最终 scoped diff。
-
-<!-- conflict-snapshot-contract:start -->
-per_stop=rebase-step,REBASE_HEAD,resolution-action,resolved-index-tree,post-action-HEAD-tree
-per_path=path,stage1-mode-blob,stage2-mode-blob,stage3-mode-blob,combined-diff,stage0-mode-blob-or-deleted
-resolution_action=continue-created-commit,skip-empty,continue-kept-empty
-commit_mapping=REBASE_HEAD-to-replayed-commit-or-dropped-with-reason
-hunk_id=sha256-rebase-step-REBASE_HEAD-path-stage-mode-blobs-normalized-hunk
-hunk_dedupe=exact-hunk-id-only
-captured_union=all-unresolved-paths-from-all-stops
-replay_environment=pre-rebase-git-version-invocation-config-attributes-and-rerere-disabled
-replay_manifest_digest=optional-summary-not-release-gate
-shadow_trigger=ambiguous-source-or-nonlinear-history-or-custom-driver-or-rerere-or-incomplete-evidence-or-history-rewrite-or-mechanical-mismatch-or-reviewer-request
-shadow_clone=created-only-when-triggered-and-preserves-PRE_REBASE_DEV
-object_access=shared-source-objects-cat-file-verified-before-replay
-shadow_replay=conditional-isolated-temp-clone-fixed-task-shas-recorded-resolutions
-shadow_match=actions-mappings-stops-paths-hunk-ids-produced-trees-and-final-tree-must-equal-before-review
-mismatch_verdict=SPEC_COMPLIANCE:FAIL
-<!-- conflict-snapshot-contract:end -->
 
 ### 审查轮次 SHA 生命周期
 
@@ -373,20 +274,6 @@ mismatch_verdict=SPEC_COMPLIANCE:FAIL
 生产代码、测试、脚本、GUI、package 或末尾文档变化都从新 `AK` 开始，形成下一完整 `RN` 后
 重新生成三层 diff 与验证。复审包必须引用最新轮，并在 `PRIOR_FINDINGS` 只保留已经收到 verdict
 的旧轮 finding、完整 SHA 对与处置；不得把 abandoned attempt 写成 prior finding。
-
-<!-- review-round-lifecycle:start -->
-task_immutable=OLD_OFFICIAL,NEW_OFFICIAL,PRE_REBASE_DEV,POST_REBASE_HEAD
-attempt_id=A-positive-integer-before-completed-round
-attempt_state=abandoned-on-implementation-change-or-promoted-after-verification
-round_assignment=only-after-IMPLEMENTATION_HEAD-and-RELEASE_COMMIT-pair-exists
-round_id=R-positive-integer-append-only
-review_phase=INITIAL-before-first-dispatch;RE_REVIEW-after-prior-verdict
-round_outputs=IMPLEMENTATION_HEAD_RN,RELEASE_COMMIT_RN
-round_immutability=append-only-never-overwrite
-latest_binding=all-diffs-verification-review-package-use-latest-round
-prior_binding=reviewed-rounds-only-retained-in-PRIOR_FINDINGS
-implementation_change=requires-new-round-and-full-verification
-<!-- review-round-lifecycle:end -->
 
 ### 三层 diff
 
@@ -417,25 +304,14 @@ shortstat。reviewer 可自行读取固定 commit 中的文件和运行只读命
 `CODE_QUALITY` reviewer 按本轮涉及的行为选择下列风险，沿相关冲突符号检查最终消费者与错误路径；
 不适用项简述理由，不为纯文档或版本改动构造流式、缓存等检查任务。“测试通过”不能替代相关数据流审查：
 
-<!-- rebase-conflict-named-risks:start -->
-final_consumers=secondary-defaulting-and-final-projection
-nullish_values=undefined,absent,null,false,empty
-failure_paths=abort,retry-exhausted,one-shot,timeout,body-ceiling,resource-release
-stream_ordering=sparse,out-of-order,duplicate,terminal,flush,dispose
-rebuild_parity=initial-build-versus-rebuild
-round_trip=schema,load,POST,PATCH,GET,DTO,persistence,runtime-consumer
-capability_reachability=official-and-fork-capabilities-remain-reachable
-minimal_official_diff=required-per-file-necessity-and-no-unrelated-change
-<!-- rebase-conflict-named-risks:end -->
-
-- 检查中间状态正确但最终 catalog、DTO、序列化或 UI 投影被二次默认化覆盖的情况。
-- 分别验证 `undefined`、字段 absent、`null`、`false`、空字符串/数组/对象，不能把它们视为同值。
-- 覆盖 abort、retry exhausted、one-shot 恢复、timeout、body ceiling 与所有资源释放/取消路径。
-- 对流式代码覆盖稀疏、乱序、重复事件，以及 terminal、flush、dispose 前后的 pending 状态。
-- 对缓存、catalog、runtime snapshot 检查首次 build 与 rebuild/refresh 是否一致。
-- 对配置字段检查 schema → load → POST/PATCH → GET DTO → persistence → runtime consumer 往返。
-- 从公开入口证明官方新增能力和 Fork 保留能力都仍可达，不接受“代码还在”作为可达性证明。
-- 按文件列出相对官方的修改必要性；存在更窄扩展点、无关格式化或无关重构时必须提出 finding。
+- **最终消费者（`final_consumers`）**：检查中间状态正确但最终 catalog、DTO、序列化或 UI 投影被二次默认化覆盖的情况。
+- **空值与缺省边界（`nullish_values`）**：分别验证 `undefined`、字段 absent、`null`、`false`、空字符串/数组/对象，不能把它们视为同值。
+- **失败与资源路径（`failure_paths`）**：覆盖 abort、retry exhausted、one-shot 恢复、timeout、body ceiling 与所有资源释放/取消路径。
+- **流式顺序与生命周期（`stream_ordering`）**：对流式代码覆盖稀疏、乱序、重复事件，以及 terminal、flush、dispose 前后的 pending 状态。
+- **首建与重建一致（`rebuild_parity`）**：对缓存、catalog、runtime snapshot 检查首次 build 与 rebuild/refresh 是否一致。
+- **配置往返（`round_trip`）**：对配置字段检查 schema → load → POST/PATCH → GET DTO → persistence → runtime consumer 往返。
+- **能力可达性（`capability_reachability`）**：从公开入口证明官方新增能力和 Fork 保留能力都仍可达，不接受“代码还在”作为可达性证明。
+- **相对官方最小修改面（`minimal_official_diff`）**：按文件列出相对官方的修改必要性；存在更窄扩展点、无关格式化或无关重构时必须提出 finding。
 
 ### 高风险升级与 hook 边界
 
@@ -446,17 +322,6 @@ explorer 可以用于补充数据流、最终消费者和错误路径证据，�
 `SPEC_COMPLIANCE` 或 `CODE_QUALITY` 明确指出某个跨边界 path、symbol 或消费者链 edge 仍无法收敛，
 或者主线程已有同样具体的不确定性，才增加一个独立 `CODE_QUALITY` reviewer。该 reviewer 只审列出的
 未收敛链路；不得用泛化第三审重复整份 diff。
-
-<!-- rebase-review-escalation:start -->
-default_reviewers=SPEC_COMPLIANCE,CODE_QUALITY
-review_priority=paths-hunks-and-symbols-cover-sensitive-and-shared-boundaries
-explorer=optional-evidence-only-not-release-gate
-annex=on-specific-reviewer-evidence-request-only
-narrow_review_trigger=dual-reviewer-unresolved-specific-cross-boundary-path-symbol-or-edge-or-owner-specific-uncertainty
-narrow_review_mode=CODE_QUALITY
-narrow_review_scope=exact-unresolved-paths-symbols-and-edges-only
-generic_reviewer_expansion=forbidden
-<!-- rebase-review-escalation:end -->
 
 不自动安装或恢复用户已删除的 `pre-push` hook。若本地安装了 `pre-push` hook，它执行的检查可以作为真实验证证据，
 没有 hook 时按“验证选择与结果复用”显式验证；已执行且输入未变的检查不单独重复。
