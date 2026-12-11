@@ -9,26 +9,7 @@
 - rebase 冲突审查必须执行该文档规定的逐冲突证据账本、固定 SHA 独立机械重算、三层 diff、命名风险清单与默认双审；只给汇总计数、总括性解决说明或测试通过结论均不够。explorer 仅作可选取证，不因敏感路径、冲突数量或 hunk 数量自动成为发布门禁；只有 reviewer 或主线程指出未收敛的具体跨边界 path、symbol 或 edge 时，才补一个窄范围质量审查。
 - 验证选择、结果复用与有界审查按该文档执行：发布测试以同一候选 SHA 的官方 CI 为准；CI 报错后只跑报错项及直接相关回归，不再自动运行本地整体测试或 prepush。保留必要静态检查和构建，未受影响且已通过的检查不因补文档或审查附件重跑。全量 Fork diff 用于能力核对，深审聚焦本轮冲突、交叠变化、修复及受影响链路。不自动恢复已删除的 push hook。
 - 发布使用一次 `git push --atomic` 包含 dev、Fork Tag 和官方 Tag；dev 使用精确 expected-OID lease，两个 Tag 不 force。不再创建或更新 main、sync 或 upstream-release 发布指针。既有引用按同步政策迁移，未知引用保持原状。
-
-<!-- fork-squash-release-policy:start -->
-target_count=task-fixed-N-ge-2
-task_inputs=OFFICIAL_COMMIT,INITIAL_SOURCE_HEAD,INITIAL_SOURCE_TREE,SQUASH_TARGET_COUNT
-content_snapshot=append-only-SK-source-tree-manifests-C1-through-CN-minus-1
-push_attempt=append-only-AJ-content-snapshot-CN-candidate-push-ci
-final_commit=CN-docs-only-FORK_CHANGES-parent-CN-minus-1
-same_tree_retry=amend-CN-attempt-marker-no-N-plus-1
-material_fix=fold-into-owner-and-rebuild-all-successors-new-SK-AJ
-candidate_push=dev-exact-oid-force-with-lease
-candidate_ci=exact-workflow-dispatch-dev-lane-all-head-sha-completed-success-aggregate-ci
-workflow_security_review=pre-candidate-push-content-snapshot-ci-yml-blob-pass
-regular_reviews=post-candidate-ci-final-CN-sha-pass
-pre_release_ci=exact-dev-candidate-ci-success-same-CN-sha
-tagged_failure=immutable-tag-consumed-revision-release-blocked
-external_evidence=task-and-release-notes-not-candidate-tree
-<!-- fork-squash-release-policy:end -->
-
 - 执行 candidate CI 前，读取 [FORK_SYNC_AUTOMATION.md](FORK_SYNC_AUTOMATION.md) 的候选触发、验收与失败处理规则。
-
 - 压缩任务开始时固定 `SQUASH_TARGET_COUNT=N`（`N>=2`）；CI 或审查未通过时只 amend `C_N` 或把修复折回所属提交并重建后继，禁止追加 `C_(N+1)`。只有同一 `C_N` SHA 的 dev candidate CI 与常规双审全部通过，才允许创建或补齐 GitHub Release。
 
 ## 测试文件与官方布局
