@@ -626,14 +626,18 @@ export type NestedExecPassthroughRepair = Readonly<{
 }>;
 
 export function createNestedExecPassthroughRepair(args: {
+  rawBody: unknown;
+  replayPrefixLength: number;
   execWasLowered: boolean;
-  currentTurnExecDeclaration: CurrentTurnExecDeclaration | undefined;
   clientDeclaredWireToolNames: ReadonlySet<string>;
   translatorBudget: TranslatorBudget;
 }): NestedExecPassthroughRepair {
+  const currentTurnExecDeclaration = findUniqueCurrentTurnExecDeclaration(
+    currentTurnWireToolCatalogBody(args.rawBody, args.replayPrefixLength),
+  );
   const plan = buildNestedExecRepairPlan({
-    execWasLowered: args.execWasLowered && args.currentTurnExecDeclaration?.kind === "custom",
-    execIsDeclaredOnWire: args.currentTurnExecDeclaration?.kind === "function"
+    execWasLowered: args.execWasLowered && currentTurnExecDeclaration?.kind === "custom",
+    execIsDeclaredOnWire: currentTurnExecDeclaration?.kind === "function"
       && args.clientDeclaredWireToolNames.has("exec"),
     directlyDeclaredWireNames: args.clientDeclaredWireToolNames,
   });
