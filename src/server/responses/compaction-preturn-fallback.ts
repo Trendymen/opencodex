@@ -23,6 +23,7 @@ import { parseSyntheticRowId } from "../fast-row";
 import type { RequestLogContext } from "../request-log";
 import type { HandleResponsesOptions } from "./core-options";
 import { carryResponseToolOwnership } from "./response-tool-ownership";
+import { carryCodexPassthroughResponse } from "../../fork/codex-passthrough-turn";
 
 type Options = HandleResponsesOptions & { translatorBudget: TranslatorBudget };
 type Dispatch = (req: Request, config: OcxConfig, log: RequestLogContext, options: Options) => Promise<Response>;
@@ -413,5 +414,6 @@ export async function runWithPreTurnCompaction429Fallback(
   carryReplayRefusal(response, next);
   carryProxyError(response, next);
   carryCodexAccountCooldownResponse(response, next);
+  carryCodexPassthroughResponse(response, next);
   return next;
 }
