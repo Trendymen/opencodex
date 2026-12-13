@@ -95,6 +95,7 @@ function preserveCanonicalRequestState(
     _cursorClientThreadId: previous._cursorClientThreadId,
     _cursorConversationId: previous._cursorConversationId,
     _reasoningReplayScope: previous._reasoningReplayScope,
+    _admissionPrincipalId: previous._admissionPrincipalId,
     _promptCacheKeyIsSharedCohort: previous._promptCacheKeyIsSharedCohort,
     _nativeReasoningRetention: previous._nativeReasoningRetention,
     _cursorIsolateConversation: previous._cursorIsolateConversation,
