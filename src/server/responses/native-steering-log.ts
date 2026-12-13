@@ -53,7 +53,7 @@ export function createNativeSteeringLogObserver(
     const terminal = ["response.completed", "response.done", "response.failed", "response.incomplete"].includes(event.type ?? "");
     if (terminal && typeof event.response?.id === "string") {
       const rememberable = (event.type === "response.completed" || event.type === "response.incomplete")
-        ? event.response.status !== "failed"
+        ? event.response.status !== "failed" && event.response.status !== "cancelled"
         : event.type === "response.done" && (event.response.status === "completed" || event.response.status === "incomplete");
       if (rememberable) rememberConfigurationUpdateEffortForLog(logCtx, event.response.id);
       const usage = usageFromResponsesPayload(event.response.usage);
