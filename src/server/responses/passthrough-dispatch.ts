@@ -476,7 +476,7 @@ export async function preparePassthroughExchange(
     refreshUndeclaredToolGuard(request);
     const { plan: nestedExecRepairPlan, coordinator: nestedExecRepairCoordinator, inspection: nestedExecInspection } =
       createNestedExecPassthroughRepair({
-        rawBody: parsed._rawBody, replayPrefixLength: replayedInputPrefixLength,
+        clientToolAuthorizationBody,
         execWasLowered: codexPermissions?.repairResponseToolCalls !== false && request.convertedRoutedCustomToolNames?.has("exec") === true,
         clientDeclaredWireToolNames, translatorBudget,
       });
