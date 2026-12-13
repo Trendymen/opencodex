@@ -187,7 +187,7 @@ import {
 } from "./configuration-update-effort";
 import { guardPassthroughCompletion, isResetReplacementStream, parseOutboundRequestBody, selectPassthroughResetResponse } from "./passthrough-completion";
 import { maybeRecoverNativeEncryptedAgentTask } from "../../fork/passthrough-agent-task-recovery";
-import { createNestedExecAdapterEventRepair, createNestedExecPassthroughRepair, } from "../responses-nested-exec-call-repair";
+import { createNestedExecPassthroughRepair } from "../responses-nested-exec-call-repair";
 import { createInboundResponsesDebugObserver } from "../../fork/inbound-response-debug";
 import { isDebugEnabled } from "../../lib/debug-settings";
 import { decideCodexLocalError, codexLocalGatewayResponse, markCodexLocalFailure } from "../../fork/codex-passthrough-local-errors";
@@ -475,22 +475,12 @@ export async function preparePassthroughExchange(
       );
     };
     refreshUndeclaredToolGuard(request);
-    const { currentTurnExecDeclaration } = createNestedExecAdapterEventRepair({
-      rawBody: parsed._rawBody,
-      replayPrefixLength: replayedInputPrefixLength,
-      isPassthrough: true,
-      translatorBudget,
-    });
-    const {
-      plan: nestedExecRepairPlan,
-      coordinator: nestedExecRepairCoordinator,
-      inspection: nestedExecInspection,
-    } = createNestedExecPassthroughRepair({
-      execWasLowered: codexPermissions?.repairResponseToolCalls !== false && request.convertedRoutedCustomToolNames?.has("exec") === true,
-      currentTurnExecDeclaration,
-      clientDeclaredWireToolNames,
-      translatorBudget,
-    });
+    const { plan: nestedExecRepairPlan, coordinator: nestedExecRepairCoordinator, inspection: nestedExecInspection } =
+      createNestedExecPassthroughRepair({
+        rawBody: parsed._rawBody, replayPrefixLength: replayedInputPrefixLength,
+        execWasLowered: codexPermissions?.repairResponseToolCalls !== false && request.convertedRoutedCustomToolNames?.has("exec") === true,
+        clientDeclaredWireToolNames, translatorBudget,
+      });
     // A refused turn must not seed `previous_response_id` replay. The inspection branch reads the
     // untouched upstream stream, so it can still observe a `response.completed` the client never
     // received; checking the payload itself rather than a flag shared with the client relay keeps
@@ -508,9 +498,7 @@ export async function preparePassthroughExchange(
     let inspectedCompletionSeen = false;
     let firstTerminalAllowsRecall = false;
     const inspectedTerminalStatus = createTerminalStatusTracker(codexPermissions?.synthesizeTerminalFailure === false);
-    const inboundDebugObserver = isDebugEnabled()
-      ? createInboundResponsesDebugObserver({ stage: "upstream-inbound" })
-      : undefined;
+    const inboundDebugObserver = isDebugEnabled() ? createInboundResponsesDebugObserver({ stage: "upstream-inbound" }) : undefined;
     const passiveQuotaObserved = hasPassiveAccountQuota(route.providerName)
       && route.provider.authMode === "oauth";
     const noteInspectedPayload = (payload: unknown) => {
@@ -548,10 +536,7 @@ export async function preparePassthroughExchange(
       if (undeclaredToolGuardActive && !inspectionSawUndeclaredTool) {
         const nestedDecision = nestedExecInspection?.notePayload(payload);
         if (nestedDecision?.action === "defer") return;
-        if (nestedDecision?.action === "reject") {
-          inspectionSawUndeclaredTool = true;
-          return;
-        }
+        if (nestedDecision?.action === "reject") { inspectionSawUndeclaredTool = true; return; }
         if (undeclaredToolCallName(
           restoreAuthorizedBareNamespaceToolCalls(
             restoreMuseToolNames(nestedDecision?.value ?? payload, responseEffects.routedMuseToolNameAliases).value,
@@ -582,10 +567,7 @@ export async function preparePassthroughExchange(
       if (isEventStream && inspectedTerminal !== "completed" && plaintextClientTerminal !== "completed") return;
       if (inspectedCompletionSeen) return;
       const nestedDecision = nestedExecInspection?.prepareResponseForCache(response);
-      if (nestedDecision?.action === "reject") {
-        inspectionSawUndeclaredTool = true;
-        return;
-      }
+      if (nestedDecision?.action === "reject") { inspectionSawUndeclaredTool = true; return; }
       const inspectedResponse = (nestedDecision?.value ?? response) as typeof response;
       const restored = codexPermissions?.repairResponseToolCalls === false ? inspectedResponse : restoreRoutedCustomCalls(
         restoreAuthorizedBareNamespaceToolCalls(
@@ -649,11 +631,8 @@ export async function preparePassthroughExchange(
           }
         }
       };
-      if (nestedExecRepairCoordinator) {
-        nestedExecRepairCoordinator.stageCacheCandidate(normalizedReplayResponse, publishAcceptedResponse);
-      } else {
-        publishAcceptedResponse(normalizedReplayResponse);
-      }
+      if (nestedExecRepairCoordinator) nestedExecRepairCoordinator.stageCacheCandidate(normalizedReplayResponse, publishAcceptedResponse);
+      else publishAcceptedResponse(normalizedReplayResponse);
     };
     const recordPassthroughReasoning = (outbound: typeof request): void => {
       bindConfigurationUpdateEffortScope(logCtx, buildPassthroughConfigurationUpdateEffortScope({
