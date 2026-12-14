@@ -11,7 +11,8 @@ import {
 
 /**
  * Project translated content-channel reasoning into an expandable summary.
- * Native Responses passthrough keeps the upstream content channel unchanged.
+ * Native Responses passthrough keeps the upstream content channel unchanged
+ * unless explicitly opted in.
  *
  * Streaming display projection: the first part keeps the established shape
  * (bold title + first sentence emitted as one summary delta, closed by the
@@ -52,20 +53,21 @@ function reasoningTextOf(item: Record<string, unknown>): string {
     .join("");
 }
 
+function hasNonEmptySummary(item: Record<string, unknown>): boolean {
+  return Array.isArray(item.summary) && item.summary.length > 0;
+}
+
 /** Add a summary channel to a content-channel reasoning item without dropping its raw data. */
 function reasoningItemToSummaryShape(
   item: Record<string, unknown>,
   projectSummary: (text: string) => string = text => text,
 ): Record<string, unknown> {
-  if (item.type !== "reasoning") return item;
+  if (item.type !== "reasoning" || hasNonEmptySummary(item)) return item;
   const text = reasoningTextOf(item);
   // Items that already use the summary channel (or carry no content text at
   // all) are left untouched: rewriting them could clear a valid summary.
   if (text.length === 0) return item;
-  const existing = Array.isArray(item.summary) && item.summary.length > 0
-    ? item.summary
-    : [{ type: "summary_text", text: projectSummary(text) }];
-  return { ...item, summary: existing };
+  return { ...item, summary: [{ type: "summary_text", text: projectSummary(text) }] };
 }
 
 /**
@@ -230,7 +232,7 @@ function sliceCodePoints(text: string, count: number): string {
 
 /** Terminal reasoning item: keep raw content, project the emitted parts into summary[]. */
 function withPartsSummary(item: Record<string, unknown>, parts: string[]): Record<string, unknown> {
-  if (!parts.length) return item;
+  if (!parts.length || hasNonEmptySummary(item)) return item;
   return { ...item, summary: parts.map(text => ({ type: "summary_text", text })) };
 }
 
@@ -256,16 +258,25 @@ function rewriteTerminalItems(payload: Record<string, unknown>, parts: string[])
   let changed = false;
   const next: Record<string, unknown> = { ...payload };
   if (isPlainObject(next.item) && next.item.type === "reasoning") {
-    next.item = withPartsSummary(next.item, parts);
-    changed = true;
+    const nextItem = withPartsSummary(next.item, parts);
+    if (nextItem !== next.item) {
+      next.item = nextItem;
+      changed = true;
+    }
   }
   const response = isPlainObject(next.response) ? { ...next.response } : null;
   if (response && Array.isArray(response.output)) {
-    response.output = response.output.map((item: unknown) =>
-      isPlainObject(item) && item.type === "reasoning" ? withPartsSummary(item, parts) : item,
-    );
-    next.response = response;
-    changed = true;
+    let outputChanged = false;
+    response.output = response.output.map((item: unknown) => {
+      if (!isPlainObject(item) || item.type !== "reasoning") return item;
+      const nextItem = withPartsSummary(item, parts);
+      if (nextItem !== item) outputChanged = true;
+      return nextItem;
+    });
+    if (outputChanged) {
+      next.response = response;
+      changed = true;
+    }
   }
   return changed ? next : null;
 }
@@ -282,6 +293,7 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
 }): SseBlockRewrite {
   const pending = new Map<string, PendingReasoning>();
   const closed = new Map<string, ClosedReasoning>();
+  const nativeSummaryItems = new Set<string>();
   let ownedTranslatorBudget: TranslatorBudget | undefined;
 
   const stateOf = (itemId: string): PendingReasoning => {
@@ -325,6 +337,15 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
   const disposeOwnedTranslatorBudget = (): void => {
     ownedTranslatorBudget?.dispose();
     ownedTranslatorBudget = undefined;
+  };
+
+  const markNativeSummaryItem = (itemId: string): void => {
+    nativeSummaryItems.add(itemId);
+    const state = pending.get(itemId);
+    if (state) {
+      releasePendingState(itemId, state);
+      if (pending.size === 0) disposeOwnedTranslatorBudget();
+    }
   };
 
   const rememberSequenceNumber = (state: PendingReasoning, sequenceNumber: number): boolean => {
@@ -497,35 +518,61 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
     }
     if (!isPlainObject(payload)) return [block];
 
-    if (payload.type === "response.reasoning_text.delta" && typeof payload.item_id === "string" && typeof payload.delta === "string") {
-      if (closed.has(payload.item_id)) return [];
-      const state = stateOf(payload.item_id);
-      const sequenceNumber = payload.sequence_number;
-      if (typeof sequenceNumber === "number" && Number.isInteger(sequenceNumber)) {
-        if (!rememberSequenceNumber(state, sequenceNumber)) return [];
+    if (
+      payload.type === "response.reasoning_summary_part.added"
+      || payload.type === "response.reasoning_summary_text.delta"
+      || payload.type === "response.reasoning_summary_text.done"
+      || payload.type === "response.reasoning_summary_part.done"
+    ) {
+      if (typeof payload.item_id === "string") markNativeSummaryItem(payload.item_id);
+      return [block];
+    }
+
+    if (payload.type === "response.output_item.added") {
+      if (
+        isPlainObject(payload.item)
+        && payload.item.type === "reasoning"
+        && typeof payload.item.id === "string"
+        && hasNonEmptySummary(payload.item)
+      ) {
+        markNativeSummaryItem(payload.item.id);
+        return [block];
       }
-      state.lastBlock = block;
-      state.lastEvent = payload;
-      state.buffer += payload.delta;
-      if (!state.parts.length) {
-        if (!titleReady(state.buffer)) return [];
-        return emitPartZero(block, payload, state, state.buffer);
+    }
+
+    if (payload.type === "response.reasoning_text.delta" && typeof payload.item_id === "string") {
+      if (nativeSummaryItems.has(payload.item_id)) return [block];
+      if (typeof payload.delta === "string") {
+        if (closed.has(payload.item_id)) return [];
+        const state = stateOf(payload.item_id);
+        const sequenceNumber = payload.sequence_number;
+        if (typeof sequenceNumber === "number" && Number.isInteger(sequenceNumber)) {
+          if (!rememberSequenceNumber(state, sequenceNumber)) return [];
+        }
+        state.lastBlock = block;
+        state.lastEvent = payload;
+        state.buffer += payload.delta;
+        if (!state.parts.length) {
+          if (!titleReady(state.buffer)) return [];
+          return emitPartZero(block, payload, state, state.buffer);
+        }
+        const sentenceCount = countSentences(state.buffer);
+        const codePoints = Array.from(state.buffer).length;
+        if (sentenceCount < SUMMARY_PART_SENTENCE_LIMIT && codePoints < SUMMARY_PART_CODEPOINT_LIMIT) return [];
+        const cut = sentenceCount >= SUMMARY_PART_SENTENCE_LIMIT ? cutAtSentenceBoundary(state.buffer) : null;
+        const sentenceBoundary = cut === null ? Number.POSITIVE_INFINITY : Array.from(cut).length;
+        const splitAt = Math.min(sentenceBoundary, SUMMARY_PART_CODEPOINT_LIMIT);
+        const emittedText = Array.from(state.buffer).slice(0, splitAt).join("");
+        state.buffer = sliceCodePoints(state.buffer, splitAt);
+        return [
+          ...closePartZero(block, payload, state),
+          ...emitPart(block, payload, state, emittedText),
+        ];
       }
-      const sentenceCount = countSentences(state.buffer);
-      const codePoints = Array.from(state.buffer).length;
-      if (sentenceCount < SUMMARY_PART_SENTENCE_LIMIT && codePoints < SUMMARY_PART_CODEPOINT_LIMIT) return [];
-      const cut = sentenceCount >= SUMMARY_PART_SENTENCE_LIMIT ? cutAtSentenceBoundary(state.buffer) : null;
-      const sentenceBoundary = cut === null ? Number.POSITIVE_INFINITY : Array.from(cut).length;
-      const splitAt = Math.min(sentenceBoundary, SUMMARY_PART_CODEPOINT_LIMIT);
-      const emittedText = Array.from(state.buffer).slice(0, splitAt).join("");
-      state.buffer = sliceCodePoints(state.buffer, splitAt);
-      return [
-        ...closePartZero(block, payload, state),
-        ...emitPart(block, payload, state, emittedText),
-      ];
     }
 
     if (payload.type === "response.reasoning_text.done" && typeof payload.item_id === "string") {
+      if (nativeSummaryItems.has(payload.item_id)) return [block];
       const state = pending.get(payload.item_id);
       const prior = closed.get(payload.item_id);
       if (!state && prior) return [];
@@ -541,6 +588,7 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
       if (typeof payload.item_id === "string"
         && isPlainObject(payload.part)
         && payload.part.type === "reasoning_text") {
+        if (nativeSummaryItems.has(payload.item_id)) return [block];
         if (closed.has(payload.item_id)) return [];
         const existing = pending.get(payload.item_id);
         if (existing?.partZeroAdded) return [];
@@ -554,6 +602,9 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
     }
 
     if (payload.type === "response.content_part.done") {
+      if (typeof payload.item_id === "string" && nativeSummaryItems.has(payload.item_id)) {
+        return [block];
+      }
       const state = typeof payload.item_id === "string" ? pending.get(payload.item_id) : undefined;
       const prior = typeof payload.item_id === "string" ? closed.get(payload.item_id) : undefined;
       if (!state && prior) return [];
@@ -583,9 +634,17 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
               ? [[item.id, item] as const]
               : []))
         : new Map<string, Record<string, unknown>>();
-      for (const [itemId, state] of pending) {
-        const anchor = state.lastEvent ?? { item_id: itemId, output_index: 0 };
+      for (const [itemId, state] of [...pending.entries()]) {
+        if (nativeSummaryItems.has(itemId)) {
+          releasePendingState(itemId, state);
+          continue;
+        }
         const terminalItem = terminalItems.get(itemId);
+        if (terminalItem && hasNonEmptySummary(terminalItem) && !state.partZeroAdded) {
+          markNativeSummaryItem(itemId);
+          continue;
+        }
+        const anchor = state.lastEvent ?? { item_id: itemId, output_index: 0 };
         const terminalRaw = terminalItem ? reasoningTextOf(terminalItem) : "";
         output.push(...closeForTerminal(block, anchor, state, terminalRaw || state.buffer));
         closed.set(itemId, {
@@ -599,11 +658,19 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
       if (terminalResponse && Array.isArray(terminalResponse.output)) {
         let changed = false;
         const rewrittenItems = terminalResponse.output.map(item => {
-          if (!isPlainObject(item) || item.type !== "reasoning" || typeof item.id !== "string") return item;
+          if (!isPlainObject(item) || item.type !== "reasoning") return item;
+          if (typeof item.id !== "string") {
+            const nextItem = reasoningItemToSummaryShape(item, projectRawReasoningSummary);
+            if (nextItem !== item) changed = true;
+            return nextItem;
+          }
+          if (nativeSummaryItems.has(item.id) || hasNonEmptySummary(item)) return item;
           const prior = closed.get(item.id);
-          if (!prior) return item;
-          changed = true;
-          return withPartsSummary(item, prior.parts);
+          const nextItem = prior
+            ? withPartsSummary(item, prior.parts)
+            : reasoningItemToSummaryShape(item, projectRawReasoningSummary);
+          if (nextItem !== item) changed = true;
+          return nextItem;
         });
         if (changed) {
           terminalPayload = {
@@ -612,9 +679,7 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
           };
         }
       }
-      const rewritten = rewritePayload(terminalPayload, projectRawReasoningSummary);
-      const finalPayload = rewritten ?? terminalPayload;
-      output.push(finalPayload === payload ? block : replaceSummarySsePayload(block, finalPayload));
+      output.push(terminalPayload === payload ? block : replaceSummarySsePayload(block, terminalPayload));
       return output;
     }
 
@@ -624,17 +689,36 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
         const output: string[] = [];
         let changed = false;
         const rewrittenItems = response.output.map(item => {
-          if (!isPlainObject(item) || item.type !== "reasoning" || typeof item.id !== "string") return item;
+          if (!isPlainObject(item) || item.type !== "reasoning") return item;
+          if (typeof item.id !== "string") {
+            const nextItem = reasoningItemToSummaryShape(item, projectRawReasoningSummary);
+            if (nextItem !== item) changed = true;
+            return nextItem;
+          }
+          if (nativeSummaryItems.has(item.id)) {
+            const pendingState = pending.get(item.id);
+            if (pendingState) releasePendingState(item.id, pendingState);
+            return item;
+          }
           const state = pending.get(item.id);
           const prior = closed.get(item.id);
-          if (!state) {
-            if (prior) {
-              changed = true;
-              return withPartsSummary(item, prior.parts);
+          if (hasNonEmptySummary(item)) {
+            if (!state || !state.partZeroAdded) {
+              markNativeSummaryItem(item.id);
+              return item;
             }
-            const rewritten = reasoningItemToSummaryShape(item, projectRawReasoningSummary);
-            if (rewritten !== item) changed = true;
-            return rewritten;
+            const anchor = state.lastEvent ?? { item_id: item.id, output_index: 0 };
+            output.push(...closeForTerminal(block, anchor, state, reasoningTextOf(item) || state.buffer));
+            releasePendingState(item.id, state);
+            closed.set(item.id, { parts: [...state.parts] });
+            return item;
+          }
+          if (!state) {
+            const nextItem = prior
+              ? withPartsSummary(item, prior.parts)
+              : reasoningItemToSummaryShape(item, projectRawReasoningSummary);
+            if (nextItem !== item) changed = true;
+            return nextItem;
           }
           const anchor = state.lastEvent ?? { item_id: item.id, output_index: 0 };
           output.push(...closeForTerminal(block, anchor, state, reasoningTextOf(item) || state.buffer));
@@ -642,10 +726,15 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
           closed.set(item.id, {
             parts: [...state.parts],
           });
-          changed = true;
-          return withPartsSummary(item, state.parts);
+          const nextItem = withPartsSummary(item, state.parts);
+          if (nextItem !== item) changed = true;
+          return nextItem;
         });
-        for (const [itemId, state] of pending) {
+        for (const [itemId, state] of [...pending.entries()]) {
+          if (nativeSummaryItems.has(itemId)) {
+            releasePendingState(itemId, state);
+            continue;
+          }
           const anchor = state.lastEvent ?? { item_id: itemId, output_index: 0 };
           output.push(...closeForTerminal(block, anchor, state, state.buffer));
           closed.set(itemId, {
@@ -654,7 +743,7 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
         }
         releaseAllPendingStates();
         disposeOwnedTranslatorBudget();
-        if (changed || output.length > 0) {
+        if (changed) {
           const completedPayload = {
             ...payload,
             response: { ...response, output: rewrittenItems },
@@ -662,10 +751,19 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
           output.push(replaceSummarySsePayload(block, completedPayload));
           return output;
         }
+        if (output.length > 0) {
+          output.push(block);
+          return output;
+        }
+        return [block];
       }
       if (pending.size > 0) {
         const output: string[] = [];
-        for (const [itemId, state] of pending) {
+        for (const [itemId, state] of [...pending.entries()]) {
+          if (nativeSummaryItems.has(itemId)) {
+            releasePendingState(itemId, state);
+            continue;
+          }
           const anchor = state.lastEvent ?? { item_id: itemId, output_index: 0 };
           output.push(...closeForTerminal(block, anchor, state, state.buffer));
           closed.set(itemId, {
@@ -678,27 +776,43 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
         return output;
       }
       disposeOwnedTranslatorBudget();
+      return [block];
     }
 
     if (payload.type === "response.output_item.done") {
-      let stateId: string | null = null;
-      if (isPlainObject(payload.item) && typeof payload.item.id === "string") stateId = payload.item.id;
-      const state = stateId !== null ? pending.get(stateId) : undefined;
-      if (state && stateId !== null) {
-        const output: string[] = [];
-        const anchor = state.lastEvent ?? { item_id: stateId, output_index: 0 };
-        const terminalRaw = payload.type === "response.output_item.done" && isPlainObject(payload.item)
-          ? reasoningTextOf(payload.item)
-          : state.buffer;
-        output.push(...closeForTerminal(block, anchor, state, terminalRaw || state.buffer));
-        const rewritten = rewriteTerminalItems(payload, state.parts);
-        releasePendingState(stateId, state);
-        if (pending.size === 0) disposeOwnedTranslatorBudget();
-        closed.set(stateId, {
-          parts: [...state.parts],
-        });
-        output.push(replaceSummarySsePayload(block, rewritten ?? payload));
-        return output;
+      if (isPlainObject(payload.item) && payload.item.type === "reasoning" && typeof payload.item.id === "string") {
+        const stateId = payload.item.id;
+        if (nativeSummaryItems.has(stateId)) return [block];
+        const state = pending.get(stateId);
+        if (hasNonEmptySummary(payload.item)) {
+          if (!state || !state.partZeroAdded) {
+            markNativeSummaryItem(stateId);
+            return [block];
+          }
+          const output: string[] = [];
+          const anchor = state.lastEvent ?? { item_id: stateId, output_index: 0 };
+          const terminalRaw = reasoningTextOf(payload.item);
+          output.push(...closeForTerminal(block, anchor, state, terminalRaw || state.buffer));
+          releasePendingState(stateId, state);
+          if (pending.size === 0) disposeOwnedTranslatorBudget();
+          closed.set(stateId, { parts: [...state.parts] });
+          output.push(block);
+          return output;
+        }
+        if (state) {
+          const output: string[] = [];
+          const anchor = state.lastEvent ?? { item_id: stateId, output_index: 0 };
+          const terminalRaw = reasoningTextOf(payload.item);
+          output.push(...closeForTerminal(block, anchor, state, terminalRaw || state.buffer));
+          const rewritten = rewriteTerminalItems(payload, state.parts);
+          releasePendingState(stateId, state);
+          if (pending.size === 0) disposeOwnedTranslatorBudget();
+          closed.set(stateId, {
+            parts: [...state.parts],
+          });
+          output.push(rewritten === null ? block : replaceSummarySsePayload(block, rewritten));
+          return output;
+        }
       }
     }
 
@@ -708,7 +822,8 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
 
   rewrite.flush = () => {
     const output: string[] = [];
-    for (const state of pending.values()) {
+    for (const [itemId, state] of pending) {
+      if (nativeSummaryItems.has(itemId)) continue;
       if (state.lastBlock && state.lastEvent && (state.parts.length > 0 || state.buffer.length > 0)) {
         output.push(...flushItem(state.lastBlock, state.lastEvent, state, state.buffer));
       } else if (state.lastBlock && state.lastEvent) {
@@ -718,12 +833,14 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
     releaseAllPendingStates();
     disposeOwnedTranslatorBudget();
     closed.clear();
+    nativeSummaryItems.clear();
     return output;
   };
   rewrite.dispose = () => {
     releaseAllPendingStates();
     disposeOwnedTranslatorBudget();
     closed.clear();
+    nativeSummaryItems.clear();
   };
   return rewrite;
 }
