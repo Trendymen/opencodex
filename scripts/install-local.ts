@@ -37,6 +37,13 @@ import {
   verifyInstallTree,
 } from "../src/update/transactional-install.mjs";
 import { createVoltaRegistrationSync } from "./install-local-volta";
+import {
+  GUI_SIDEBAR_VERSION_PATCH,
+  assertGuiSidebarVersion,
+  patchBuiltGuiSidebarVersion,
+} from "./install-local-gui-patch";
+
+export { assertGuiSidebarVersion, patchBuiltGuiSidebarVersion };
 
 const root = dirname(fileURLToPath(new URL("../package.json", import.meta.url)));
 const GUI_FONT_STACK = '--font-ui:"OpenAI Sans", "Noto Sans SC", "Microsoft YaHei UI"';
@@ -1466,6 +1473,7 @@ export function computeGuiInputFingerprint(packageRoot = root): string {
   hash.update(`build:gui:${buildGuiScript}\0`);
   hash.update(`font:${GUI_FONT_STACK}\0`);
   hash.update(`logs-scroll:${GUI_LOGS_SCROLL_RULE}\0`);
+  hash.update(`sidebar-version:${GUI_SIDEBAR_VERSION_PATCH}\0`);
 
   const loadedGuiFiles: Array<{ rel: string; path: string; contents: Buffer }> = [];
   for (const file of files) {
@@ -1588,6 +1596,7 @@ export function canSkipGuiBuild(
     assertGuiFontStack(join(packageRoot, "gui", "dist", "assets"), "cached gui/dist/assets");
     assertGuiLogsScroll(join(packageRoot, "gui", "dist", "assets"), "cached gui/dist/assets");
     assertGuiLogsScroll(join(packageRoot, "gui", "dist", "classic", "assets"), "cached gui/dist/classic/assets");
+    assertGuiSidebarVersion(join(packageRoot, "gui", "dist"), "cached gui/dist");
   } catch {
     return { skip: false, inputFingerprint };
   }
@@ -1637,6 +1646,7 @@ function verifyLocalPackageTree(packageDir: string, name: string, version: strin
   assertGuiFontStack(join(validated.root, "gui", "dist", "assets"), "installed gui/dist/assets");
   assertGuiLogsScroll(join(validated.root, "gui", "dist", "assets"), "installed gui/dist/assets");
   assertGuiLogsScroll(join(validated.root, "gui", "dist", "classic", "assets"), "installed gui/dist/classic/assets");
+  assertGuiSidebarVersion(join(validated.root, "gui", "dist"), "installed gui/dist");
   return { root: validated.root, cli };
 }
 
@@ -1804,6 +1814,8 @@ export async function runLocalInstaller(args = process.argv.slice(2)): Promise<n
     console.log("==> Patching built GUI logs table scroll...");
     patchBuiltGuiLogsScroll();
     patchBuiltGuiLogsScroll(join(root, "gui", "dist", "classic", "assets"), "built gui/dist/classic/assets");
+    console.log("==> Patching built GUI sidebar version...");
+    patchBuiltGuiSidebarVersion();
     assertSourceManifest("built GUI patching");
     const distFingerprint = computeGuiDistFingerprint(root);
     if (distFingerprint) {
@@ -1894,7 +1906,7 @@ export async function runLocalInstaller(args = process.argv.slice(2)): Promise<n
             throw new Error("installed CLI version did not match the package transaction target");
           }
         }
-        console.log("    installed GUI font stack and logs table scroll patch verified");
+        console.log("    installed GUI font stack, logs table scroll, and sidebar version patches verified");
         localInstallAfterReplace(serviceWasInstalled, restart);
         if (!restart && stopStartedAt > 0) {
           console.log(`    offline window (stop -> replace complete): ${formatDurationMs(performance.now() - stopStartedAt)}`);
