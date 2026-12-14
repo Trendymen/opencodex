@@ -2,7 +2,7 @@
 
 本文件是 Trendymen Fork 相对 [lidge-jun/opencodex](https://github.com/lidge-jun/opencodex) 已 rebase 基线的唯一能力、配置与验收缺口真源。
 
-- **当前官方基线**：`v2.100.24`（`e16e2500901d4960ace3ed0a10abd2b451493217`）；包版本与版本源同步见 [package.json](package.json) 与 [scripts/release-version-sources.ts](scripts/release-version-sources.ts)。
+- **当前官方基线**：`v2.100.25`（`da2c2d5bcd42686ec5f4bc1661c016e47675fd55`）；包版本与版本源同步见 [package.json](package.json) 与 [scripts/release-version-sources.ts](scripts/release-version-sources.ts)。
 - **分支与发布**：`dev` 是唯一开发与发布候选分支，发布后可继续开发；已发布状态由不可变 Fork Tag（`X.Y.Z-ben.N`，已发布 Tag 不移动）与正式 GitHub Release 确定，包版本相同不表示后续提交已发布。候选验证使用官方 `workflow_dispatch`（`ref=dev`、`lane=all`），核对同一完整 SHA 的 aggregate `ci` 与实际 checkout，不再依赖 `main` push CI。`dev-version-bump` 对 Fork `ben.N` 为显式 no-op，普通上游 stable/preview 的 pre-move 沿用官方流程。完整同步、双审与原子发布规则见 [FORK_SYNC_AUTOMATION.md](FORK_SYNC_AUTOMATION.md)。
 - **文档与测试边界**：所有上游文档（含 [MAINTAINERS.md](MAINTAINERS.md)、`docs-site/`、`structure/`）保留当前官方基线原文；能力变化原地更新本文，发布记录见 Release Notes，历史材料查 Git 或 `.tmp/`。测试与 GUI suite 默认沿用官方基线，Fork 独有能力不新增专项回归，只保留版本与发布元数据必需的最小测试适配；官方测试不能视为完整覆盖 Fork 独有能力。
 
