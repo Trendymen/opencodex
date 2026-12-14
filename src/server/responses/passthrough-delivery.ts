@@ -217,6 +217,7 @@ import { markCodexOverloadSource, resolveCodexOverloadSource } from "../../fork/
 import { CodexPrivateCredentialProtectionError, createCodexPassthroughPrivateDelivery } from "../../fork/codex-passthrough-secrets";
 import { createKimiPlaintextAgentGuard, KIMI_PLAINTEXT_AGENT_ERROR_CODE, KIMI_PLAINTEXT_AGENT_ERROR_MESSAGE } from "../../fork/kimi-plaintext-agent-guard";
 import { createKimiSplitAgentCallRepair } from "../../fork/kimi-split-agent-call";
+import { createPassthroughReasoningSummaryBlockRewrite, rewritePassthroughReasoningSummaryJsonString } from "../../fork/passthrough-reasoning-summary";
 
 /** One responsibility of the Responses request pipeline; state owners are explicit. */
 export async function deliverPassthroughResponse(
@@ -850,6 +851,7 @@ export async function deliverPassthroughResponse(
         : undefined;
       // The factory creates independent raw/client state with one tool identity resolver.
       const requiredStreamInspector = requiredStreamGuard;
+      const passthroughReasoningSummaryRewrite = createPassthroughReasoningSummaryBlockRewrite(parsed._rawBody, route.provider, route.modelId, inboundWire, translatorBudget);
       const blockRewrites = [
         payloadRewrites.length > 0
           ? payloadRewriteAsBlockRewrite(composeSsePayloadRewrites(...payloadRewrites))
@@ -858,6 +860,7 @@ export async function deliverPassthroughResponse(
         inferResponsesMessagePhases
           ? createResponsesMessagePhaseBlockRewrite(translatorBudget)
           : undefined,
+        passthroughReasoningSummaryRewrite,
         codexPermissions?.repairResponseToolCalls !== false && nestedExecRepairPlan && nestedExecRepairCoordinator
           ? createNestedExecCallRepairBlockRewrite(
             nestedExecRepairPlan,
@@ -955,7 +958,7 @@ export async function deliverPassthroughResponse(
       ].filter((rewrite): rewrite is NonNullable<typeof rewrite> => rewrite !== undefined);
       // Publish validated continuation items after wire repairs and before image display projection.
       const clientCacheRewrite = !canonicalBufferedJson && !grokUpstreamEchoEnabled
-        && (splitAgentCalls !== undefined || opaqueAgentGuard !== undefined || responseEffects.plaintextV2AgentMessageToolNames.size > 0 || !!codexPermissions && !!rememberPassthroughResponse && blockRewrites.length > 0)
+        && (splitAgentCalls !== undefined || opaqueAgentGuard !== undefined || responseEffects.plaintextV2AgentMessageToolNames.size > 0 || (passthroughReasoningSummaryRewrite !== undefined && !!rememberPassthroughResponse) || !!codexPermissions && !!rememberPassthroughResponse && blockRewrites.length > 0)
         ? createPassthroughClientCacheBlockRewrite(createSseInspector({
           allowResponseDone: codexPermissions?.synthesizeTerminalFailure === false,
           onTerminal: nativeExchange.notePlaintextClientTerminal,
@@ -1596,7 +1599,8 @@ export async function deliverPassthroughResponse(
         const phaseRepaired = inferResponsesMessagePhases
           ? rewriteResponsesMessagePhasesInJsonString(restoredToolSearch)
           : restoredToolSearch;
-        const normalizedJson = normalizeFunctionCompletionJson(phaseRepaired);
+        const summaryProjected = rewritePassthroughReasoningSummaryJsonString(phaseRepaired, parsed._rawBody, route.provider, route.modelId, inboundWire);
+        const normalizedJson = normalizeFunctionCompletionJson(summaryProjected);
         const plaintextRestore = codexPermissions?.repairResponseToolCalls === false ? { value: normalizedJson, overflowed: false } : restorePlaintextV2AgentMessageCallsInJsonResult(
           normalizedJson, responseEffects.plaintextV2AgentMessageToolNames, responseEffects.plaintextV2AgentMessageAliasedToolNames,
         );
