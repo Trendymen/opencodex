@@ -54,7 +54,12 @@ function reasoningTextOf(item: Record<string, unknown>): string {
 }
 
 function hasNonEmptySummary(item: Record<string, unknown>): boolean {
-  return Array.isArray(item.summary) && item.summary.length > 0;
+  if (!Array.isArray(item.summary) || item.summary.length === 0) return false;
+  return item.summary.some(part => (
+    isPlainObject(part) && typeof part.text === "string"
+      ? part.text.trim().length > 0
+      : part !== null && part !== undefined
+  ));
 }
 
 /** Add a summary channel to a content-channel reasoning item without dropping its raw data. */
@@ -294,6 +299,7 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
   const pending = new Map<string, PendingReasoning>();
   const closed = new Map<string, ClosedReasoning>();
   const nativeSummaryItems = new Set<string>();
+  const suppressedContentItems = new Set<string>();
   let ownedTranslatorBudget: TranslatorBudget | undefined;
 
   const stateOf = (itemId: string): PendingReasoning => {
@@ -339,10 +345,17 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
     ownedTranslatorBudget = undefined;
   };
 
+  const hasCommittedSyntheticSummary = (itemId: string): boolean => (
+    Boolean(pending.get(itemId)?.partZeroAdded || closed.has(itemId))
+  );
+
   const markNativeSummaryItem = (itemId: string): void => {
     nativeSummaryItems.add(itemId);
     const state = pending.get(itemId);
     if (state) {
+      // Earlier content-channel deltas for this item were already buffered/absorbed;
+      // keep suppressing later partial content events so clients never see headless deltas.
+      suppressedContentItems.add(itemId);
       releasePendingState(itemId, state);
       if (pending.size === 0) disposeOwnedTranslatorBudget();
     }
@@ -524,7 +537,10 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
       || payload.type === "response.reasoning_summary_text.done"
       || payload.type === "response.reasoning_summary_part.done"
     ) {
-      if (typeof payload.item_id === "string") markNativeSummaryItem(payload.item_id);
+      if (typeof payload.item_id === "string" && !nativeSummaryItems.has(payload.item_id)) {
+        if (hasCommittedSyntheticSummary(payload.item_id)) return [];
+        markNativeSummaryItem(payload.item_id);
+      }
       return [block];
     }
 
@@ -535,12 +551,15 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
         && typeof payload.item.id === "string"
         && hasNonEmptySummary(payload.item)
       ) {
-        markNativeSummaryItem(payload.item.id);
+        if (!hasCommittedSyntheticSummary(payload.item.id)) {
+          markNativeSummaryItem(payload.item.id);
+        }
         return [block];
       }
     }
 
     if (payload.type === "response.reasoning_text.delta" && typeof payload.item_id === "string") {
+      if (suppressedContentItems.has(payload.item_id)) return [];
       if (nativeSummaryItems.has(payload.item_id)) return [block];
       if (typeof payload.delta === "string") {
         if (closed.has(payload.item_id)) return [];
@@ -572,6 +591,7 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
     }
 
     if (payload.type === "response.reasoning_text.done" && typeof payload.item_id === "string") {
+      if (suppressedContentItems.has(payload.item_id)) return [];
       if (nativeSummaryItems.has(payload.item_id)) return [block];
       const state = pending.get(payload.item_id);
       const prior = closed.get(payload.item_id);
@@ -588,6 +608,7 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
       if (typeof payload.item_id === "string"
         && isPlainObject(payload.part)
         && payload.part.type === "reasoning_text") {
+        if (suppressedContentItems.has(payload.item_id)) return [];
         if (nativeSummaryItems.has(payload.item_id)) return [block];
         if (closed.has(payload.item_id)) return [];
         const existing = pending.get(payload.item_id);
@@ -602,8 +623,15 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
     }
 
     if (payload.type === "response.content_part.done") {
-      if (typeof payload.item_id === "string" && nativeSummaryItems.has(payload.item_id)) {
-        return [block];
+      if (typeof payload.item_id === "string") {
+        if (
+          suppressedContentItems.has(payload.item_id)
+          && isPlainObject(payload.part)
+          && payload.part.type === "reasoning_text"
+        ) {
+          return [];
+        }
+        if (nativeSummaryItems.has(payload.item_id)) return [block];
       }
       const state = typeof payload.item_id === "string" ? pending.get(payload.item_id) : undefined;
       const prior = typeof payload.item_id === "string" ? closed.get(payload.item_id) : undefined;
@@ -834,6 +862,7 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
     disposeOwnedTranslatorBudget();
     closed.clear();
     nativeSummaryItems.clear();
+    suppressedContentItems.clear();
     return output;
   };
   rewrite.dispose = () => {
@@ -841,6 +870,7 @@ export function createReasoningSummaryChannelBlockRewrite(options?: {
     disposeOwnedTranslatorBudget();
     closed.clear();
     nativeSummaryItems.clear();
+    suppressedContentItems.clear();
   };
   return rewrite;
 }
