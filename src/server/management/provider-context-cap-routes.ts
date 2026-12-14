@@ -6,14 +6,13 @@ import {
 import {
   DEFAULT_PROVIDER_CONTEXT_CAP,
   globalContextCapValue,
-  providerContextCap,
   providerContextCaps,
   selectedProviderContextCaps,
   setAllProviderContextCaps,
   setGlobalContextCapValue,
   setProviderContextCap,
 } from "../../providers/context-cap";
-import { captureConfigTopLevelRollback } from "../../config/rebase-provenance";
+import { commitProviderPatch } from "./provider-patch-transaction";
 import { jsonResponse } from "../auth-cors";
 import type { ManagementContext } from "./context";
 import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
@@ -56,16 +55,7 @@ export async function handleProviderContextCapRoutes(ctx: ManagementContext, onS
     catalogRefresh,
   });
   const persistCaps = (mutate: () => void) => {
-    const rollback = captureConfigTopLevelRollback(config, ["contextCapValue", "providerContextCaps", "providerContextCapValues"]);
-    try {
-      if (config.providerContextCaps) config.providerContextCaps = { ...config.providerContextCaps };
-      if (config.providerContextCapValues) config.providerContextCapValues = { ...config.providerContextCapValues };
-      mutate();
-      (deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode)(config);
-    } catch (error) {
-      rollback();
-      throw error;
-    }
+    commitProviderPatch(config, mutate, deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode);
   };
 
   const hasProviderFields = Object.hasOwn(body, "provider") || Object.hasOwn(body, "enabled");
@@ -105,18 +95,25 @@ export async function handleProviderContextCapRoutes(ctx: ManagementContext, onS
     if (body.setAll !== undefined && typeof body.setAll !== "boolean") {
       return jsonResponse({ error: "setAll must be a boolean" }, 400);
     }
-    const affected = Object.keys(providerContextCaps(config));
+    let affected: string[] = [];
     const applyToAll = body.setAll === true;
-    persistCaps(() => setGlobalContextCapValue(config, normalizedValue, applyToAll));
+    persistCaps(() => {
+      affected = Object.keys(providerContextCaps(config));
+      setGlobalContextCapValue(config, normalizedValue, applyToAll);
+    });
     return respond(await onSaved.global(affected, applyToAll));
   }
 
   if (body.setAll !== undefined) {
     if (typeof body.setAll !== "boolean") return jsonResponse({ error: "setAll must be a boolean" }, 400);
     const enabled = body.setAll;
-    const before = Object.keys(providerContextCaps(config));
-    const names = Object.keys(config.providers);
-    persistCaps(() => setAllProviderContextCaps(config, names, enabled));
+    let before: string[] = [];
+    let names: string[] = [];
+    persistCaps(() => {
+      before = Object.keys(providerContextCaps(config));
+      names = Object.keys(config.providers);
+      setAllProviderContextCaps(config, names, enabled);
+    });
     return respond(await onSaved.all(before, names));
   }
 
