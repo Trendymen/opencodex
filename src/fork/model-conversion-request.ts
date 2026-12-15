@@ -1,7 +1,7 @@
 import { effortForThinkingBudget } from "../claude/inbound-model-options";
 import { stripOneMillionMarker } from "../claude/context-windows";
 import { codexAccountNamespaceForModel, codexProviderNamespaceKey } from "../codex/account-namespace-match";
-import { codexEffortRank, isDeclaredReasoningEffort, mapReasoningEffort } from "../reasoning-effort";
+import { codexEffortRank, isDeclaredReasoningEffort, isPersistentReasoningEffort, mapReasoningEffort } from "../reasoning-effort";
 import { parseFastOnlyRowId, parseSyntheticRowId } from "../server/fast-row";
 import type { OcxConfig } from "../types";
 import type { ModelConversionRule } from "./model-conversion-config";
@@ -74,6 +74,7 @@ function effortRank(effort: string): number {
 function cappedEffort(value: unknown, maxEffort: string): string {
   if (!isDeclaredReasoningEffort(maxEffort)) throw new ModelConversionRequestError();
   if (value === undefined || value === null) return maxEffort;
+  if (isPersistentReasoningEffort(value)) return maxEffort;
   if (typeof value !== "string" || !isDeclaredReasoningEffort(value)) throw new ModelConversionRequestError();
   return effortRank(value) > effortRank(maxEffort) ? maxEffort : value;
 }
