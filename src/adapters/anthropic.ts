@@ -844,8 +844,9 @@ function messagesToAnthropicFormat(
       callIds.reserve((message as OcxToolResultMessage).toolCallId);
     }
   }
+  const declaredTools = anthropicDeclaredTools(parsed);
   const toolCatalogNudge = buildNonOpenAIToolCatalogNudgeForTools(
-    anthropicDeclaredTools(parsed),
+    declaredTools,
     undefined,
     tool => toolNames.toWire(namespacedToolName(tool.namespace, tool.name)),
   );
@@ -886,7 +887,7 @@ function messagesToAnthropicFormat(
     ? [...proxySystemPrompt.map(({ suffix }) => suffix.trimStart()), ...toolGuidance]
       .map(text => identifyRoutedModel(text, parsed.modelId)).filter(Boolean)
     : normalized;
-  if (toolCatalogNudge) {
+  if (toolCatalogNudge && declaredTools.some(tool => tool.advisor !== true)) {
     for (let i = 0; i < callerSystem.length; i++) callerSystem[i] = neutralizeRoutedChannelInstructions(callerSystem[i]);
     for (let i = 0; i < system.length; i++) system[i] = neutralizeRoutedChannelInstructions(system[i]);
     if (![...callerSystem, ...system].some(hasRoutedProgressContract)) {
