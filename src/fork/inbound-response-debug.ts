@@ -722,6 +722,18 @@ export function createPassthroughResponsesDebugHelper(args: {
   };
   const observeDownstreamSse = (body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> =>
     observeClientBoundResponsesSse(body, downstreamObserver, persistDownstream);
+  const wrapInboundCleanup = (cleanup: { before?: () => void; after?: () => void }) => (): void => {
+    cleanup.before?.();
+    persistInbound();
+    cleanup.after?.();
+  };
+  const wrapDownstreamCleanup = (
+    inspector: ReturnType<typeof createSseInspector> | undefined,
+    after?: () => void,
+  ) => (): void => {
+    finishDownstreamSseInspector(inspector);
+    after?.();
+  };
   return {
     persistInbound,
     persistDownstream,
@@ -732,5 +744,7 @@ export function createPassthroughResponsesDebugHelper(args: {
     createDownstreamSseInspector,
     finishDownstreamSseInspector,
     observeDownstreamSse,
+    wrapInboundCleanup,
+    wrapDownstreamCleanup,
   };
 }

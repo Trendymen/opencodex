@@ -2,6 +2,8 @@ import { registerProviderResponseProvenance } from "../providers/request-pacing"
 import { isCyberPolicyMessage, isRateLimitOrQuotaFailureMessage, isUpstreamPolicyRefusalMessage,
   recognizedUpstreamError, safetyRefusalCodeFromMessage } from "../lib/errors";
 import { REDACTED_SECRET } from "../lib/redact";
+import type { InboundWire } from "../providers/registry/types";
+import type { CodexPassthroughPermissions } from "./codex-passthrough-contract";
 
 export type CodexOverloadSafety = { unsafe: boolean };
 export type CodexOverloadSource = {
@@ -124,4 +126,30 @@ export function resolveCodexOverloadSource(input: {
     signal: input.signal,
     maskCredential: input.maskCredential,
   };
+}
+
+export function resolvePassthroughCodexOverloadSource(input: {
+  codexPermissions?: CodexPassthroughPermissions;
+  inboundTransport?: string;
+  inboundWire?: InboundWire;
+  clientRequestedStream?: boolean;
+  canonicalBufferedJson: boolean;
+  isWebsocketUpstream: boolean;
+  upstreamResponse: Response;
+  headers: Headers;
+  signal: AbortSignal;
+  maskCredential?: (text: string) => string;
+}): CodexOverloadSource | undefined {
+  return resolveCodexOverloadSource({
+    enabled: input.codexPermissions?.synthesizeTerminalFailure === false
+      && input.inboundTransport !== "websocket"
+      && (input.inboundWire ?? "responses") === "responses"
+      && input.clientRequestedStream === true
+      && !input.canonicalBufferedJson,
+    isWebsocketUpstream: input.isWebsocketUpstream,
+    upstreamResponse: input.upstreamResponse,
+    headers: input.headers,
+    signal: input.signal,
+    maskCredential: input.maskCredential,
+  });
 }
