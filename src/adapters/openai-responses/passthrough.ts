@@ -698,7 +698,7 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         && isOfficialOpenAiResponsesDestination(provider)) {
         tierLog.outcome.firstPartyOpenAiFlexModel = wireBody.model;
       }
-      if (isOpenAiOperatedResponsesDestination(provider)) wireBody = normalizePersistentHistory(wireBody);
+      if (normalizeParameters && isOpenAiOperatedResponsesDestination(provider)) wireBody = normalizePersistentHistory(wireBody);
       const configUpdateEffort = isOpenAiOperatedResponsesDestination(provider)
         ? extractLatestConfigurationUpdateEffort(wireBody)
         : undefined;

@@ -818,8 +818,12 @@ export async function sendResponseToWebSocket(
     if (failure && permissions?.localErrorPolicies.transportErrorMapping === false && decideCodexLocalError(permissions, failure).kind === "gateway") {
       void response.body?.cancel().catch(() => {}); ws.close(1011, "Upstream connection failed"); options.onTerminal?.("failed"); return;
     }
+    const previous = ws.data.cancel;
     const abort = new AbortController();
-    const cancel = () => abort.abort();
+    const cancel = () => {
+      abort.abort();
+      previous?.();
+    };
     ws.data.cancel = cancel;
     try {
       const result = await readBoundedResponseBody(response, { signal: abort.signal }).catch(() => undefined);
@@ -832,7 +836,7 @@ export async function sendResponseToWebSocket(
       if (refusal) (frame.headers as Record<string, string>)[WORKFLOW_LOCAL_REFUSAL_HEADER] = refusal;
       sendJsonFrame(ws, { ...frame, ...codexRawErrorBody(result.text, permissions) });
       options.onFirstFrameSent?.();
-    } finally { if (ws.data.cancel === cancel) ws.data.cancel = undefined; }
+    } finally { if (ws.data.cancel === cancel) ws.data.cancel = previous; }
     return;
   }
 
