@@ -182,7 +182,8 @@ export function rewriteResponsesMessagePhasesInJson(value: unknown): unknown {
   return rewriteCompletedResponseDocument(value);
 }
 
-export function rewriteResponsesMessagePhasesInJsonString(value: string): string {
+export function rewriteResponsesMessagePhasesInJsonString(value: string, enabled = true): string {
+  if (!enabled) return value;
   try {
     const parsed: unknown = JSON.parse(value);
     const rewritten = rewriteResponsesMessagePhasesInJson(parsed);
