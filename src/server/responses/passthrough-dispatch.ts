@@ -120,7 +120,6 @@ import {
   UpstreamRetryEvidenceError, isProtectedCodexReplacementFailure, preserveCodexReplacementFailure,
   fetchWithTransientRetry,
   applyUpstreamRecoveryInit,
-  TRANSIENT_RETRY_MAX_ATTEMPTS,
   isNonReplayableResponse, isAutomaticReplayBlocked, isReplayRefusalResponse, hasUpstreamReplayRefusal, replayRefusalBodyCode,
   isConnectionResetError,
   settleOperatorReplacement,
