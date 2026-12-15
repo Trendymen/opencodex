@@ -1,6 +1,5 @@
 import { messagesUnknownEndpointMessage } from "../../lib/messages-error-body";
 import { forkModelApiRouteAllowed } from "../../fork/model-api-listener";
-import { convertedResponsePeerAddress } from "../../fork/model-conversion-http";
 import type { Server, ServerWebSocket } from "bun";
 import {
   claudeInterceptRouteAllowed,
@@ -112,23 +111,13 @@ import {
   markTrustedHubManagementRequest,
   jsonResponse,
   admissionFields,
-  captureFilteredLoopbackBearer,
-  carryFilteredLoopbackBearerPrincipal,
-  forkModelApiRecoveryPrincipal,
-  isContextPrincipalCurrent,
-  markForkModelApiRecoveryRequest,
-  markLoopbackRelayRecoveryRequest,
-  removeLoopbackRelayBearer,
   resolveApiAuth,
   linkAdmissionOptions,
-  resolveLoopbackResponsesRelayUsage,
   resolveResponsesApiAuth,
   resolveFilteredReplayPrincipal,
   resolveContextPrincipal,
-  type DataPlaneAdmission,
   type RequestPolicyView,
   withCors,
-  withLoopbackRelayBearerRemoved,
   withManagementCors,
 } from "../auth-cors";
 import { managementSessionIssuance } from "../management-auth";
@@ -174,7 +163,13 @@ import {
 } from "../live-call-bindings";
 import { clearableDeadline } from "../../lib/abort";
 import { handleSearch } from "../search";
-import { resolveLoopbackSidecarBearer } from "../../fork/codex-sidecar-admission";
+import {
+  beginResponsesHttpSidecarAdmission,
+  completeResponsesHttpSidecarAdmission,
+  prepareLoopbackResponsesCompactRequest,
+  prepareResponsesWsSidecarAdmission,
+  resolveLoopbackSidecarBearer,
+} from "../../fork/codex-sidecar-admission";
 import { handleContextHistory } from "../context-history";
 import { handleMemories } from "../memories";
 import { codexCompatibleUrl, contextEndpoint, contextRelayActivated } from "../../codex/context-compat";
@@ -352,11 +347,6 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         : ingress === "unauthenticated-loopback" || ingress === "claude-intercept" || ingress === "local-control"
           ? loopbackPolicy()
           : config;
-      const loopbackRelayUsage = (admission: DataPlaneAdmission) =>
-        ingress === "public" && admission.kind === "loopback" && currentRequestIsLocal()
-          ? resolveLoopbackResponsesRelayUsage(req.headers, config) : undefined;
-      const forkRecoveryPrincipal = (admission: DataPlaneAdmission) => forkModelApiRecoveryPrincipal(req, admission, config,
-        classifyRequestPeer("public", convertedResponsePeerAddress(req) ?? requestServer.requestIP?.(req)?.address, config.dashboardTrustedProxy, req.headers).local);
       // Codex runtime agent assertion_only (Authorization: AgentAssertion) is refused before
       // admission or routing: it is never a bearer, never an admission secret, and no pool or
       // routed credential may stand in for it.
@@ -608,10 +598,15 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         }
         const websocketLease = tryReserveCodexWebSocket();
         if (!websocketLease) return serverBusyResponse(req, "Codex WebSockets", policy);
-        const relayUsage = loopbackRelayUsage(admission);
         const forwardHeaders = selectForwardHeaders(req.headers);
-        const filteredBearer = relayUsage?.stripBearer ? captureFilteredLoopbackBearer(req, config, admission) : undefined;
-        if (relayUsage?.stripBearer) removeLoopbackRelayBearer(forwardHeaders);
+        const wsSidecarData = prepareResponsesWsSidecarAdmission(
+          req,
+          forwardHeaders,
+          ingress,
+          config,
+          admission,
+          () => requestServer.requestIP?.(req)?.address,
+        );
         const replayPrincipal = resolveFilteredReplayPrincipal(req, config, admission, forwardHeaders);
         // An unidentified loopback caller gets a server-minted replay scope bound to this
         // socket and its handshake thread; a keyed caller keeps the durable principal path.
@@ -630,10 +625,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             websocketLease,
             sessionLaneIdFromRequest(req.headers),
             classifyUsageClient(req.headers), replayPrincipal, replayScope, handshakePrincipal,
-          ), shadowFollowLocalScope, ...(relayUsage?.contextPrincipalId ? {
-            usageApiKeyId: relayUsage.apiKeyId, usageApiKeyPrincipalId: relayUsage.contextPrincipalId,
-          } : {}), ...(filteredBearer ? { filteredBearer } : {}),
-          ...(ingress === "fork-model-api" ? { forkModelRecoveryPrincipal: forkRecoveryPrincipal(admission) } : {}), peerLocal: currentRequestIsLocal() },
+          ), shadowFollowLocalScope, ...wsSidecarData, peerLocal: currentRequestIsLocal() },
         })) return undefined as unknown as Response;
         releaseConnectionReplayScope(replayScope);
         websocketLease.release();
@@ -1239,17 +1231,16 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         }
         const start = Date.now();
         const requestId = nextRequestLogId(start);
-        const relayUsage = loopbackRelayUsage(admission);
+        const { compactReq, apiKeyId } = prepareLoopbackResponsesCompactRequest(req, ingress, config, admission);
         const logCtx: RequestLogContext = {
           model: "unknown",
           provider: "unknown",
           ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
-          ...(relayUsage ? { apiKeyId: relayUsage.apiKeyId } : {}),
+          ...(apiKeyId ? { apiKeyId } : {}),
           inboundProtocol: "responses",
         };
         const advisorAdmissionPolicy = captureAdmissionPolicy(config, admission);
-        const compactReq = relayUsage?.stripBearer ? withLoopbackRelayBearerRemoved(req, config, admission) : req;
         return runAdmittedHttpTurn(compactReq, policy, async turnAdmissionLease => {
           let response: Response;
           try {
@@ -1423,16 +1414,17 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         }
         const start = Date.now();
         const requestId = nextRequestLogId(start);
-        const relayUsage = loopbackRelayUsage(admission);
+        const inboundReq = req;
+        const httpSidecar = beginResponsesHttpSidecarAdmission(inboundReq, ingress, config, admission);
         const logCtx: RequestLogContext = {
           model: "unknown",
           provider: "unknown",
-          ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
+          ...requestMetricsLogContext, ...usageClientLogContext(inboundReq.headers),
           ...admissionFields(admission),
-          ...(relayUsage ? { apiKeyId: relayUsage.apiKeyId } : {}),
+          ...(httpSidecar.apiKeyId ? { apiKeyId: httpSidecar.apiKeyId } : {}),
           inboundProtocol: "responses",
         };
-        if (req.headers.get("x-opencodex-grok") === "1") logCtx.surface = "grok";
+        if (inboundReq.headers.get("x-opencodex-grok") === "1") logCtx.surface = "grok";
         let logged = false;
         const finalizeNativePassthroughLog = (
           status: number,
@@ -1442,20 +1434,14 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           logged = true;
           addFinalRequestLog(requestId, start, logCtx, status, meta);
         };
-        const inboundReq = req;
-        if (relayUsage?.stripBearer) req = withLoopbackRelayBearerRemoved(req, config, admission);
+        req = httpSidecar.forwardReq;
         const sessionReq = withCallerSessionIdentity(withGrokSessionIdentity(req), admission);
-        if (relayUsage?.stripBearer) carryFilteredLoopbackBearerPrincipal(req, sessionReq);
-        const capturedReplayPrincipal = relayUsage?.stripBearer
-          ? resolveFilteredReplayPrincipal(inboundReq, config, admission, sessionReq.headers) : undefined;
-        const replayPrincipal = capturedReplayPrincipal && {
-          get clientPrincipalId() {
-            const principal = capturedReplayPrincipal.clientPrincipalId;
-            return isContextPrincipalCurrent(principal, ctx.config) ? principal : undefined;
-          },
-        };
-        if (relayUsage) markLoopbackRelayRecoveryRequest(sessionReq);
-        if (ingress === "fork-model-api") markForkModelApiRecoveryRequest(sessionReq, forkRecoveryPrincipal(admission));
+        const replayPrincipal = completeResponsesHttpSidecarAdmission(
+          httpSidecar,
+          sessionReq,
+          () => ctx.config,
+          () => requestServer.requestIP?.(inboundReq)?.address,
+        );
         // Capture at authentication: runAdmittedHttpTurn can wait for body capacity first (#7859).
         const advisorAdmissionPolicy = captureAdmissionPolicy(config, admission);
         return runAdmittedHttpTurn(sessionReq, policy, async turnAdmissionLease => {

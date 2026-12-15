@@ -1,12 +1,16 @@
 import { targetKey } from "../combos/identifiers";
 import type { NormalizedComboTarget } from "../combos/types";
+import { isCommandCodeDecisionRoute } from "../providers/command-code-decision-models";
 import { isCanonicalOpenAiForwardProvider, isOfficialOpenAiKeyResponsesDestination } from "../providers/openai-tiers-destination";
 import { captureOpenAiVirtualWirePolicy, resolveOpenAiVirtualModel } from "../providers/openai-virtual-models";
 import type { InboundWire } from "../providers/registry";
 import { routedProviderConfig } from "../providers/routed-config";
 import { routeConcreteModel, type RouteResult } from "../router";
 import { resolveWireProtocolOverride } from "../server/adapter-resolve";
-import type { OcxConfig } from "../types";
+import { parseSyntheticRowId } from "../server/fast-row";
+import { agentTaskRecoveryConfig } from "../server/responses/agent-task-recovery";
+import { hasStrictBackendEncryptedAgentTask } from "../server/responses/encrypted-payload";
+import type { OcxComboStrategy, OcxConfig } from "../types";
 
 export function isOfficialOpenAiComboAgentTaskRoute(route: RouteResult, inboundWire: InboundWire): boolean {
   if (route.combo || inboundWire !== "responses") return false;
@@ -45,4 +49,71 @@ export function officialOpenAiComboAgentTaskFallbackTargets(
     } catch { /* The target is ineligible if it cannot resolve. */ }
   }
   return fallbackTargets;
+}
+
+export interface OfficialApiComboFallbackPolicyParams {
+  config: OcxConfig;
+  liveConfig: OcxConfig;
+  comboId: string;
+  comboStrategy: OcxComboStrategy;
+  targets: readonly NormalizedComboTarget[];
+  inboundWire: InboundWire;
+  taskInput: unknown;
+  unreadableTask: boolean;
+}
+
+export interface OfficialApiComboFallbackPolicy {
+  readonly strictFallbackDecryptNeeded: boolean;
+  canFallbackDecrypt(target: NormalizedComboTarget, route: RouteResult): boolean;
+  officialApiAgentTaskFallbackIsCurrent(target: NormalizedComboTarget): (() => boolean) | undefined;
+}
+
+/** 构造官方 OpenAI 密钥的加密任务后备策略。 */
+export function createOfficialApiComboFallbackPolicy(
+  params: OfficialApiComboFallbackPolicyParams,
+): OfficialApiComboFallbackPolicy {
+  const { config, liveConfig, comboId, inboundWire } = params;
+  const requestComboDefinition = config.combos?.[comboId];
+  const liveComboDefinition = liveConfig.combos?.[comboId];
+  const officialApiFallbackIsCurrent = () => config.combos?.[comboId] === requestComboDefinition
+    && liveConfig.combos?.[comboId] === liveComboDefinition;
+
+  const strictBackendTask = !params.unreadableTask && hasStrictBackendEncryptedAgentTask(params.taskInput);
+  const apiFallbackTargetKeys = (params.unreadableTask || strictBackendTask) && params.comboStrategy === "failover"
+    ? officialOpenAiComboAgentTaskFallbackTargets(config, params.targets, inboundWire)
+    : undefined;
+  const strictFallbackDecryptNeeded = strictBackendTask
+    && (agentTaskRecoveryConfig(config) !== null || (apiFallbackTargetKeys?.size ?? 0) > 0);
+
+  return {
+    strictFallbackDecryptNeeded,
+    canFallbackDecrypt(target, route) {
+      return apiFallbackTargetKeys?.has(targetKey(target)) === true
+        && officialApiFallbackIsCurrent()
+        && isOfficialOpenAiComboAgentTaskRoute(route, inboundWire);
+    },
+    officialApiAgentTaskFallbackIsCurrent(target) {
+      return apiFallbackTargetKeys?.has(targetKey(target)) ? officialApiFallbackIsCurrent : undefined;
+    },
+  };
+}
+
+/** 只在启用恢复时过滤掉命令决策模型目标。 */
+export function filterComboRecoveryEligible(
+  config: OcxConfig,
+  encryptedTaskRecoveryAdmitted: boolean,
+  recoveryEligible: (target: NormalizedComboTarget) => boolean,
+): (target: NormalizedComboTarget) => boolean {
+  return target => {
+    if (!recoveryEligible(target)) return false;
+    if (!encryptedTaskRecoveryAdmitted) return true;
+    try {
+      const selector = `${target.provider}/${target.model}`;
+      const { fastRow, effortRow } = parseSyntheticRowId(selector, config);
+      const route = routeConcreteModel(config, fastRow?.baseId ?? effortRow?.baseId ?? selector);
+      return !isCommandCodeDecisionRoute(route.provider, route.modelId);
+    } catch {
+      return true;
+    }
+  };
 }

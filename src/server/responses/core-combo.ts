@@ -2,7 +2,7 @@ import { advisorPlanRootConfig } from "./advisor-plan-slot";
 import { admitsHostedAdvisor, scopedAnthropicServerTools } from "../messages-native-scope";
 import { selectResponseReplayOwner } from "./replay-owner";
 import { isPlaintextV2AgentMessagesEnabled } from "../../config/multi-agent-surface";
-import { isOfficialOpenAiComboAgentTaskRoute, officialOpenAiComboAgentTaskFallbackTargets } from "../../fork/official-openai-combo-agent-task";
+import { createOfficialApiComboFallbackPolicy, filterComboRecoveryEligible } from "../../fork/official-openai-combo-agent-task";
 import { comboLogLabel, comboTargetLogLabel } from "../../combos/resolve";
 import { targetSpeedTiersForCombo } from "../../combos/speed";
 import { clientFacingModelLabel, clientFacingModelText } from "../../lib/error-destination";
@@ -20,7 +20,6 @@ import { isCodexAccountCooldownResponse } from "../../codex/account-cooldown-res
 import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { parseSyntheticRowId } from "../fast-row";
 import { resolveOpenAiVirtualModel } from "../../providers/openai-virtual-models";
-import { isCommandCodeDecisionRoute } from "../../providers/command-code-decision-models";
 import { isDefiniteContextOverflow, type CodexAccountModelRefusal } from "../../combos/failover";
 import { fallbackTriggerForStatus, guardFallbackHop } from "../../routing/fallback-policy";
 import {
@@ -77,7 +76,7 @@ import {
   previousResponseReplayFailure,
   previousResponseProviderState,
 } from "../../responses/state";
-import { hasStrictBackendEncryptedAgentTask, hasUnreadableEncryptedAgentTask } from "./encrypted-payload";
+import { hasUnreadableEncryptedAgentTask } from "./encrypted-payload";
 import { eagerCodexToolCatalogSurface, warnEagerCodexToolCatalog } from "./codex-tool-catalog";
 import { clampComboCallerEffort, comboCapabilityGate, resolveJevEstimatedInputTokens } from "../../combos/request-capability";
 import { comboAdvertisesEffortUnion } from "../../combos/capability-policy";
@@ -287,10 +286,6 @@ export async function executeComboResponses(
   // Every image probe and the child it admits plan with these request-start sidecar settings.
   const comboVisionSidecar = { settings: admissionSnapshot.vision };
   const liveConfig = advisorPlanRootConfig(config);
-  const requestComboDefinition = config.combos?.[comboId];
-  const liveComboDefinition = liveConfig.combos?.[comboId];
-  const officialApiFallbackIsCurrent = () => config.combos?.[comboId] === requestComboDefinition
-    && liveConfig.combos?.[comboId] === liveComboDefinition;
   // Resolve against the original request once; every bridge candidate receives the same trusted
   // result after its provisional Authorization is removed, including an explicitly keyless result.
   const replayPrincipal = options.replayPrincipal
@@ -423,20 +418,18 @@ export async function executeComboResponses(
 
   const taskInput = (body as { input?: unknown } | undefined)?.input;
   const unreadableTask = hasUnreadableEncryptedAgentTask(taskInput);
-  const strictBackendTask = !unreadableTask && hasStrictBackendEncryptedAgentTask(taskInput);
-  const apiFallbackTargetKeys = (unreadableTask || strictBackendTask) && combo.strategy === "failover"
-    ? officialOpenAiComboAgentTaskFallbackTargets(config, combo.targets, options.inboundWire ?? "responses")
-    : undefined;
-  const unreadableEncryptedAgentTask = unreadableTask
-    || (strictBackendTask && (agentTaskRecoveryConfig(config) !== null || (apiFallbackTargetKeys?.size ?? 0) > 0));
+  const officialApiFallback = createOfficialApiComboFallbackPolicy({
+    config, liveConfig, comboId, comboStrategy: combo.strategy, targets: combo.targets,
+    inboundWire: options.inboundWire ?? "responses", taskInput, unreadableTask,
+  });
+  const unreadableEncryptedAgentTask = unreadableTask || officialApiFallback.strictFallbackDecryptNeeded;
   const canDecryptUnreadableAgentTask = (target: (typeof combo.targets)[number]): boolean => {
     const provider = config.providers[target.provider];
     if (!provider || provider.disabled === true) return false;
     try {
       const route = routeConcreteModel(config, `${target.provider}/${target.model}`);
       return isCanonicalOpenAiForwardProvider(route.provider)
-        || (apiFallbackTargetKeys?.has(targetKey(target)) === true && officialApiFallbackIsCurrent()
-          && isOfficialOpenAiComboAgentTaskRoute(route, options.inboundWire ?? "responses"));
+        || officialApiFallback.canFallbackDecrypt(target, route);
     } catch {
       return false;
     }
@@ -564,11 +557,7 @@ export async function executeComboResponses(
   const recovery = agentTaskRecoveryConfig(config);
   const encryptedTaskRecoveryAdmitted = (options.inboundWire ?? "responses") === "responses"
     && isThreadSpawnRequest(req.headers) && !!recovery && !options.comboAttempt;
-  const recoveryAttemptEligible = (target: (typeof combo.targets)[number]): boolean => {
-    if (!recoveryEligible(target)) return false;
-    if (!encryptedTaskRecoveryAdmitted) return true;
-    try { const selector = `${target.provider}/${target.model}`, { fastRow, effortRow } = parseSyntheticRowId(selector, config), route = routeConcreteModel(config, fastRow?.baseId ?? effortRow?.baseId ?? selector); return !isCommandCodeDecisionRoute(route.provider, route.modelId); } catch { return true; }
-  };
+  const recoveryAttemptEligible = filterComboRecoveryEligible(config, encryptedTaskRecoveryAdmitted, recoveryEligible);
   const recoverUnreadableEncryptedTask = async (): Promise<boolean> => {
     if (encryptedTaskRecoveryAttempted) return false;
     encryptedTaskRecoveryAttempted = true;
@@ -1480,8 +1469,7 @@ export async function executeComboResponses(
         comboAttempt: true,
         comboSpeedTiers,
         comboChildRoute: childRoute,
-        officialApiAgentTaskFallbackIsCurrent: apiFallbackTargetKeys?.has(targetKey(admittedTarget))
-          ? officialApiFallbackIsCurrent : undefined,
+        officialApiAgentTaskFallbackIsCurrent: officialApiFallback.officialApiAgentTaskFallbackIsCurrent(admittedTarget),
         comboVisionSidecar,
         ...(omittingImages ? { comboOmitImages: true }
           : capability.requiresVisionPlan(admittedTarget) ? { comboRequiresVisionPlan: true } : {}),

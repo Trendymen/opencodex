@@ -156,6 +156,12 @@ import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
 import { anthropicInstancePublicationError, mergeProviderEditorRow, preserveAnthropicInstanceMarker } from "./provider-instance-ownership";
 import { providerTlsProfileDiagnostic } from "../../lib/provider-tls-profile";
 import { handleProviderContextCapRoutes } from "./provider-context-cap-routes";
+import {
+  applyProviderForkPatchFields,
+  carryProviderForkPostFields,
+  normalizeProviderForkPostFields,
+  sampleProviderForkPostFields,
+} from "../../fork/provider-management-fields";
 
 type ProviderPatchApplication =
   | { error: string }
@@ -766,30 +772,8 @@ function applyProviderPatchFields(
   const compat = applyProviderCompatPatchFields(rawBody, next, name);
   if ("error" in compat) return { error: compat.error };
   if (compat.touched) touched = true;
-  if (Object.hasOwn(rawBody, "inferResponsesMessagePhaseModels")) {
-    const value = rawBody.inferResponsesMessagePhaseModels;
-    if (value === null) {
-      delete next.inferResponsesMessagePhaseModels;
-    } else {
-      const error = nonBlankStringArrayConfigError(value, "inferResponsesMessagePhaseModels");
-      if (error) return { error };
-      const models = normalizeNonBlankStringArray(value as string[]);
-      if (models.length > 0) next.inferResponsesMessagePhaseModels = models;
-      else delete next.inferResponsesMessagePhaseModels;
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "agentMessageFormat")) {
-    const value = rawBody.agentMessageFormat;
-    if (value === null) {
-      delete next.agentMessageFormat;
-    } else if (value === "preserve" || value === "user_message") {
-      next.agentMessageFormat = value;
-    } else {
-      return { error: "agentMessageFormat must be preserve, user_message, or null" };
-    }
-    touched = true;
-  }
+  const forkPatchError = applyProviderForkPatchFields(next, rawBody, () => { touched = true; });
+  if (forkPatchError) return forkPatchError;
 
   // headers is the one object-valued field in the mask. PATCH semantics merge it
   // shallowly into the existing block so a single fingerprint header can be added
@@ -1180,9 +1164,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     // reached disk and the next loadConfig() refused it. Canonicalize to absent, which is what
     // "clear" means everywhere else.
     if (prov && prov.upstreamHttpVersion === null) delete prov.upstreamHttpVersion;
-    if (prov?.inferResponsesMessagePhaseModels) {
-      prov.inferResponsesMessagePhaseModels = normalizeNonBlankStringArray(prov.inferResponsesMessagePhaseModels);
-    }
+    normalizeProviderForkPostFields(prov);
     if (!name || !prov?.adapter || !prov?.baseUrl) {
       return jsonResponse({ error: "name, provider.adapter and provider.baseUrl are required" }, 400);
     }
@@ -1260,9 +1242,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       }
       const replayProv = stripCodexRuntimeProviderFields(replayTransportCandidate as unknown as OcxProviderConfig);
       if (replayProv && replayProv.upstreamHttpVersion === null) delete replayProv.upstreamHttpVersion;
-      if (replayProv?.inferResponsesMessagePhaseModels) {
-        replayProv.inferResponsesMessagePhaseModels = normalizeNonBlankStringArray(replayProv.inferResponsesMessagePhaseModels);
-      }
+      normalizeProviderForkPostFields(replayProv);
       if (!replayProv?.adapter || !replayProv?.baseUrl) {
         replayError = "name, provider.adapter and provider.baseUrl are required";
         return;
@@ -1300,8 +1280,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       const submittedUpstreamWebsocket = Object.hasOwn(replayProv, "upstreamWebsocket");
       const submittedFastEnabled = Object.hasOwn(replayProv, "fastEnabled");
       const submittedModelAdapters = Object.hasOwn(replayProv, "modelAdapters");
-      const submittedInferResponsesMessagePhaseModels = Object.hasOwn(replayProv, "inferResponsesMessagePhaseModels");
-      const submittedAgentMessageFormat = Object.hasOwn(replayProv, "agentMessageFormat");
+      const forkPostSample = sampleProviderForkPostFields(replayProv);
       const submittedAnnotateEmptyToolOutputs = Object.hasOwn(replayProv, "annotateEmptyToolOutputs");
       const overwriteSample = sampleProviderOverwrite(replayProv);
       enrichProviderFromCatalog(name, replayProv);
@@ -1354,12 +1333,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
         replayProv.fastEnabled = existing.fastEnabled;
       }
       carryProviderCompatFields(replayProv, existing, overwriteSample);
-      if (!submittedInferResponsesMessagePhaseModels && existing?.inferResponsesMessagePhaseModels) {
-        replayProv.inferResponsesMessagePhaseModels = [...existing.inferResponsesMessagePhaseModels];
-      }
-      if (!submittedAgentMessageFormat && existing?.agentMessageFormat !== undefined) {
-        replayProv.agentMessageFormat = existing.agentMessageFormat;
-      }
+      carryProviderForkPostFields(replayProv, existing, forkPostSample);
       if (existing?.modelContextWindows) {
         replayProv.modelContextWindows = submittedModelContextWindows
           ? { ...existing.modelContextWindows, ...(replayProv.modelContextWindows ?? {}) }

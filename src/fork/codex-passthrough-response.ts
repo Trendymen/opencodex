@@ -95,3 +95,41 @@ export function createPassthroughClientCacheBlockRewrite(inspector: SseInspector
     return [block];
   }, { dispose: () => inspector.dispose() });
 }
+
+export function syncPassthroughUpstreamHttpStatus(
+  logCtx: { upstreamHttpStatus?: number; activeAttempt?: { upstreamHttpStatus?: number } },
+  status: number,
+  record: boolean,
+): void {
+  if (record) {
+    logCtx.upstreamHttpStatus = status;
+    if (logCtx.activeAttempt) logCtx.activeAttempt.upstreamHttpStatus = status;
+  } else delete logCtx.upstreamHttpStatus;
+}
+
+export function shouldApplyPassthroughClientCacheRewrite(input: {
+  canonicalBufferedJson: boolean;
+  grokUpstreamEchoEnabled: boolean;
+  hasKimiHandlers: boolean;
+  hasPlaintextV2AgentMessageTools: boolean;
+  hasReasoningSummaryRewrite: boolean;
+  hasRememberPassthroughResponse: boolean;
+  codexPermissions?: CodexPassthroughPermissions;
+  hasWireBlockRewrites: boolean;
+}): boolean {
+  return !input.canonicalBufferedJson
+    && !input.grokUpstreamEchoEnabled
+    && (input.hasKimiHandlers
+      || input.hasPlaintextV2AgentMessageTools
+      || (input.hasReasoningSummaryRewrite && input.hasRememberPassthroughResponse)
+      || (!!input.codexPermissions && input.hasRememberPassthroughResponse && input.hasWireBlockRewrites));
+}
+
+export function buildPassthroughClientCacheBlockRewrite(
+  input: Parameters<typeof shouldApplyPassthroughClientCacheRewrite>[0],
+  createInspector: () => SseInspector,
+): SseBlockRewrite | undefined {
+  return shouldApplyPassthroughClientCacheRewrite(input)
+    ? createPassthroughClientCacheBlockRewrite(createInspector())
+    : undefined;
+}
