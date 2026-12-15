@@ -42,6 +42,17 @@ export function createPassthroughReasoningSummaryBlockRewrite(
   return createReasoningSummaryChannelBlockRewrite({ translatorBudget });
 }
 
+function rewriteReasoningSummaryJsonText(json: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    return json;
+  }
+  const rewritten = rewriteReasoningSummaryInJson(parsed);
+  return rewritten !== parsed ? JSON.stringify(rewritten) : json;
+}
+
 /** Project non-streaming JSON reasoning items when a third-party non-GPT passthrough route opts in. */
 export function rewritePassthroughReasoningSummaryJsonString(
   json: string,
@@ -51,12 +62,23 @@ export function rewritePassthroughReasoningSummaryJsonString(
   inboundWire: InboundWire,
 ): string {
   if (!shouldProjectPassthroughReasoningSummary(rawBody, provider, modelId, inboundWire)) return json;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(json);
-  } catch {
-    return json;
-  }
-  const rewritten = rewriteReasoningSummaryInJson(parsed);
-  return rewritten !== parsed ? JSON.stringify(rewritten) : json;
+  return rewriteReasoningSummaryJsonText(json);
+}
+
+/** Build paired SSE and JSON summary projection handlers for a passthrough turn. */
+export function createPassthroughReasoningSummary(
+  rawBody: unknown,
+  provider: OcxProviderConfig,
+  modelId: string,
+  inboundWire: InboundWire,
+  translatorBudget?: TranslatorBudget,
+): {
+  blockRewrite: SseBlockRewrite | undefined;
+  rewriteJson: (json: string) => string;
+} {
+  const enabled = shouldProjectPassthroughReasoningSummary(rawBody, provider, modelId, inboundWire);
+  return {
+    blockRewrite: enabled ? createReasoningSummaryChannelBlockRewrite({ translatorBudget }) : undefined,
+    rewriteJson: (json: string) => (enabled ? rewriteReasoningSummaryJsonText(json) : json),
+  };
 }
