@@ -24,6 +24,7 @@ import { applyThinkingDisplayPatchFields } from "./provider-thinking-display-pat
 import { applyOpenRouterRoutingPatchFields } from "./provider-openrouter-routing-patch";
 import { XAI_RESPONSES_OPT_IN_MODELS, XAI_RESPONSES_DEFAULT_VERSION } from "../../providers/xai-responses-opt-in";
 import { isPlainRecord } from "./shared";
+import { applyProviderForkPatchFields } from "../../fork/provider-management-fields";
 
 type ProviderPatchApplication =
   | { error: string }
@@ -459,30 +460,8 @@ export function applyProviderPatchFields(
   const compat = applyProviderCompatPatchFields(rawBody, next, name);
   if ("error" in compat) return { error: compat.error };
   if (compat.touched) touched = true;
-  if (Object.hasOwn(rawBody, "inferResponsesMessagePhaseModels")) {
-    const value = rawBody.inferResponsesMessagePhaseModels;
-    if (value === null) {
-      delete next.inferResponsesMessagePhaseModels;
-    } else {
-      const error = nonBlankStringArrayConfigError(value, "inferResponsesMessagePhaseModels");
-      if (error) return { error };
-      const models = normalizeNonBlankStringArray(value as string[]);
-      if (models.length > 0) next.inferResponsesMessagePhaseModels = models;
-      else delete next.inferResponsesMessagePhaseModels;
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "agentMessageFormat")) {
-    const value = rawBody.agentMessageFormat;
-    if (value === null) {
-      delete next.agentMessageFormat;
-    } else if (value === "preserve" || value === "user_message") {
-      next.agentMessageFormat = value;
-    } else {
-      return { error: "agentMessageFormat must be preserve, user_message, or null" };
-    }
-    touched = true;
-  }
+  const forkPatchError = applyProviderForkPatchFields(next, rawBody, () => { touched = true; });
+  if (forkPatchError) return forkPatchError;
 
   // headers is the one object-valued field in the mask. PATCH semantics merge it
   // shallowly into the existing block so a single fingerprint header can be added
