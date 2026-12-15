@@ -63,7 +63,7 @@ import {
   sessionLaneIdFromRequest, conversationIdFromResponsesRequest, sessionIdHeaderFromRequest,
   promotePromptCacheKeySession,
 } from "../request-log-conversation";
-import { contextPrincipalIdOf, resolveContextPrincipal } from "../auth-cors";
+import { contextPrincipalIdOf } from "../auth-cors";
 import { responseTurnMembership } from "./turn-membership";
 import { resolveSkillsSnapshotScopeKey, snapshotSkillsCatalogInBody } from "./skills-snapshot";
 import {
