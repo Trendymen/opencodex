@@ -1,7 +1,13 @@
+import { rememberProxyErrorMessage } from "../lib/client-error-body";
+import type { TranslatorBudget } from "../lib/translator-budget";
+import type { FunctionCallRepairSchemas } from "../responses/function-call-compat";
+import type { RoutedNamespaceToolAliases } from "../responses/namespace-tool-compat";
 import type { PassthroughDispatchInputs } from "../server/responses-passthrough-dispatch-types";
 import type { NativeReplayGuard } from "../server/responses/native-replay-guard";
-import type { OcxReasoningReplayScopeRef } from "../types";
+import type { OcxProviderConfig, OcxReasoningReplayScopeRef } from "../types";
+import { createKimiPlaintextAgentGuard, KIMI_PLAINTEXT_AGENT_ERROR_CODE, KIMI_PLAINTEXT_AGENT_ERROR_MESSAGE } from "./kimi-plaintext-agent-guard";
 import { bindKimiLocalReplayScope, containsRetainedKimiNativeReasoning, kimiReplayScopeForEndpoint, rememberKimiNativeReasoning } from "./kimi-reasoning-replay";
+import { createKimiSplitAgentCallRepair } from "./kimi-split-agent-call";
 
 type ReplayResponse = { id?: unknown; output?: unknown; status?: unknown };
 
@@ -59,4 +65,51 @@ export function createKimiPassthroughReplay(
     rememberPassthroughResponse?.(accepted as ReplayResponse);
   };
   return track;
+}
+
+export function createKimiDeliveryHandlers(options: {
+  provider: OcxProviderConfig;
+  modelId: string;
+  plaintextDecision: boolean | undefined;
+  schemas: FunctionCallRepairSchemas;
+  aliases: () => readonly RoutedNamespaceToolAliases[];
+  budget?: TranslatorBudget;
+  logCtx: object;
+}) {
+  const opaqueAgentGuard = createKimiPlaintextAgentGuard({
+    provider: options.provider,
+    modelId: options.modelId,
+    plaintextDecision: options.plaintextDecision,
+    schemas: options.schemas,
+    aliases: options.aliases,
+    budget: options.budget,
+    onRefusal: () => rememberProxyErrorMessage(options.logCtx, KIMI_PLAINTEXT_AGENT_ERROR_MESSAGE, {
+      status: 502,
+      type: "upstream_error",
+      code: KIMI_PLAINTEXT_AGENT_ERROR_CODE,
+    }),
+  });
+  const splitAgentCalls = createKimiSplitAgentCallRepair({
+    provider: options.provider,
+    modelId: options.modelId,
+    schemas: options.schemas,
+    budget: options.budget,
+  });
+  return {
+    active: splitAgentCalls !== undefined || opaqueAgentGuard !== undefined,
+    splitBlockRewrite: splitAgentCalls?.blockRewrite,
+    guardBlockRewrite: opaqueAgentGuard?.blockRewrite,
+    applyJson: (json: string): { ok: true; json: string } | { ok: false; response: Response } => {
+      let current = json;
+      if (splitAgentCalls) {
+        const repaired = splitAgentCalls.rewriteJson(current);
+        if (repaired === undefined) return { ok: false, response: splitAgentCalls.errorResponse() };
+        current = repaired;
+      }
+      if (opaqueAgentGuard?.rejectJson(current)) {
+        return { ok: false, response: opaqueAgentGuard.errorResponse() };
+      }
+      return { ok: true, json: current };
+    },
+  };
 }

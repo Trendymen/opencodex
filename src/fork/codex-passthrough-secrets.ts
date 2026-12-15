@@ -396,6 +396,47 @@ export function createCodexPassthroughPrivateDelivery(input: {
     guard ? readCodexPrivateErrorText(response, guard, input.upstream.signal, errorReadOptions) : Promise.resolve(fallback());
   const readErrorText = (response: Response, fallback: () => Promise<string>): Promise<string> =>
     guard ? readCodexPrivateErrorText(response, guard, input.upstream.signal, errorReadOptions) : fallback();
+  const resolveBody = (bodyOrGetter?: ReadableStream<Uint8Array> | null | (() => ReadableStream<Uint8Array> | null)) =>
+    typeof bodyOrGetter === "function" ? bodyOrGetter() : bodyOrGetter;
+  const protectHeadersResult = (
+    headers: Headers,
+    bodyOrGetter?: ReadableStream<Uint8Array> | null | (() => ReadableStream<Uint8Array> | null),
+  ): { ok: true; headers: Headers } | { ok: false; failed: Response } => {
+    if (!guard) return { ok: true, headers };
+    try { return { ok: true, headers: guard.protectHeaders(headers) }; }
+    catch (error) {
+      if (error instanceof CodexPrivateCredentialProtectionError) {
+        void resolveBody(bodyOrGetter)?.cancel(error).catch(() => {});
+        return { ok: false, failed: failure(error) };
+      }
+      throw error;
+    }
+  };
+  const protectJsonResult = (text: string): { ok: true; text: string } | { ok: false; failed: Response } => {
+    if (!guard) return { ok: true, text };
+    try { return { ok: true, text: guard.protectJson(text).text }; }
+    catch (error) {
+      if (error instanceof CodexPrivateCredentialProtectionError) return { ok: false, failed: failure(error) };
+      throw error;
+    }
+  };
+  const runProtected = async <T>(fn: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; failed: Response }> => {
+    try { return { ok: true, value: await fn() }; }
+    catch (error) {
+      if (error instanceof CodexPrivateCredentialProtectionError) return { ok: false, failed: failure(error) };
+      throw error;
+    }
+  };
+  const failUnclassifiedBody = (
+    bodyOrGetter: ReadableStream<Uint8Array> | null | (() => ReadableStream<Uint8Array> | null),
+  ): Response | undefined => {
+    if (!guard) return undefined;
+    const body = resolveBody(bodyOrGetter);
+    if (!body) return undefined;
+    const error = new CodexPrivateCredentialProtectionError("private-body-unreadable");
+    void body.cancel(error).catch(() => {});
+    return failure(error);
+  };
   const buildProtectedResponse = async (
     response: Response,
     headers: Headers,
@@ -412,5 +453,19 @@ export function createCodexPassthroughPrivateDelivery(input: {
       throw error;
     }
   };
-  return { guard, errorReadOptions, failure, protectSse, protectNativeSse, comboArgs, readErrorBody, readErrorText, buildProtectedResponse };
+  return {
+    guard,
+    errorReadOptions,
+    failure,
+    protectSse,
+    protectNativeSse,
+    comboArgs,
+    readErrorBody,
+    readErrorText,
+    protectHeadersResult,
+    protectJsonResult,
+    runProtected,
+    failUnclassifiedBody,
+    buildProtectedResponse,
+  };
 }

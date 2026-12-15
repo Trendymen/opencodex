@@ -1,11 +1,16 @@
 import type { OcxConfig, OcxParsedRequest } from "../types";
 import type { RouteResult } from "../router";
+import type { InboundWire } from "../providers/registry/types";
+import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers-destination";
 import { markLocalRequestLogRefusal, type RequestLogContext } from "../server/request-log";
 import type { PersistedUsageAttempt } from "../usage/log";
 import type { TranslatorBudget } from "../lib/translator-budget";
+import { formatErrorResponse } from "../bridge";
+import { markProxyError } from "../lib/client-error-body";
+import { failLinkTurnExpansion, markLinkTurnMissing, observeLinkTurnExpansion, type LinkTurnObserver } from "../server/link-turn";
 import type { CodexPassthroughPermissions } from "./codex-passthrough-contract";
 import { materializeCodexRequestSource, bindCodexRequestHistory, bindCodexRequestSourceItems, captureParsedCodexRequest, replayCodexSourceRecovery, CodexRecoveredInputUnavailableError, type CodexRequestSource } from "./codex-passthrough-source";
-import { codexPassthroughRequestSource, codexPassthroughSourceRequired, retainCodexPassthroughTurnSource, type CodexPassthroughTurn } from "./codex-passthrough-turn";
+import { codexPassthroughRequestSource, codexPassthroughSourceRequired, resolveCodexPassthroughAttempt, retainCodexPassthroughTurnSource, type CodexPassthroughTurn } from "./codex-passthrough-turn";
 import { expandPreviousResponseInput, previousResponseReplayFailure, markBodyNonPersistable } from "../responses/state";
 import { parseRequest } from "../responses/parser";
 import { sanitizeEncryptedContentInPlace, strictBackendEncryptedAgentTaskContentPart } from "../server/responses/encrypted-payload";
@@ -221,4 +226,125 @@ export async function prepareCanonicalCodexTurnAttempt(
     if (error instanceof CodexRecoveredInputUnavailableError) return { kind: "recovered_input_unavailable" };
     throw error;
   }
+}
+
+/** 检查请求是否已取消，并记录已解析的 Codex 请求源。 */
+export function captureAttachedCodexSource(
+  turn: CodexPassthroughTurn | undefined,
+  body: unknown,
+  budget: TranslatorBudget,
+  req: Request,
+  abortSignal?: AbortSignal,
+): boolean {
+  if (abortSignal?.aborted || req.signal.aborted) return false;
+  captureParsedCodexSource(turn, body, budget, req);
+  return true;
+}
+
+/** 构造读取入站 JSON 请求体时的 Codex 源记录选项。 */
+export function codexSourceDecodeOptions(
+  turn: CodexPassthroughTurn | undefined,
+  budget: TranslatorBudget,
+  req: Request,
+): { onDecodedJson?: (capture: Parameters<typeof retainCodexPassthroughTurnSource>[1]) => void } | undefined {
+  return codexPassthroughSourceRequired(turn)
+    ? { onDecodedJson: capture => retainCodexPassthroughTurnSource(turn, capture, budget, req) }
+    : undefined;
+}
+
+export interface FinalizeCanonicalCodexTurnPreparationParams extends CanonicalRequestPreparationContext {
+  turn: CodexPassthroughTurn | undefined;
+  inboundWire: InboundWire;
+  abortSignal?: AbortSignal;
+  deferredReplayFailure: ReturnType<typeof previousResponseReplayFailure>;
+  strictReplay: boolean;
+  recoveryAttempts: PersistedUsageAttempt[] | undefined;
+  linkTurn: LinkTurnObserver | undefined;
+  linkExpansionBody: unknown;
+  hasComboReplaySnapshot: boolean;
+  hasUnexpandedPreviousResponse: boolean;
+  onPermissions(permissions: CodexPassthroughPermissions | undefined): void;
+  onCancelled(): Response;
+  onRecoveredInputUnavailable(): Response;
+}
+
+export type FinalizeCanonicalCodexTurnPreparationResult =
+  | {
+    ok: true;
+    codexPermissions: CodexPassthroughPermissions | undefined;
+    commitCanonicalEffects: (() => void) | undefined;
+    hasUnexpandedPreviousResponse: boolean;
+  }
+  | { ok: false; response: Response };
+
+/** 判定规则生效后，完成规范 Codex 请求准备。 */
+export async function finalizeCanonicalCodexTurnPreparation(
+  params: FinalizeCanonicalCodexTurnPreparationParams,
+): Promise<FinalizeCanonicalCodexTurnPreparationResult> {
+  const codexPermissions = resolveCodexPassthroughAttempt(params.turn, {
+    providerName: params.route.providerName,
+    provider: params.route.provider,
+    inboundWire: params.inboundWire,
+  });
+  params.onPermissions(codexPermissions);
+  if (params.deferredReplayFailure) {
+    if (codexPermissions?.expandRequestHistory !== false) {
+      failLinkTurnExpansion(params.linkTurn, params.req, params.logCtx, params.linkExpansionBody, params.deferredReplayFailure.reason);
+      if (params.strictReplay || params.recoveryAttempts?.length) {
+        recordCodexContinuationRefusal(params.logCtx, params.route, params.recoveryAttempts, params.deferredReplayFailure.code);
+      }
+      return {
+        ok: false,
+        response: markProxyError(formatErrorResponse(
+          400,
+          params.deferredReplayFailure.code,
+          "Continuation state is unavailable or corrupt; resend the full conversation without previous_response_id.",
+        )),
+      };
+    }
+    if (!params.hasComboReplaySnapshot) {
+      observeLinkTurnExpansion(params.linkTurn, params.req, params.logCtx, params.linkExpansionBody, "unexpanded");
+    }
+  }
+  let commitCanonicalEffects: (() => void) | undefined;
+  let hasUnexpandedPreviousResponse = params.hasUnexpandedPreviousResponse;
+  if (params.turn !== undefined && params.inboundWire === "responses" && isCanonicalOpenAiForwardProvider(params.route.provider)) {
+    const attempt = await prepareCanonicalCodexTurnAttempt(params.turn, codexPermissions, params.abortSignal, {
+      req: params.req,
+      config: params.config,
+      route: params.route,
+      logCtx: params.logCtx,
+      translatorBudget: params.translatorBudget,
+      replayThreadId: params.replayThreadId,
+      replayOwnerKey: params.replayOwnerKey,
+      skillsScopeKey: params.skillsScopeKey,
+      previousParsed: params.previousParsed,
+      modelOverride: params.modelOverride,
+      deferredGuidanceReasoning: params.deferredGuidanceReasoning,
+      adoptParsedRequest: params.adoptParsedRequest,
+    });
+    if (attempt.kind === "cancelled") return { ok: false, response: params.onCancelled() };
+    if (attempt.kind === "source_unavailable") {
+      return {
+        ok: false,
+        response: formatErrorResponse(503, "codex_request_source_unavailable", "Original Codex request source is unavailable; retry the request."),
+      };
+    }
+    if (attempt.kind === "continuation_unavailable") {
+      markLinkTurnMissing(params.logCtx);
+      recordCodexContinuationRefusal(params.logCtx, params.route, params.recoveryAttempts, "previous_response_not_found");
+      return { ok: false, response: markProxyError(formatErrorResponse(400, "previous_response_not_found", attempt.message)) };
+    }
+    if (attempt.kind === "recovered_input_unavailable") {
+      return { ok: false, response: params.onRecoveredInputUnavailable() };
+    }
+    commitCanonicalEffects = attempt.commitPreparedEffects;
+    hasUnexpandedPreviousResponse = attempt.hasUnexpandedPreviousResponse;
+  }
+  return {
+    ok: true,
+    codexPermissions,
+    commitCanonicalEffects,
+    hasUnexpandedPreviousResponse,
+  };
 }
