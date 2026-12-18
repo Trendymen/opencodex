@@ -32,7 +32,7 @@ import { isMetaAiResponsesDestination, rewriteMuseToolNamesForUpstream } from ".
 import { NATIVE_GPT62_ASTRA_MODEL, NATIVE_GPT62_SOL_MODEL, NATIVE_GPT63_ASTRA_MODEL } from "../../codex/catalog/native-models";
 import { buildResponsesTransport } from "./transport";
 import { isOfficialFlexModel } from "../../providers/openai-flex";
-import { isOfficialOpenAiResponsesDestination } from "../../providers/openai-tiers-destination";
+import { isOfficialOpenAiResponsesDestination, isOpenAiOrChatGptHost } from "../../providers/openai-tiers-destination";
 export { FORWARD_HEADERS } from "./transport";
 import { collectFunctionCallRepairSchemas } from "../../responses/function-call-compat";
 import { agentMessageConversionOptions } from "../../fork/agent-message-format";
@@ -570,6 +570,7 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         isXaiSchemaTarget(provider),
         parsed._chatCompletionsInput === true && isOpenAiOperatedResponsesDestination(provider),
         !isOpenAiOperatedResponsesDestination(provider)
+          && !isOpenAiOrChatGptHost(provider.baseUrl)
           && !((provider.authMode ?? "key") === "key" && provider.allowEncryptedV2AgentTasks === true),
       ) : compactionBody;
       let finalBody = normalizeParameters ? stripDisabledVerbosity(
