@@ -118,10 +118,15 @@ function preserveCanonicalRequestState(
   next.options.tierDecision = previous.options.tierDecision;
   next.options.tierObservation = previous.options.tierObservation;
   next.options.serviceTier = previous.options.serviceTier;
+  next.options.jevQuotaPacing = previous.options.jevQuotaPacing;
   next.options.hideThinkingSummary = previous.options.hideThinkingSummary;
   next.options.hideRawReasoning = previous.options.hideRawReasoning;
   const raw = next._rawBody as Record<string, unknown>;
   const normalized = previous._rawBody as Record<string, unknown>;
+  if (previous.options.jevQuotaPacing !== undefined || previous.options.tierDecision?.kind === "drop") {
+    if (normalized.service_tier === undefined) delete raw.service_tier;
+    else raw.service_tier = normalized.service_tier;
+  }
   if (permissions.normalizeRequestParameters) {
     if (raw.store === undefined && normalized.store !== undefined) raw.store = normalized.store;
     if (normalized.reasoning !== undefined) raw.reasoning = normalized.reasoning;
