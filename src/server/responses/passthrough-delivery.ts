@@ -1762,7 +1762,7 @@ export async function deliverPassthroughResponse(
             || usesVolcengineAgentPlanResponses(route.provider)))
           ? repairResponsesSnapshotJson(plaintextRestore.value, nativeExchange.outboundRequestBody)
           : plaintextRestore.value;
-        // Only canonical ChatGPT passthrough opts into JSON field backfill; third-party non-streaming JSON stays verbatim.
+        // Third-party JSON already backfills via normalizeFunctionCompletionJson; keep this post-repair pass canonical-only.
         const fields = codexPermissions?.backfillResponseFields ? backfillResponsesFieldsJson(snapshotRepaired) : snapshotRepaired;
         const repaired = codexPermissions?.repairResponseToolCalls === false ? fields : repairFunctionCallsInJson(fields, functionRepairSchemas);
         const modelRewritten = parsed._responseModelId !== undefined && parsed._responseModelId !== parsed.modelId
