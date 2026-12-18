@@ -129,9 +129,11 @@ export function isOpenAiOperatedResponsesDestination<T extends OpenAiDestination
 }
 
 /** Opt-in V2 message compilation; independent of forwarding caller credentials. */
-export function supportsPlaintextV2AgentMessages(provider: OcxProviderConfig): boolean {
+export function supportsPlaintextV2AgentMessages<T extends OpenAiDestinationShape>(provider: T): boolean {
+  const experimentalPlaintext = (globalThis as { process?: { env?: Record<string, string | undefined> } })
+    .process?.env?.OPENCODEX_EXPERIMENTAL_API_V2_PLAINTEXT === "1";
   return isCanonicalOpenAiForwardProvider(provider)
-    || (process.env.OPENCODEX_EXPERIMENTAL_API_V2_PLAINTEXT === "1"
+    || (experimentalPlaintext
       && (provider.authMode ?? "key") === "key" && isOpenAiOperatedResponsesDestination(provider));
 }
 

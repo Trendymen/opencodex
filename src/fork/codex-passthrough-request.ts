@@ -1,7 +1,7 @@
 import type { OcxConfig, OcxParsedRequest } from "../types";
 import type { RouteResult } from "../router";
 import type { InboundWire } from "../providers/registry/types";
-import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers-destination";
+import { isCanonicalOpenAiForwardProvider, supportsPlaintextV2AgentMessages } from "../providers/openai-tiers-destination";
 import { markLocalRequestLogRefusal, type RequestLogContext } from "../server/request-log";
 import type { PersistedUsageAttempt } from "../usage/log";
 import type { TranslatorBudget } from "../lib/translator-budget";
@@ -170,7 +170,7 @@ export async function prepareCanonicalCodexRequest(source: CodexRequestSource, p
     context.adoptParsedRequest(parsed);
     parsed._plaintextV2AgentMessages = shouldPreparePlaintextV2AgentMessages({
       enabled: parsed._plaintextV2Decision === true && isPlaintextV2AgentMessagesEnabledForModel(context.config, requestedModel),
-      inboundWire: "responses", canonicalChatGpt: true, requestBody: parsed._rawBody,
+      inboundWire: "responses", supportedDestination: supportsPlaintextV2AgentMessages(context.route.provider), requestBody: parsed._rawBody,
     });
     if (parsed._plaintextV2AgentMessages) parsed._plaintextV2EverPrepared = true;
     if (permissions.normalizeRequestParameters) await applyRoutedMultiAgentGuidance(parsed, context.route, context.config, context.deferredGuidanceReasoning);
