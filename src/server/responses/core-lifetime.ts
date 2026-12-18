@@ -48,16 +48,15 @@ export const UPSTREAM_JSON_BODY_READ_OPTIONS = {
 
 
 
+export function carryWrappedResponseMarkers(source: Response, target: Response): Response {
+  if (isNativePassthroughSseResponse(source)) markNativePassthroughSseResponse(target);
+  if (isEagerRelaySseResponse(source)) markEagerRelaySseResponse(target);
+  if (isPreinspectedJsonResponse(source)) markPreinspectedJsonResponse(target);
+  return carryLifetimeMarkers(source, target);
+}
+
 export function finalizeOwnedTranslatorBudget(response: Response, budget: TranslatorBudget, signal?: AbortSignal): Response {
-  const finalizedResponse = finalizeTranslatorBudgetResponse(response, budget, signal);
-  if (isNativePassthroughSseResponse(response)) {
-    markNativePassthroughSseResponse(finalizedResponse);
-  }
-  if (isEagerRelaySseResponse(response)) {
-    markEagerRelaySseResponse(finalizedResponse);
-  }
-  if (isPreinspectedJsonResponse(response)) markPreinspectedJsonResponse(finalizedResponse);
-  return carryLifetimeMarkers(response, finalizedResponse);
+  return carryWrappedResponseMarkers(response, finalizeTranslatorBudgetResponse(response, budget, signal));
 }
 
 /** Release a serving-account slot when the client body ends, errors or is cancelled. */
@@ -77,11 +76,8 @@ export function finalizeAccountLease(response: Response, release: () => void, on
     async cancel(reason) { onCancel?.(); try { await reader.cancel(reason); } finally { finish(); } },
   }, pacedQueuingStrategy(response.body)));
   const wrapped = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
-  if (isNativePassthroughSseResponse(response)) markNativePassthroughSseResponse(wrapped);
-  if (isEagerRelaySseResponse(response)) markEagerRelaySseResponse(wrapped);
-  if (isPreinspectedJsonResponse(response)) markPreinspectedJsonResponse(wrapped);
   // Retained compaction delivers through this lease wrapper; keep a local cooldown refusal local (#7850).
-  return carryLifetimeMarkers(response, wrapped);
+  return carryWrappedResponseMarkers(response, wrapped);
 }
 
 function carryLifetimeMarkers(source: Response, target: Response): Response {

@@ -394,10 +394,14 @@ export function buildWarmupCompletionFrames(frame: Record<string, unknown>): str
   ];
 }
 
-export function sendTextFrame(ws: ServerWebSocket<WsData>, payload: string): void {
-  if (ws.readyState !== OPEN) throw new WsSendDroppedError();
+function consumeBeforeFirstSend(ws: ServerWebSocket<WsData>): void {
   const beforeSend = ws.data.beforeFirstSend;
   if (beforeSend) { ws.data.beforeFirstSend = undefined; beforeSend(); }
+}
+
+export function sendTextFrame(ws: ServerWebSocket<WsData>, payload: string): void {
+  if (ws.readyState !== OPEN) throw new WsSendDroppedError();
+  consumeBeforeFirstSend(ws);
   const result = ws.send(payload);
   if (result === 0) throw new WsSendDroppedError();
   // Bun returns -1 when queued with backpressure. That is accepted; a later 0 is the hard failure.
@@ -802,7 +806,7 @@ export async function sendResponseToWebSocket(
   if (!response.ok) {
     const failure = codexLocalFailure(response);
     if (failure && permissions?.localErrorPolicies.transportErrorMapping === false && decideCodexLocalError(permissions, failure).kind === "gateway") {
-      void response.body?.cancel().catch(() => {}); ws.close(1011, "Upstream connection failed"); options.onTerminal?.("failed"); return;
+      void response.body?.cancel().catch(() => {}); consumeBeforeFirstSend(ws); ws.close(1011, "Upstream connection failed"); options.onTerminal?.("failed"); return;
     }
     const previous = ws.data.cancel;
     const abort = new AbortController();
@@ -815,7 +819,7 @@ export async function sendResponseToWebSocket(
       const result = await readBoundedResponseBody(response, { signal: abort.signal }).catch(() => undefined);
       if (abort.signal.aborted || !isCurrent()) return;
       if (!result?.displaySafe || result.truncated || result.oversized) {
-        ws.close(1011, "Upstream error body could not be read safely"); options.onTerminal?.("failed"); return;
+        consumeBeforeFirstSend(ws); ws.close(1011, "Upstream error body could not be read safely"); options.onTerminal?.("failed"); return;
       }
       const frame = buildWsErrorFrame(response.status, errorPayloadFromText(result.text), response.headers);
       const refusal = isProxyError(response) ? response.headers.get(WORKFLOW_LOCAL_REFUSAL_HEADER) : null;
@@ -828,7 +832,7 @@ export async function sendResponseToWebSocket(
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   if (!response.body) {
     options.onTerminal?.("incomplete");
-    if (permissions?.synthesizeTerminalFailure === false) { ws.close(1011, "Upstream response has no body"); return; }
+    if (permissions?.synthesizeTerminalFailure === false) { consumeBeforeFirstSend(ws); ws.close(1011, "Upstream response has no body"); return; }
     sendJsonFrame(ws, buildWsErrorFrame(502, {
       type: "protocol_error",
       code: "websocket_protocol_error",
