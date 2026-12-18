@@ -1,5 +1,5 @@
 import { markProxyError, rememberProxyErrorMessage } from "../../lib/client-error-body";
-import { carryCodexPassthroughResponse, markCodexPassthroughResponse, markCodexPassthroughAttemptResponse } from "../../fork/codex-passthrough-turn";
+import { markCodexPassthroughResponse, markCodexPassthroughAttemptResponse } from "../../fork/codex-passthrough-turn";
 import { supportsNativeResponsesCompactionTrigger } from "../../providers/openai-tiers";
 import type { OcxConfig } from "../../types";
 import type { RequestLogContext } from "../request-log";
@@ -31,7 +31,7 @@ import { responsesHasInstructionImage } from "../../adapters/claude-cli/instruct
 import { markResponseNonReplayable } from "../../lib/upstream-retry";
 import { localAcpPreflightResponse } from "./vibe-acp-preflight";
 import { commandCodeDecisionRouteRefusal } from "./command-code-decision-refusal";
-import { runTurnAdapterSseResponses } from "./core-lifetime";
+import { carryWrappedResponseMarkers } from "./core-lifetime";
 import { wrapSessionInspectorResponse } from "../../session-inspector/request-log-hook";
 import { COMPACT_CONTEXT_UNAVAILABLE_MESSAGE } from "./core-replay";
 import { compactReplayInputSnapshot, routedCompactLacksReadableHistory } from "./compact-readable-guard";
@@ -187,11 +187,7 @@ export async function handleResponsesInner(
     const response = await execute();
     const delivered = finish(retention ? retention.deliver(response) : response);
     const wrapped = wrapSessionInspectorResponse(logCtx, delivered, "openai-responses");
-    if (wrapped !== delivered) {
-      if (runTurnAdapterSseResponses.has(delivered)) runTurnAdapterSseResponses.add(wrapped);
-      carryCodexPassthroughResponse(delivered, wrapped);
-    }
-    return wrapped;
+    return wrapped !== delivered ? carryWrappedResponseMarkers(delivered, wrapped) : wrapped;
   } catch (error) {
     retention?.dispose();
     if (error instanceof InvalidRetainedCompactionSummary) return finish(formatErrorResponse(502, "invalid_compaction_summary", error.message));
