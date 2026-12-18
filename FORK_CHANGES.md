@@ -82,7 +82,7 @@
 | | `snapshotSkillsCatalog` | 按既有 skills 设置应用 skills 目录快照 |
 | | `rewriteAnnotationInstructions` | 将识别的 Codex annotation 说明改写为裸指令 |
 | | `bridgeLiteMetadata` | 仅在构造 canonical 上游 WS 帧时映射有效 Lite header（显式 HTTP 值优先） |
-| **Response（8）** | `backfillResponseFields` | 回填缺失 item ID、消息状态与文本注解（含 canonical 非流式 Responses；第三方非流式 JSON 保持上游原样） |
+| **Response（8）** | `backfillResponseFields` | 回填缺失 item ID、消息状态与文本注解（含非流式 Responses） |
 | | `repairResponseToolCalls` | 已授权工具调用修复（沿用官方 namespace 规范化与未声明拒绝条件） |
 | | `redactUpstreamErrors` | 通用上游错误脱敏与归一化（关闭不影响私有凭据保护） |
 | | `privateSseReadDeadline` | 私有 SSE 首输出及不完整块固定 5 秒期限（关闭改用 `stallTimeoutSec`） |
