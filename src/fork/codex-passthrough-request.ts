@@ -102,6 +102,7 @@ function preserveCanonicalRequestState(
     _reasoningReplayScope: previous._reasoningReplayScope,
     _admissionPrincipalId: previous._admissionPrincipalId,
     _promptCacheKeyIsSharedCohort: previous._promptCacheKeyIsSharedCohort,
+    _promotedPromptCacheSessionId: previous._promotedPromptCacheSessionId,
     _nativeReasoningRetention: previous._nativeReasoningRetention,
     _cursorIsolateConversation: previous._cursorIsolateConversation,
     _memoryModelPhase: previous._memoryModelPhase,
