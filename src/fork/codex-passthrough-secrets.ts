@@ -1,5 +1,5 @@
-import { SENSITIVE_KEY_PATTERN } from "../lib/redact";
-import { isProviderHeaderReference, isResolvedProviderHeaderSecret, resolvedProviderHeaderSecretsWithin, resolveProviderHeaderValue } from "../providers/provider-header-resolve";
+import { REDACTED_SECRET, SENSITIVE_KEY_PATTERN } from "../lib/redact";
+import { CREDENTIAL_SUBSTRING_MIN_LENGTH, SecretIndex, credentialComponents, maskSecretSpans } from "../lib/outbound-credential-registry";
 import { readBoundedResponseBody, readBoundedResponseBytes, boundedBodyDecodeFailure, BOUNDED_BODY_MAX_BYTES, BOUNDED_BODY_TIMEOUT_MS, type BoundedBodyOptions } from "../lib/bounded-body";
 import { TranslatorBudgetExceededError, type TranslatorBudget } from "../lib/translator-budget";
 import { ExplicitBodyStallError, guardResponseBodyInactivity } from "../lib/response-body-inactivity";
@@ -7,7 +7,6 @@ import { isLocalUpstream } from "../lib/local-upstream";
 import { resolveStallTimeoutMs } from "../stall-timeout";
 import type { AdapterRequest } from "../adapters/base";
 import type { CodexAuthContext } from "../codex/auth-context";
-import { createOutboundCredentialMask } from "../server/responses/terminal-error-redaction";
 import { createSseBlockBuffer, sseDataPayload, replaceSseDataPayload, type SseBlockRewrite } from "../server/sse-payload-rewrite";
 
 export type PrivateCredentialSource = "caller" | "pool" | "stored-main" | "configuration";
@@ -47,6 +46,27 @@ function maskPrivateReadError(error: unknown, guard: CodexPrivateCredentialGuard
   return safe;
 }
 
+const BRACED_ENV_REF = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
+const BARE_ENV_REF = /^\$([A-Za-z_][A-Za-z0-9_]*)$/;
+const CREDENTIAL_HEADER_SEGMENT = /(?:^|[-_])(?:api[-_]?key|key|secret|passwd|password|credentials?|auth|token)(?:$|[-_])/i;
+const PROTOCOL_WORD = /^[A-Za-z._]+$/;
+
+function isSensitiveHeaderName(name: string): boolean {
+  return SENSITIVE_KEY_PATTERN.test(name) || CREDENTIAL_HEADER_SEGMENT.test(name);
+}
+
+function resolveConfiguredHeaderValue(rawValue: string): { isEnvRef: boolean; value: string | undefined } {
+  const name = BRACED_ENV_REF.exec(rawValue)?.[1] ?? BARE_ENV_REF.exec(rawValue)?.[1];
+  if (name === undefined) return { isEnvRef: false, value: rawValue };
+  const resolved = Object.hasOwn(process.env, name) ? process.env[name] : undefined;
+  return { isEnvRef: true, value: typeof resolved === "string" ? resolved : undefined };
+}
+
+function withEscapedSpelling(part: string): string[] {
+  const escaped = JSON.stringify(part).slice(1, -1);
+  return escaped === part ? [part] : [part, escaped];
+}
+
 function credential(name: string, value: string): string {
   return /^(?:authorization|proxy-authorization)$/i.test(name) ? value.replace(/^\S+\s+/, "") : value;
 }
@@ -70,24 +90,45 @@ export function createCodexPrivateCredentialGuard(input: {
   configuredHeaders?: Readonly<Record<string, string>>; translatorBudget: TranslatorBudget;
 }): CodexPrivateCredentialGuard | undefined {
   const normalize = (name: string, value: string | null): string | null => value === null ? null : new Headers([[name, value]]).get(name);
+  const tryNormalize = (name: string, value: string | null): string | null => {
+    try { return normalize(name, value); }
+    catch (error) { if (error instanceof TypeError) return null; throw error; }
+  };
   const privateHeaders: Record<string, string> = {};
   const wireHeaders = input.outboundHeaders instanceof Headers ? input.outboundHeaders : new Headers(input.outboundHeaders);
   const configuredGroups = new Map<string, Array<[string, string, boolean]>>();
+  const envRefKeys = new Set<string>();
+  const envRefSecretsByKey = new Map<string, Set<string>>();
+  const requestEnvSecrets = new Set<string>();
   for (const [name, rawConfigValue] of Object.entries(input.configuredHeaders ?? {})) {
     const key = name.toLowerCase();
     if (input.sources.get(key) !== "configuration") continue;
-    const isEnvRef = isProviderHeaderReference(rawConfigValue);
-    const resolvedValue = resolveProviderHeaderValue(rawConfigValue);
+    const { isEnvRef, value: resolvedValue } = resolveConfiguredHeaderValue(rawConfigValue);
     if (resolvedValue === undefined) continue;
     const group = configuredGroups.get(key) ?? []; group.push([name, resolvedValue, isEnvRef]); configuredGroups.set(key, group);
+    if (isEnvRef) {
+      const normalizedVal = tryNormalize(name, resolvedValue);
+      const cred = normalizedVal ? credential(name, normalizedVal) : "";
+      if (cred) {
+        envRefKeys.add(key);
+        const set = envRefSecretsByKey.get(key) ?? new Set<string>();
+        set.add(cred);
+        envRefSecretsByKey.set(key, set);
+        requestEnvSecrets.add(cred);
+        if (normalizedVal) requestEnvSecrets.add(normalizedVal);
+      }
+    }
   }
-  const held = new Set([...input.callerHeaders]
-    .filter(([name, value]) => SENSITIVE_KEY_PATTERN.test(name) || isResolvedProviderHeaderSecret(normalize(name, value)!))
-    .map(([name, value]) => credential(name, normalize(name, value)!)));
+  const held = new Set<string>();
+  for (const [name, rawVal] of input.callerHeaders) {
+    const value = tryNormalize(name, rawVal);
+    if (!value) continue;
+    if (isSensitiveHeaderName(name)) held.add(credential(name, value));
+    if (requestEnvSecrets.has(value)) held.add(value);
+  }
   const matchedGroups = new Set<string>();
   for (const [name, group] of configuredGroups) {
-    if (!group.some(([memberName, memberValue, isEnvRef]) =>
-      SENSITIVE_KEY_PATTERN.test(memberName) || isEnvRef || isResolvedProviderHeaderSecret(memberValue))) continue;
+    if (!group.some(([memberName, , isEnvRef]) => isSensitiveHeaderName(memberName) || isEnvRef)) continue;
     const wire = normalize(name, wireHeaders.get(name));
     if (wire === null) continue;
     let configured: string | null;
@@ -97,32 +138,49 @@ export function createCodexPrivateCredentialGuard(input: {
     matchedGroups.add(name);
     if (wire === normalize(name, input.callerHeaders.get(name))) continue;
     for (const [key, resolvedVal, isEnvRef] of group) {
-      if (!SENSITIVE_KEY_PATTERN.test(key) && !isEnvRef && !isResolvedProviderHeaderSecret(resolvedVal)) continue;
-      const value = normalize(key, resolvedVal)!;
-      if (value && !held.has(credential(key, value))) privateHeaders[key] = value;
+      if (!isSensitiveHeaderName(key) && !isEnvRef) continue;
+      const value = tryNormalize(key, resolvedVal);
+      const cred = value ? credential(key, value) : "";
+      if (value && cred && !held.has(cred)) privateHeaders[key] = value;
     }
   }
   const outbound = input.outboundHeaders instanceof Headers ? [...input.outboundHeaders] : Object.entries(input.outboundHeaders);
   let embeddedIndex = 0;
   for (const [name, rawValue] of outbound) {
-    const source = input.sources.get(name.toLowerCase()) ?? input.sources.get(name);
-    if (!source || source === "caller" || matchedGroups.has(name.toLowerCase())
+    const lower = name.toLowerCase();
+    const source = input.sources.get(lower) ?? input.sources.get(name);
+    if (!source || source === "caller" || matchedGroups.has(lower)
       || normalize(name, wireHeaders.get(name)) === normalize(name, input.callerHeaders.get(name))) continue;
     const value = normalize(name, rawValue)!;
     if (!value) continue;
-    const wholeProtected = SENSITIVE_KEY_PATTERN.test(name) || isResolvedProviderHeaderSecret(value);
+    const wholeProtected = isSensitiveHeaderName(name);
     const wholeCred = wholeProtected ? credential(name, value) : undefined;
     if (wholeProtected && wholeCred && !held.has(wholeCred)) privateHeaders[name] = value;
-    for (const secret of resolvedProviderHeaderSecretsWithin(value)) {
-      if (secret !== wholeCred && !held.has(secret)) privateHeaders[`__resolved_env_${embeddedIndex++}`] = secret;
+    if (source === "configuration" && envRefKeys.has(lower)) {
+      for (const secret of envRefSecretsByKey.get(lower) ?? []) {
+        if (value.includes(secret) && secret !== wholeCred && !held.has(secret)) {
+          privateHeaders[`__resolved_env_${embeddedIndex++}`] = secret;
+        }
+      }
     }
   }
-  if (!Object.keys(privateHeaders).length) return undefined;
-  const literalMask = createOutboundCredentialMask(privateHeaders);
+  const encodedParts = [...new Set(Object.entries(privateHeaders).map(([name, value]) => credential(name, value)).filter(Boolean))]
+    .sort((a, b) => b.length - a.length);
+  if (!encodedParts.length) return undefined;
+  const literalSecrets = Object.entries(privateHeaders).flatMap(([name, value]) => {
+    const cred = credential(name, value);
+    if (!cred) return [];
+    const parts = new Set([
+      cred,
+      ...credentialComponents(value).filter(part => part.length >= CREDENTIAL_SUBSTRING_MIN_LENGTH && !PROTOCOL_WORD.test(part)),
+    ]);
+    return [...parts].flatMap(withEscapedSpelling);
+  });
+  const secretIndex = new SecretIndex(literalSecrets);
+  const literalMask = (text: string): string => maskSecretSpans(text, REDACTED_SECRET, secretIndex);
   const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const jsonEscapes: Record<string, string> = { '"': '\\"', "\\": "\\\\", "/": "\\/", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t" };
-  const encodedSecrets = new RegExp(Object.entries(privateHeaders).map(([name, value]) => credential(name, value))
-    .sort((a, b) => b.length - a.length).map(secret => secret.split("").map(letter => {
+  const encodedSecrets = new RegExp(encodedParts.map(secret => secret.split("").map(letter => {
       const unicode = letter.charCodeAt(0).toString(16).padStart(4, "0").replace(/[a-f]/g, hex => `[${hex}${hex.toUpperCase()}]`);
       return `(?:${escaped(letter)}|\\\\u${unicode}${jsonEscapes[letter] ? `|${escaped(jsonEscapes[letter]!)}` : ""})`;
     }).join("")).join("|"), "g");
