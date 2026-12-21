@@ -79,10 +79,13 @@ export function createKimiPlaintextAgentGuard(options: {
     if (!isRecord(item) || item.type !== "function_call" || typeof item.name !== "string") return false;
     let namespace = item.namespace;
     let name = item.name;
-    if (!Object.hasOwn(item, "namespace")) {
-      for (const aliases of options.aliases()) {
-        const identity = aliases.get(name);
-        if (identity?.kind === "function") { namespace = identity.namespace; name = identity.name; break; }
+    for (const aliases of options.aliases()) {
+      const identity = aliases.get(name);
+      if (identity?.kind === "function"
+        && (!Object.hasOwn(item, "namespace") || namespace === null || namespace === undefined || namespace === identity.namespace)) {
+        namespace = identity.namespace;
+        name = identity.name;
+        break;
       }
     }
     if (namespace !== "collaboration" || !COLLABORATION_MESSAGE_NAMES.has(name)) return false;
