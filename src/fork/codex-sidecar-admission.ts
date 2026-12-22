@@ -18,11 +18,12 @@ import type { OcxConfig } from "../types";
 import { convertedResponsePeerAddress } from "./model-conversion-http";
 
 export function resolveLoopbackSidecarBearer(
+  ingress: string,
   headers: Headers,
   config: OcxConfig,
   admission: DataPlaneAdmission | null,
 ): DataPlaneAdmission | null {
-  if (admission?.source !== "loopback" || headers.get("x-opencodex-api-key")?.trim()) return admission;
+  if (ingress !== "public" || admission?.source !== "loopback" || headers.get("x-opencodex-api-key")?.trim()) return admission;
   const authorization = parseAuthorizationScheme(headers.get("authorization"));
   if (authorization.kind !== "bearer") return admission;
   return resolveDataPlaneAdmissionSecret(authorization.token, config, "bearer") ?? admission;

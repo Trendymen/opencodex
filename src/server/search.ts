@@ -132,14 +132,15 @@ export async function handleSearch(
   const accountNamespace = typeof model === "string"
     ? codexAccountNamespaceForModel(config.codexAccountNamespaces, model)
     : undefined;
-  const requestedModel = accountNamespace && typeof model === "string" ? model.slice(accountNamespace.length + 1) : model;
-  try {
-    if (admission?.source !== "bearer" || requestedModel === NATIVE_RESERVE_MODEL) {
-      validateForwardAdmissionCredential(req.headers, config);
+  // Ingress already validated this bearer as a proxy admission key. The sidecar resolver
+  // keeps it non-forwardable and materializes the selected stored ChatGPT credential.
+  // Other callers still owe the forwarding guard, including calls without admission.
+  if (admission?.source !== "bearer") {
+    try { validateForwardAdmissionCredential(req.headers, config); }
+    catch (err) {
+      if (err instanceof ForwardAdmissionCredentialError) return formatErrorResponse(401, "authentication_error", err.message);
+      throw err;
     }
-  } catch (err) {
-    if (err instanceof ForwardAdmissionCredentialError) return formatErrorResponse(401, "authentication_error", err.message);
-    throw err;
   }
 
   let exactAccount: ExactOpenAiSidecarAccount | undefined;
@@ -150,7 +151,6 @@ export async function handleSearch(
       if (!route.codexAccountId || route.codexAccountNamespace !== accountNamespace) {
         return formatErrorResponse(400, "invalid_request_error", "Invalid Codex account-qualified search model");
       }
-      if (route.modelId === NATIVE_RESERVE_MODEL) validateForwardAdmissionCredential(req.headers, config);
       // This branch resolves a model through the router and bills the account it
       // names, so a scoped key is held to the same destination rule it is held
       // to on the inference path.
@@ -181,7 +181,10 @@ export async function handleSearch(
     return handleAlphaSearchSidecarFallback(body, config, req.signal, logCtx, admission);
   }
 
-  const substituteMainForAdmissionBearer = admission?.source === "bearer" && candidates[0]?.accountMode === "direct" && !exactAccount;
+  const substituteMainForAdmissionBearer = admission?.source === "bearer"
+    && candidates[0]?.accountMode === "direct"
+    && !exactAccount
+    && model !== NATIVE_RESERVE_MODEL;
   let openAiDenial: Response | undefined;
   let searchModel = requestedSearchModel;
   if (!accountNamespace) {
@@ -249,8 +252,11 @@ export async function handleSearch(
       if (alternative) return alternative;
     }
     if (openAiDenial) return openAiDenial;
-    if (err instanceof CodexMainSubstitutionUnavailableError || err instanceof ForwardAdmissionCredentialError) {
-      return formatErrorResponse(401, "authentication_error", new ForwardAdmissionCredentialError().message);
+    if (err instanceof CodexMainSubstitutionUnavailableError) {
+      return formatErrorResponse(401, "authentication_error", "web search relay needs ChatGPT auth (Authorization header)");
+    }
+    if (err instanceof ForwardAdmissionCredentialError) {
+      return formatErrorResponse(401, "authentication_error", err.message);
     }
     if (err instanceof CodexInstallationIdUnavailableError) return formatErrorResponse(503, "server_busy", err.message);
     if (err instanceof CodexAccountCooldownError) {
@@ -260,7 +266,7 @@ export async function handleSearch(
       const gate = nativeMainStartupGateSnapshot();
       if (substituteMainForAdmissionBearer
         && gate.status === "blocked" && (gate.reason === "foreign-ownership" || gate.reason === "ownership-unknown")) {
-        return formatErrorResponse(401, "authentication_error", new ForwardAdmissionCredentialError().message);
+        return formatErrorResponse(401, "authentication_error", "web search relay needs ChatGPT auth (Authorization header)");
       }
       return codexMainProfileDrainingResponse();
     }

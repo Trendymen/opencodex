@@ -212,7 +212,7 @@ import { createNestedExecCallRepairBlockRewrite, createNestedExecClientOutcomeBl
 import { repairNestedExecCallsInJson } from "../../responses/nested-exec-call-repair";
 import { createPassthroughResponsesDebugHelper } from "../../fork/inbound-response-debug";
 import { resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
-import { buildPassthroughClientCacheBlockRewrite, codexRawJsonSse, relayUnmodifiedCodexSse, replayBufferedSse, syncPassthroughUpstreamHttpStatus } from "../../fork/codex-passthrough-response";
+import { buildPassthroughClientCacheBlockRewrite, codexRawJsonSse, relayUnmodifiedCodexSse, syncPassthroughUpstreamHttpStatus } from "../../fork/codex-passthrough-response";
 import { markCodexOverloadSource, resolvePassthroughCodexOverloadSource } from "../../fork/codex-overload-provenance";
 import { createCodexPassthroughPrivateDelivery } from "../../fork/codex-passthrough-secrets";
 import { createKimiDeliveryHandlers } from "../../fork/kimi-passthrough-response";

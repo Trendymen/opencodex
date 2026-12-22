@@ -811,7 +811,7 @@ export function previewCodexAccountForRequest(
 /** Read-only Pool choice for fallback authorization. Undefined means a mutable decision would be required. */
 export function previewCodexHardLockSelection(
   threadId: string | null, config: OcxConfig, now: number, quotaScope: CodexQuotaScope | undefined,
-  options: CodexAccountUsabilityOptions, lineage?: CodexThreadLineage,
+  options: CodexAccountSelectionOptions, lineage?: CodexThreadLineage,
 ): string | null | undefined {
   const pin = pinnedCodexAccountId(config);
   if (pin !== undefined && codexAccountPinDrainReason(config, pin, options, now) !== undefined) return undefined;
