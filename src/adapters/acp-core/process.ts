@@ -199,8 +199,10 @@ function reapPosixGroup(
 ): Promise<void> {
   const set = options.setTimeout ?? setTimeout;
   const clear = options.clearTimeout ?? clearTimeout;
+  const platform = options.platform ?? process.platform;
   const signalGroup = options.signalGroup ?? ((target: number, signal: NodeJS.Signals | 0) => process.kill(-target, signal));
   const noSuchGroup = (error: unknown): boolean => (error as NodeJS.ErrnoException | undefined)?.code === "ESRCH";
+  const isPermError = (error: unknown): boolean => (error as NodeJS.ErrnoException | undefined)?.code === "EPERM";
 
   return new Promise<void>((resolve, reject) => {
     let leaderExited = child.exitCode !== null || child.signalCode !== null;
@@ -218,10 +220,13 @@ function reapPosixGroup(
       reject(unconfirmed());
     };
     const pollGroup = (): void => {
+      if (settled) return;
       try {
         signalGroup(pid, 0);
       } catch (error) {
-        return finish(noSuchGroup(error));
+        if (noSuchGroup(error)) return finish(true);
+        // macOS 在进程组仅剩待回收僵尸进程时，kill(-pid, 0/SIGKILL) 会短暂返回 EPERM；继续轮询直至确认 ESRCH 或超时失败。
+        if (!(platform === "darwin" && isPermError(error))) return finish(false);
       }
       pollTimer = set(pollGroup, GROUP_POLL_MS);
     };
@@ -231,7 +236,17 @@ function reapPosixGroup(
         try {
           signalGroup(pid, "SIGKILL");
         } catch (error) {
-          if (!noSuchGroup(error)) return finish(false);
+          if (!noSuchGroup(error)) {
+            if (platform === "darwin" && isPermError(error)) {
+              if (!leaderExited) {
+                signalLeaderBestEffort(child, "SIGKILL");
+                return;
+              }
+              pollTimer = set(killGroup, GROUP_POLL_MS);
+              return;
+            }
+            return finish(false);
+          }
         }
         groupSignalled = true;
       }

@@ -6,6 +6,7 @@ import {
 
 export const DEBUG_ENV = {
   debug: "OCX_DEBUG",
+  providerText: "OCX_PROVIDER_TEXT_DEBUG",
   usage: "OPENCODEX_USAGE_DEBUG",
   injection: "OCX_INJECTION_DEBUG",
   claude: "OCX_CLAUDE_DEBUG",
@@ -18,6 +19,7 @@ export type DebugFlag = keyof typeof DEBUG_ENV;
 
 export interface DebugSettingsView {
   enabled: boolean;
+  providerText: boolean;
   usage: boolean;
   injection: boolean;
   claude: boolean;
@@ -39,6 +41,11 @@ function legacyDebugEnvEnabled(): boolean {
 export function isDebugEnabled(): boolean {
   if (runtimeOverride.debug !== undefined) return runtimeOverride.debug;
   return envFlag(DEBUG_ENV.debug) || legacyDebugEnvEnabled();
+}
+
+export function isProviderTextDebugEnabled(): boolean {
+  if (runtimeOverride.providerText !== undefined) return runtimeOverride.providerText;
+  return envFlag(DEBUG_ENV.providerText);
 }
 
 /** @deprecated Use isDebugEnabled(). */
@@ -66,12 +73,14 @@ export function isClaudeDebugEnabled(): boolean {
 export function getDebugSettings(): DebugSettingsView {
   return {
     enabled: isDebugEnabled(),
+    providerText: isProviderTextDebugEnabled(),
     usage: isUsageDebugEnabled(),
     injection: isInjectionDebugEnabled(),
     claude: isClaudeDebugEnabled(),
     runtimeOverride: { ...runtimeOverride },
     env: {
       debug: envFlag(DEBUG_ENV.debug) || legacyDebugEnvEnabled(),
+      providerText: envFlag(DEBUG_ENV.providerText),
       usage: envFlag(DEBUG_ENV.usage),
       injection: envFlag(DEBUG_ENV.injection),
       claude: envFlag(DEBUG_ENV.claude),
@@ -81,7 +90,7 @@ export function getDebugSettings(): DebugSettingsView {
 }
 
 export function setDebugSettings(partial: Partial<Record<DebugFlag, boolean>>): DebugSettingsView {
-  for (const key of ["debug", "usage", "injection", "claude"] as const) {
+  for (const key of ["debug", "providerText", "usage", "injection", "claude"] as const) {
     if (partial[key] !== undefined) runtimeOverride[key] = partial[key];
   }
   return getDebugSettings();
@@ -93,7 +102,7 @@ export function clearDebugSetting(flag: DebugFlag): DebugSettingsView {
 }
 
 export function clearDebugSettings(): DebugSettingsView {
-  for (const key of ["debug", "usage", "injection", "claude"] as const) {
+  for (const key of ["debug", "providerText", "usage", "injection", "claude"] as const) {
     delete runtimeOverride[key];
   }
   disarmCursorClientToolTrace();

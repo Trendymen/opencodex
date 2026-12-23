@@ -105,7 +105,7 @@ export function enrichOpenCodeZenUpstreamMessage(
 }
 
 /** The effective HTTP endpoint, never the configured row name, identifies Console. */
-function isConsoleGoDestination(outboundUrl: string | undefined): boolean {
+export function isConsoleGoDestination(outboundUrl: string | undefined): boolean {
   if (!outboundUrl) return false;
   try {
     const url = new URL(outboundUrl);

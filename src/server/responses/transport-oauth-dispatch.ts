@@ -18,6 +18,7 @@ import { credentialGeneration, getAccountCredentialWithStatus } from "../../oaut
 import { anthropicBillingPhysicalFetch } from "../../providers/anthropic-billing-ownership";
 import type { configuredAnthropicInstance } from "../../providers/anthropic-instance";
 import { distributedKeyPhysicalFetch, hasConflictingApiKeyHeaders } from "../../providers/api-key-response-ownership";
+import { isOfficialOpenAiResponsesUrl } from "../../providers/openai-tiers-destination";
 import { passiveKeyPhysicalFetch } from "../../providers/passive-key-observation";
 import { recordAnthropicAccountQuotaFromHeadersForInstance } from "../../providers/quota";
 import { providerConnectTimeoutMs, resolveConnectTimeoutMs } from "../../stall-timeout";
@@ -41,7 +42,7 @@ type OAuthDispatchControllerArgs = {
   logCtx: RequestLogContext;
   options: HandleResponsesOptions;
   req: Request;
-  requestState: Pick<PreparedResponsesRequest, "route" | "parsed" | "selectedForwardHeaders" | "translatorBudget" | "completedToolBlocks">;
+  requestState: Pick<PreparedResponsesRequest, "route" | "parsed" | "selectedForwardHeaders" | "translatorBudget" | "completedToolBlocks" | "officialApiComboAgentTask">;
   state: TransportMutableState;
   requestBindings: WeakMap<AdapterRequest, DispatchBinding>;
   hostedAdvisorDispatches: WeakMap<AdapterRequest, HostedAdvisorDispatchEntry>;
@@ -214,6 +215,9 @@ async function executeCurrentOAuthAttempt(
   const hostedAdvisor = hostedAdvisorDispatches.get(wireRequest);
   const advisorCredential = hostedAdvisor?.credential;
   const advisorRefusal = advisorCredential && new HostedAdvisorSpendRefusal("credential-binding");
+  const officialApiTaskRefusal = requestState.officialApiComboAgentTask
+    ? new Error("Encrypted V2 combo task requires the official OpenAI Responses URL and selected API key")
+    : undefined;
   const vertexAuthority = hasVertexRequestAuthority(wireRequest);
   const snapshot = anthropicInstance !== undefined && binding?.kind === "oauth" ? binding.snapshot : undefined;
   const target = destination instanceof Request ? destination.url : String(destination);
@@ -235,9 +239,9 @@ async function executeCurrentOAuthAttempt(
     const recoveryCurrent = (): boolean => recoveryGeneration === captureConfigGeneration() && route.provider === recoveryProvider
       && config.providers[route.providerName] === configuredProvider && configuredProvider?.baseUrl === configuredBase
       && configuredProvider?.anthropicImageContextRecovery === true && resolveAnthropicMessagesUrl(recoveryProvider) === wireUrl && selectionIsCurrent(binding);
-    return { recoveryOwner, carriesSelectedKey, wireMatches, recoveryCurrent };
+    return { recoveryOwner, expectedKey, carriesSelectedKey, wireMatches, recoveryCurrent };
   };
-  const { recoveryOwner, carriesSelectedKey, wireMatches, recoveryCurrent } = prepareImageRecovery();
+  const { recoveryOwner, expectedKey, carriesSelectedKey, wireMatches, recoveryCurrent } = prepareImageRecovery();
   let imageOwnerMatched = false;
   const writerGeneration = snapshot ? captureConfigGeneration() : 0;
   const sentHeaders = snapshot ? new Headers(dispatchInit.headers) : undefined;
@@ -258,13 +262,13 @@ async function executeCurrentOAuthAttempt(
       state.passiveQuotaWriterGeneration = writerGeneration;
     }
     const deferredCopilotNote = route.providerName === "github-copilot" && route.provider.authMode !== "forward";
-    const deferAttemptNote = deferredCopilotNote || advisorCredential !== undefined || pinned !== undefined;
+    const deferAttemptNote = deferredCopilotNote || advisorCredential !== undefined || pinned !== undefined || officialApiTaskRefusal !== undefined;
     if (!explicitAttemptCommit && !deferAttemptNote) commitKeyAttemptSend();
     return { deferAttemptNote, deferredCopilotNote };
   };
   try {
     const { deferAttemptNote, deferredCopilotNote } = claimPhysicalAttempt();
-    const physicalFetch = ((physInput, physicalInit) => ws?.provider === route.provider ? execute(physInput, physicalInit) : sendWithConnectionPolicy(
+    const physicalFetch = ((physInput, physicalInit) => ws?.provider === route.provider && !requestState.officialApiComboAgentTask ? execute(physInput, physicalInit) : sendWithConnectionPolicy(
       passiveKeyPhysicalFetch(distributedKeyPhysicalFetch(anthropicBillingPhysicalFetch(fetchImpl, route.providerName, route.provider), route.providerName, route.provider, target), config, route.providerName, route.provider),
       physInput,
       {
@@ -276,7 +280,17 @@ async function executeCurrentOAuthAttempt(
           const active = logCtx.activeAttempt;
           if (active?.sendCount) copilotReceipt = { attempt: active, ordinal: active.ordinal, sendCount: active.sendCount };
         } : undefined),
-        ...(pinned || recoveryOwner || vertexAuthority || advisorCredential || stripAdvisorBeta ? physicalSendGuardInit((finalTarget, finalHeaders) => {
+        ...(pinned || recoveryOwner || vertexAuthority || advisorCredential || stripAdvisorBeta || officialApiTaskRefusal ? physicalSendGuardInit((finalTarget, finalHeaders) => {
+          if (officialApiTaskRefusal) {
+            const host = finalHeaders.get("host")?.toLowerCase();
+            if (!options.officialApiAgentTaskFallbackIsCurrent?.() || !isOfficialOpenAiResponsesUrl(finalTarget)
+              || (host !== undefined && host !== "api.openai.com")
+              || binding?.kind !== "api-key" || !expectedKey || (route.provider.authMode ?? "key") !== "key"
+              || finalHeaders.get("authorization") !== `Bearer ${expectedKey}`
+              || hasConflictingApiKeyHeaders(finalHeaders.keys(), "authorization")) {
+              throw officialApiTaskRefusal;
+            }
+          }
           if (pinned && (!pinned.current() || !pinned.matches(finalTarget, finalHeaders))) throw new Error("Anthropic image recovery destination or credential changed before dispatch");
           if (vertexAuthority && (!selectionIsCurrent(binding) || !vertexRequestAuthorityIsCurrent(wireRequest, finalTarget, finalHeaders))) throw new Error("Vertex credential authority changed before dispatch");
           if (advisorCredential && (stripAdvisorBeta || !selectionIsCurrent(binding) || finalHeaders.get(advisorCredential.header) !== advisorCredential.value || hasConflictingApiKeyHeaders(finalHeaders.keys(), advisorCredential.header))) throw advisorRefusal;
@@ -289,6 +303,9 @@ async function executeCurrentOAuthAttempt(
     const connectTimeoutMs = providerConnectTimeoutMs(config, owner === "passthrough" ? undefined : responsesTimeoutProvider(options, route.provider));
     response = await fetchWithHeaderTimeout(target, dispatchInit, dispatchInit.signal ?? options.abortSignal ?? req.signal, resolveConnectTimeoutMs(connectTimeoutMs, { localUpstream: isLocalUpstream(target) }), requestParsed.stream, physicalFetch);
   } catch (error) {
+    if (officialApiTaskRefusal && error === officialApiTaskRefusal) {
+      return { response: markProxyError(formatErrorResponse(400, "invalid_request_error", officialApiTaskRefusal.message)) };
+    }
     if (pinned || !advisorRefusal || error !== advisorRefusal || !hostedAdvisor || advisorRebuilt) throw error;
     const signal = dispatchInit.signal ?? options.abortSignal ?? req.signal;
     return { rebuildHostedAdvisor: async () => { signal.throwIfAborted(); const rebuilt = await hostedAdvisor.rebuild(advisorRefusal, signal); if (binding) requestBindings.set(rebuilt, binding); return rebuilt; } };
@@ -319,7 +336,7 @@ export function createOAuthDispatchController(args: OAuthDispatchControllerArgs)
     if (priorImageOwner && (!pinned || route.provider.authMode === "forward")) throw new Error("Anthropic image context has no dispatch authority");
     const stripWithheldAdvisorBeta = () => state.hostedAdvisorCredentialWithheld
       || (route.provider.adapter === "anthropic" && options.hostedAdvisorSpendScope?.optionalWithheld === true);
-    if (route.provider.authMode === "forward" && !hostedAdvisorDispatches.has(wireRequest) && !stripWithheldAdvisorBeta()) return undefined;
+    if (route.provider.authMode === "forward" && !requestState.officialApiComboAgentTask && !hostedAdvisorDispatches.has(wireRequest) && !stripWithheldAdvisorBeta()) return undefined;
     return async (input, init, execute, reacquirePacing) => {
       let destination = input, dispatchInit = init, pacingChanged = false, advisorRebuilt = false;
       for (let attempt = 0; attempt < 3 + Number(advisorRebuilt); attempt++) {

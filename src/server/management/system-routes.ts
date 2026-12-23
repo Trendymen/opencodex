@@ -93,6 +93,7 @@ export async function handleSystemRoutes(ctx: ManagementContext): Promise<Respon
       homeLease,
       ...engineDiagnostics(homeLease),
       coreBrain: getOcxCoreBrainDiagnostics(),
+      forkModelApiListener: ctx.deps.forkModelApiRuntime?.() ?? null,
     });
   }
   if (url.pathname === "/api/system/memory" && req.method === "GET") {

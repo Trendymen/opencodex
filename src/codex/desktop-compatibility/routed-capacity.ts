@@ -2,14 +2,47 @@ import type { OcxConfig } from "../../types";
 import { loadConfig } from "../../config";
 import { cachedProviderQuotaIsExhausted } from "../../combos/resolve";
 import { fetchProviderQuotaReports, providerApiKeyQuotaMode } from "../../providers/quota";
-import { isBuiltInChatGptForwardProvider, type ProviderQuotaReport } from "../../providers/quota/report-cache";
+import { providerQuotaRoutingBinding } from "../../providers/quota-routing-cache";
+import { isDisplayOnlyQuota, PROVIDER_QUOTA_MAX_AGE_MS, type ProviderQuota } from "../../providers/quota-types";
+import { isBuiltInChatGptForwardProvider, routingEvidence, type ProviderQuotaReport } from "../../providers/quota/report-cache";
 import { routedProviderConfig } from "../../providers/routed-config";
 
+function availableWindow(percent: number | undefined, resetAt: number | undefined, now: number): boolean {
+  return typeof percent === "number" && Number.isFinite(percent) && percent >= 0 && percent < 100
+    && (resetAt === undefined || (Number.isFinite(resetAt) && resetAt > now));
+}
+
+function hasAvailableQuota(quota: ProviderQuota, now: number): boolean {
+  if (isDisplayOnlyQuota(quota) || !Number.isFinite(quota.updatedAt) || quota.updatedAt < 0
+    || quota.updatedAt > now || now - quota.updatedAt >= PROVIDER_QUOTA_MAX_AGE_MS
+    || cachedProviderQuotaIsExhausted(quota, now)) return false;
+
+  const credits = quota.creditsUsd;
+  const unexpiredCredits = credits && (credits.expiresAt === undefined
+    || (Number.isFinite(credits.expiresAt) && credits.expiresAt > now));
+  return Boolean((unexpiredCredits && (credits.unlimited === true
+      || (Number.isFinite(credits.remaining) && credits.remaining > 0)))
+    || availableWindow(quota.fiveHourPercent, quota.fiveHourResetAt, now)
+    || availableWindow(quota.weeklyPercent, quota.weeklyResetAt, now)
+    || availableWindow(quota.monthlyPercent, quota.monthlyResetAt, now)
+    || quota.customWindows?.some(window => window.modelId === undefined && window.scope !== "model"
+      && window.rejected !== true && availableWindow(window.percent, window.resetAt, now)));
+}
+
+/** Whether a non-ChatGPT provider can still serve a turn based on quota reports or key-route fallback. */
 export function routedCapacityFromReports(config: Pick<OcxConfig, "providers">, reports: readonly ProviderQuotaReport[], now: number): boolean {
   return Object.entries(config.providers).some(([name, provider]) => {
     if (provider.disabled === true || isBuiltInChatGptForwardProvider(name, provider)) return false;
     const report = reports.find(report => report.provider === name);
-    if (report) return !cachedProviderQuotaIsExhausted(report.quota, now);
+    if (report) {
+      if (isDisplayOnlyQuota(report.quota)) return false;
+      if (provider.authMode === "oauth" || provider.adapter === "claude-cli") {
+        return hasAvailableQuota(report.quota, now);
+      }
+      const evidence = routingEvidence.get(report);
+      return evidence !== undefined && evidence.binding === providerQuotaRoutingBinding(name, provider)
+        && hasAvailableQuota(evidence.quota, now);
+    }
     if ((provider.authMode ?? "key") !== "key" || !provider.apiKey?.trim()) return false;
     if (provider.apiKeyPool?.length && !provider.apiKeyPool.some(entry => entry.key === provider.apiKey && !entry.disabled)) return false;
     try {

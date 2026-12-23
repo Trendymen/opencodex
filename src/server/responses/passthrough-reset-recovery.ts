@@ -1,5 +1,5 @@
 import type { AdapterRequest, ProviderAdapter } from "../../adapters/base";
-import { formatErrorResponse } from "../../bridge";
+import { formatErrorResponse, type ResponsesTerminalStatus } from "../../bridge";
 import { CodexInstallationIdUnavailableError } from "../../codex/installation-id";
 import { releaseCodexAuthContextProbeLease } from "../../codex/auth-context";
 import { renewMainQuotaDispatchForAttempt } from "../../codex/main-account-cache";
@@ -8,7 +8,9 @@ import { isLocalUpstream } from "../../lib/local-upstream";
 import { redactSecretString } from "../../lib/redact";
 import { captureCurrentPhysicalSendUsage } from "../../lib/request-execution-budget";
 import type { RequestFailureStage } from "../../lib/request-failure-model";
-import { applyUpstreamRecoveryInit, errorDestinationLabel, hasUpstreamReplayRefusal, isAutomaticReplayBlocked, isConnectionResetError, prepareSameTarget429Wait, replayRefusalResponse, retainPacedRetryResponse, SendBudgetExhaustedError, settleOperatorReplacement } from "../../lib/upstream-retry";
+import { applyUpstreamRecoveryInit, errorDestinationLabel, hasUpstreamReplayRefusal, isAutomaticReplayBlocked, isConnectionResetError, isProtectedCodexReplacementFailure, prepareSameTarget429Wait, replayRefusalResponse, retainPacedRetryResponse, SendBudgetExhaustedError, settleOperatorReplacement, UpstreamRetryEvidenceError } from "../../lib/upstream-retry";
+import { codexPassthroughProviderFetch } from "../../fork/codex-passthrough-fetch";
+import { bindKimiLocalReplayRequest, createKimiPassthroughReplay } from "../../fork/kimi-passthrough-response";
 import { providerAffinityGenerationIsCurrent } from "../../providers/api-key-selection";
 import { rateLimitRetryDelayMs, type rateLimitRetryPolicyFor } from "../../providers/key-failover";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
@@ -26,7 +28,7 @@ import { codexPoolAccountRoute } from "./core-codex-account";
 import { clientCancelledResponse } from "./core-errors";
 import { attemptOpaqueBlobRecovery, isEncryptedFunctionOutputRejection, outboundResponsesBodyCarriesEncryptedFunctionOutput, rememberVetoedReasoningCiphertextRejection, resetStreamedOpaqueBlobLogContext, retainedReasoningStreamCandidate, retainedReasoningStreamRejection, type OpaqueBlobRecoveryGuard } from "./core-opaque-recovery";
 import type { PassthroughAdmissionState, ResponsesAdmissionState, ResponsesRequestContext } from "./core-options";
-import { fetchWithHeaderTimeout, providerFetch, safeHostLabel } from "./fetch-helpers";
+import { fetchWithHeaderTimeout, safeHostLabel } from "./fetch-helpers";
 import { createPacedDispatchGuard, createPacingDispatchObserver } from "./jev-quota-pacing-apply";
 import { createNativeReplayGuard } from "./native-replay-guard";
 import type { PassthroughAdapterHandoff, PassthroughCredentialReplay, PassthroughDispatchEnv, PassthroughDispatchState, PassthroughEffectsSlice, PassthroughRebuildFn, PassthroughRequestState, PassthroughSendBudgetState, PassthroughTransportState } from "./passthrough-send-recovery";
@@ -96,10 +98,12 @@ export function createPassthroughReplayAndPacing(args: {
     if (options.comboAttempt) tools.setRecordComboSpend(captureCurrentPhysicalSendUsage());
     beginDaybreakObservation(logCtx, sent.outboundDaybreakBlue === true && isCanonicalOpenAiForwardProvider(route.provider));
   };
-  const recordPhysicalSend = (next?: () => void) => replayGuard.sendHandler(() => { next?.(); observePhysicalSend(getRequest()); });
+  const kimiReplay = createKimiPassthroughReplay(replayGuard, () => ({ parsed: args.requestState.parsed, route, url: getRequest().url }));
+  tools.setRememberReplay(kimiReplay.remember);
+  const recordPhysicalSend = (next?: () => void) => kimiReplay(() => { next?.(); observePhysicalSend(getRequest()); });
   const onWireSend = createPacingDispatchObserver(config, route, admissionState, parsed, getRequest);
   const dispatchGuard = () => isCanonicalOpenAiForwardProvider(route.provider)
-    ? createPacedDispatchGuard(parsed, getRequest(), admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined;
+    ? createPacedDispatchGuard(args.requestState.parsed, getRequest(), admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined;
   const ambiguousResend = () => ambiguousResendAllowanceFor(route.provider, replayGuard.isSelfContained, args.claimAmbiguousResend);
   const authorizeAmbiguousResend = ambiguousResendAuthorizer(ambiguousResend, () => safeHostLabel(getRequest().url));
   const claimRecoveryResend = (stage: RequestFailureStage): boolean => {
@@ -108,7 +112,7 @@ export function createPassthroughReplayAndPacing(args: {
     return allowed;
   };
   return {
-    replayGuard, observePhysicalSend, recordPhysicalSend, onWireSend, dispatchGuard, ambiguousResend, claimRecoveryResend,
+    replayGuard, kimiReplay, observePhysicalSend, recordPhysicalSend, onWireSend, dispatchGuard, ambiguousResend, claimRecoveryResend,
     claimPreHeaderResend: (): boolean => claimRecoveryResend("pre-header"),
   };
 }
@@ -129,9 +133,9 @@ export function createPassthroughAmbiguousReplacement(env: PassthroughDispatchEn
       request.url,
       applyUpstreamRecoveryInit({ method: request.method, headers: request.headers, body: request.body }, "connection-reset"),
       signal, env.sendConnectMs(), true,
-      providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-        account: accountRoute, httpOnly: true, providerName: route.providerName, modelId: route.modelId,
-        dispatchOverride: transportState.oauthDispatch(request, parsed, "passthrough"),
+      codexPassthroughProviderFetch(route.provider, options.codexWsRuntimeIdentity, {
+        account: accountRoute, codexPassthroughPermissions: env.currentCodexPermissions(), httpOnly: true, providerName: route.providerName, modelId: route.modelId,
+        dispatchOverride: transportState.oauthDispatch(request, env.requestState.parsed, "passthrough"),
         onWireSend: env.onWireSend,
         onPhysicalDispatch: env.recordPhysicalSend(() => {
           transportState.noteRoutedAttemptSend(env.state.estimate, "connection-reset");
@@ -168,7 +172,7 @@ async function recoverStreamedFunctionOutputPreflight(
   const candidate = current.ok && !isAutomaticReplayBlocked(current) && !!current.body
     && (recoveryContentType.includes("text/event-stream") || (!recoveryContentType && env.upstreamRequestsStream))
     && !opaqueBlobRecoveryGuard.attempted && !env.configuredTransientSendBudgetExhausted()
-    && (outboundResponsesBodyCarriesEncryptedFunctionOutput(request.body) || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamCandidate(parsed, request.body)));
+    && (outboundResponsesBodyCarriesEncryptedFunctionOutput(request.body) || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamCandidate(parsed, request.body, env.hasRetainedReasoning(request.body))));
   if (!candidate) return { kind: "none", response: current };
   const preflightLog: RequestLogContext = { model: logCtx.model, provider: logCtx.provider };
   const preflight = await preflightComboStreamResponse(current, preflightLog, payload => {
@@ -177,7 +181,7 @@ async function recoverStreamedFunctionOutputPreflight(
     const decryptRejection = (type === "error" || type === "response.failed" || type === "response.incomplete")
       && isEncryptedFunctionOutputRejection(JSON.stringify(payload));
     if (decryptRejection) preflightLog.upstreamError = ENCRYPTED_FUNCTION_OUTPUT_REJECTION;
-    return decryptRejection || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamRejection(payload, parsed, request.body, preflightLog));
+    return decryptRejection || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamRejection(payload, parsed, request.body, preflightLog, env.hasRetainedReasoning(request.body)));
   }, { allowMissingContentType: !recoveryContentType && env.upstreamRequestsStream, replayReadErrors: true });
   if (options.abortSignal?.aborted) return { kind: "return", response: env.transportFailureResponse(options.abortSignal.reason) };
   current = preflight.response;
@@ -186,6 +190,7 @@ async function recoverStreamedFunctionOutputPreflight(
       const streamedOpaqueRecovery = await attemptOpaqueBlobRecovery({
         response: current, outboundBody: request.body, adapterName: transportState.adapter.name,
         parsed, guard: opaqueBlobRecoveryGuard, signal: upstream.signal, preserveResponse: env.reserveRetrySpend(),
+        readRetryResponseBody: env.retryBodyReader(),
       }, rebuildAndRefetch);
       if (streamedOpaqueRecovery.kind === "failed") return { kind: "return", response: streamedOpaqueRecovery.response };
       if (streamedOpaqueRecovery.kind === "recovered") {
@@ -198,7 +203,7 @@ async function recoverStreamedFunctionOutputPreflight(
     logCtx.terminalResetAt = preflightLog.terminalResetAt;
     logCtx.terminalErrorCode = preflightLog.terminalErrorCode;
     logCtx.terminalIncompleteReason = preflightLog.terminalIncompleteReason;
-    if (sendBudgetState.ambiguousResendSpent) current = await settleOperatorReplacement(current, upstream.signal);
+    if (sendBudgetState.ambiguousResendSpent) current = await settleOperatorReplacement(current, upstream.signal, env.currentCodexPermissions());
   }
   return { kind: "none", response: current };
 }
@@ -215,6 +220,7 @@ export async function recoverPassthroughOpaqueAndShape(
     const opaqueBlobRecovery = await attemptOpaqueBlobRecovery({
       response: current, outboundBody: request.body, adapterName: transportState.adapter.name,
       parsed, guard: guards.opaque, signal: upstream.signal, preserveResponse: env.reserveRetrySpend(),
+      readRetryResponseBody: env.retryBodyReader(),
     }, rebuildAndRefetch);
     if (opaqueBlobRecovery.kind === "failed") return { kind: "return", response: opaqueBlobRecovery.response };
     if (opaqueBlobRecovery.kind === "recovered") return { kind: "continue", response: opaqueBlobRecovery.response };
@@ -238,7 +244,7 @@ export async function recoverPassthroughOpaqueAndShape(
     provider: route.provider, parsed, signal: upstream.signal, updateRawBody: true,
     budgetExhausted: env.configuredTransientSendBudgetExhausted,
     retainFailure: async () => env.reserveRetrySpend()
-      ? await retainPacedRetryResponse(current, upstream.signal)
+      ? await retainPacedRetryResponse(current, upstream.signal, env.retryBodyReader())
       : options.comboAttempt ? current : undefined,
     rebuildAndRefetch: async refusal => rebuildAndRefetch("reasoning-effort-downgrade", refusal) as Promise<Response | { failed: Response }>,
   });
@@ -259,14 +265,17 @@ export async function recoverCodexWsSocketDeath(
   }
   console.warn(`[upstream-retry] codex websocket died before any Responses event (${safeHostLabel(env.state.request.url)}); using one replacement over HTTP`);
   let replacement: Response | undefined, unsafeReplacement = false, replacementReset = false;
+  let replacementReason: "reset" | "timeout" = "reset";
   while (!replacement) {
     try {
       replacement = await sendAmbiguousReplacement().then(env.adoptObservedResponse);
     } catch (err) {
+      replacementReason = err instanceof Error && err.name === "TimeoutError" ? "timeout" : "reset";
       if (env.upstream.signal.aborted) return { kind: "return", response: env.transportFailureResponse(err) };
       replacementReset = isConnectionResetError(err);
       if (env.reserveRetrySpend() && err instanceof SendBudgetExhaustedError) return { kind: "break", response: upstreamResponse };
       if (err instanceof UnsafePhysicalReplacement) { unsafeReplacement = true; break; }
+      if (env.currentCodexPermissions() && isProtectedCodexReplacementFailure(err)) return { kind: "return", response: env.transportFailureResponse(new UpstreamRetryEvidenceError([], err, true)) };
       if (isConnectionResetError(err) && hasRemainingBudget() && env.claimPreHeaderResend()) continue;
       break;
     }
@@ -274,8 +283,8 @@ export async function recoverCodexWsSocketDeath(
   if (unsafeReplacement) return { kind: "break", response: upstreamResponse };
   discardResponseBody(upstreamResponse);
   const next = replacement
-    ? await settleOperatorReplacement(replacement, env.upstream.signal)
-    : replayRefusalResponse(replacementReset ? { code: "connection_reset" } : undefined);
+    ? await settleOperatorReplacement(replacement, env.upstream.signal, env.currentCodexPermissions())
+    : replayRefusalResponse(replacementReset ? { code: "connection_reset" } : undefined, env.currentCodexPermissions(), replacementReason);
   return { kind: "continue", response: next };
 }
 
@@ -283,26 +292,32 @@ export async function preparePassthroughRebuildRequest(
   env: PassthroughDispatchEnv,
   recovery: AttemptRecoveryKind,
   replay: PassthroughCredentialReplay | undefined,
+  oneShot = false,
+  discardBeforeSend?: Response,
 ): Promise<{ retryAdapter: ProviderAdapter; request: AdapterRequest } | { failed: Response | PassthroughAdapterHandoff }> {
-  const { requestContext: { config, logCtx, options }, requestState: { parsed, route, inboundWire, selectedForwardHeaders, translatorBudget }, transportState, upstream } = env;
+  const { requestContext: { config, logCtx, options, req }, requestState: { parsed, route, inboundWire, selectedForwardHeaders, translatorBudget }, transportState, upstream } = env;
   const retryAdapter = transportState.resolveSelectionAdapter(
     resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, inboundWire, route.staticPolicy), config.cacheRetention,
   );
   if (!("passthrough" in retryAdapter) || !retryAdapter.passthrough) {
-    upstream.abort();
-    return { failed: formatErrorResponse(502, "upstream_error", "Recovery changed the provider wire unexpectedly") };
+    if (!oneShot) upstream.abort();
+    return { failed: !oneShot && discardBeforeSend ? discardBeforeSend : formatErrorResponse(502, "upstream_error", "Recovery changed the provider wire unexpectedly") };
   }
   let built = env.state.request;
   try {
     if (recovery !== "console-go-upload-retry") {
-      built = await retryAdapter.buildRequest(parsed, { headers: selectedForwardHeaders, providerName: route.providerName, translatorBudget });
+      built = await retryAdapter.buildRequest(bindKimiLocalReplayRequest(parsed, options, route), { headers: selectedForwardHeaders, providerName: route.providerName, translatorBudget });
       env.state.request = built;
     }
     env.responseEffects.refreshRequestToolAliases(built);
     if (!replay) { env.recordPassthroughReasoning(built); recordAdapterTier(logCtx, built); }
   } catch (err) {
-    if (err instanceof CodexInstallationIdUnavailableError || err instanceof ContinuationReplayRequiredError) return { failed: env.transportFailureResponse(err) };
-    upstream.abort();
+    if (err instanceof ContinuationReplayRequiredError) return { failed: env.transportFailureResponse(err, replay, !oneShot) };
+    if (err instanceof CodexInstallationIdUnavailableError && (!oneShot || options.abortSignal?.aborted || req.signal.aborted)) {
+      return { failed: env.transportFailureResponse(err, replay, !oneShot) };
+    }
+    if (!oneShot && discardBeforeSend && !upstream.signal.aborted) return { failed: discardBeforeSend };
+    if (!oneShot) upstream.abort();
     if (options.abortSignal?.aborted) return { failed: clientCancelledResponse() };
     return { failed: formatErrorResponse(400, "invalid_request_error", redactSecretString(err instanceof Error ? err.message : String(err))) };
   }
@@ -317,7 +332,7 @@ export async function preparePassthroughRebuildRequest(
     }
     recordAttemptCredentialSource(logCtx.activeAttempt, route.providerName, route.provider, retryAdapter.name);
   }
-  const rebuiltBodyRefusal = env.refuseOversizedOutboundBody(built);
+  const rebuiltBodyRefusal = env.refuseOversizedOutboundBody(built, env.admissionState.authCtx, oneShot);
   if (rebuiltBodyRefusal) return { failed: rebuiltBodyRefusal };
   return { retryAdapter, request: built };
 }
@@ -337,7 +352,7 @@ export async function runPassthroughSameTarget429Loop(
     && rateLimitState.retries < rateLimitPolicy.attempts && !budgetExhausted()) {
     rateLimitState.retries += 1;
     const retryAfterHeader = current.headers.get("retry-after");
-    const retryFrom = env.reserveRetrySpend() ? await retainPacedRetryResponse(current, upstream.signal) : undefined;
+    const retryFrom = env.reserveRetrySpend() ? await retainPacedRetryResponse(current, upstream.signal, env.retryBodyReader()) : undefined;
     try {
       for await (const _ of prepareSameTarget429Wait({ body: retryFrom ? null : current.body, signal: options.abortSignal, delayMs: rateLimitRetryDelayMs(rateLimitPolicy, retryAfterHeader, Date.now()) })) { /* pre-stream */ }
     } catch { upstream.abort(); return { kind: "return", response: clientCancelledResponse() }; }
@@ -378,6 +393,13 @@ export function buildPassthroughExchangeResult(
     declaredNamelessClientCallTypes: tools.declaredNamelessClientCallTypes,
     authorizedBareNamespaceToolAliases: tools.authorizedBareNamespaceToolAliases,
     normalizeFunctionCompletionJson: tools.normalizeFunctionCompletionJson,
+    nestedExecRepairPlan: tools.getNestedExecRepair()?.plan,
+    nestedExecRepairCoordinator: tools.getNestedExecRepair()?.coordinator,
+    nestedExecInspection: tools.getNestedExecRepair()?.inspection,
+    inboundDebugObserver: tools.inboundDebugObserver,
+    set inboundDebugUsesRawTerminalRepairTap(value: boolean) { tools.setInboundDebugUsesRawTerminalRepairTap(value); },
+    set isEventStream(value: boolean) { tools.setIsEventStream(value); },
+    notePlaintextClientTerminal(status: ResponsesTerminalStatus): void { tools.notePlaintextClientTerminal(status); },
     get undeclaredToolGuardActive(): boolean { return tools.getUndeclaredToolGuardActive(); },
     set undeclaredToolGuardActive(value: boolean) { tools.setUndeclaredToolGuardActive(value); },
     noteInspectedPayload: tools.noteInspectedPayload,

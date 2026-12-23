@@ -20,7 +20,7 @@ export interface NativeResponseControl {
     fail: (error: Error) => void,
     prepareContinuation?: (frame: Record<string, unknown>) => () => void,
   ): () => void;
-  observe(frame: Record<string, unknown>): boolean;
+  observe(frame: Record<string, unknown>, firstTerminalOnly?: boolean): boolean;
   steer(frame: Record<string, unknown>): void;
   inject?(frame: Record<string, unknown>): void;
   continue(frame: Record<string, unknown>): boolean;

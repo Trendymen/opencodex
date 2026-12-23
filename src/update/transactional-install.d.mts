@@ -82,8 +82,9 @@ type NpmUpdateOptions = {
 };
 type NpmUpdateResult = {
   ok: boolean;
-  phase: "stage" | "verify" | "compatibility" | "authorize" | "snapshot" | "swap-backup" | "swap-live" | "post-verify" | "swap" | "journal" | "external-install" | "state-restore" | "double-fault" | "done";
+  phase: "pending-existing" | "stage" | "verify" | "compatibility" | "authorize" | "snapshot" | "swap-backup" | "swap-live" | "post-verify" | "swap" | "journal" | "external-install" | "state-restore" | "double-fault" | "done";
   error?: string;
+  recoveryUnsafe?: boolean;
   rolledBack?: boolean;
   code?: string;
   /** A partial staging folder that could not be removed. */

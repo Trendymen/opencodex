@@ -9,13 +9,16 @@ import { isPausedTurn, rememberPausedTurn } from "../../lib/client-error-body";
 import { SEND_BUDGET_EXHAUSTED_CODE } from "../../lib/errors";
 import { isPlainObject } from "../../lib/plain-data";
 import { OPENAI_CODEX_PROVIDER_ID } from "../../providers/openai-tiers";
-import { ComboCodexAccountBindingUnavailableError, type RouteResult } from "../../router";
+import { ComboCodexAccountBindingUnavailableError, routeConcreteModel, type RouteResult } from "../../router";
+import { linkCodexRequestReplay } from "../../fork/codex-passthrough-source";
+import { codexPassthroughRequestSource } from "../../fork/codex-passthrough-turn";
 import { fallbackTriggerForStatus, guardFallbackHop } from "../../routing/fallback-policy";
 import type { OcxProviderConfig, OcxUsage } from "../../types";
 import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { AdmissionModelDeniedError, admissionModelDeniedResponse, earliestReopeningRefusal, projectAdmissionModelDeniedLog, routeAllowedByScope } from "../admission-model-scope";
 import { applyDroidResponsesReasoningDefault } from "../droid-reasoning-default";
 import { supportedLadderFor } from "../effort-policy";
+import { parseSyntheticRowId } from "../fast-row";
 import { bindLinkTurnChild } from "../link-turn";
 import { markInternalRequestBody } from "../request-decompress";
 import { beginRequestAttempt, finishRequestAttempt, recordAttemptRequestedEffort, sealRequestAttemptIdentity, type RequestLogContext } from "../request-log";
@@ -258,6 +261,7 @@ function buildComboChildRequest(args: { admitted: ComboAdmittedState; pick: Comb
   }
   const childRequest = new Request(req.url, { method: req.method, headers: buildComboChildHeaders(req.headers), body: JSON.stringify(childBody) });
   linkRequestSessionLane(req, markInternalRequestBody(childRequest));
+  linkCodexRequestReplay(codexPassthroughRequestSource(options.codexPassthroughTurn), childRequest, childInput);
   return childRequest;
 }
 
@@ -295,6 +299,10 @@ function buildComboChildCallbackGate(args: {
       if (childLog.upstreamError !== undefined) logCtx.upstreamError = childLog.upstreamError;
       if (childLog.usage !== undefined) { logCtx.usage = childLog.usage; logCtx.usageWireParsed = childLog.usageWireParsed; }
       if (isPausedTurn(childLog)) rememberPausedTurn(logCtx);
+      if (childLog.errorCode !== undefined) logCtx.errorCode = childLog.errorCode;
+      if (childLog.causeHint !== undefined) logCtx.causeHint = childLog.causeHint;
+      if (childLog.terminalSource !== undefined) logCtx.terminalSource = childLog.terminalSource;
+      if (childLog.upstreamHttpStatus !== undefined) logCtx.upstreamHttpStatus = childLog.upstreamHttpStatus;
       if (status === "failed") jevPin?.forget();
       else settleServingSuccess();
       options.onNativePassthroughTerminal?.(status);
@@ -315,7 +323,7 @@ export function prepareComboChildAttempt(args: {
   originalRequestedEffort?: string;
 }) {
   const { admitted, pick, firstComboTarget, targetResolvedProvider, targetRoute, targetSendBudget, jevDecision, failedPinEffortDecision, toolLoopTurnEffort, originalRequestedEffort } = args;
-  const { comboId, combo, liveConfig, selectionConfig, logCtx, options, clientModelLabel, currentAdmissionScope, admittedKeyListed, keyListedAtAdmission, protocolLanes, jevFallback, targetEligible, toolLoopPin, pinnedRouteIdentity, jevPin, preservedModel } = admitted;
+  const { comboId, combo, config, liveConfig, selectionConfig, logCtx, options, clientModelLabel, currentAdmissionScope, admittedKeyListed, keyListedAtAdmission, protocolLanes, jevFallback, targetEligible, toolLoopPin, pinnedRouteIdentity, jevPin, preservedModel } = admitted;
   const targetOutputCeiling = resolveOutputCeiling(targetRoute.provider, targetRoute.providerName, targetRoute.modelId);
   const childLog: RequestLogContext = {
     model: pick.target.model, provider: pick.target.provider, comboTarget: pick.target,
@@ -369,6 +377,7 @@ export function prepareComboChildAttempt(args: {
     isHostedWebSearchStream: () => hostedWebSearchStream, settleServingSuccess, turnEffort, jevEffortApplies, initialJevDecision, failedPinEffortDecision,
   });
   let nativeChild: ReturnType<NonNullable<typeof protocolLanes>["nativeChild"]>;
+  let accountRoute = targetRoute;
   const planDispatch = () => {
     const remainingTargets = combo.strategy === "jev"
       ? combo.targets.filter(target => !pick.attempted.includes(targetKey(target)))
@@ -377,6 +386,10 @@ export function prepareComboChildAttempt(args: {
       && remainingTargets.some(target => target.provider === pick.target.provider && targetEligible(target) && !isComboTargetInCooldown(comboId, target));
     const comboSpeedTiers = targetSpeedTiersForCombo(combo.targets, pick.target, targetRoute.credentialDomainRewrite);
     nativeChild = protocolLanes?.nativeChild(pick.target, targetRoute, targetSendBudget, turnEffort, jevEffortApplies, comboSpeedTiers, combo.jevQuotaPacing === true);
+    if (!nativeChild) {
+      const selector = `${pick.target.provider}/${pick.target.model}`, { fastRow, effortRow } = parseSyntheticRowId(selector, config), baseId = fastRow?.baseId ?? effortRow?.baseId;
+      try { if (baseId) accountRoute = routeConcreteModel(config, baseId); } catch { /* The child handles an unresolved route. */ }
+    }
     const pinnedSend = pinnedRouteIdentity !== undefined && pick === toolLoopPin;
     const pinnedRouteChanged = (): boolean => comboToolLoopRouteIdentity(targetRoute) !== pinnedRouteIdentity
       || childDestinationMoved() || !comboStillHasTarget(liveConfig, comboId, pick.target) || !pinnedRouteStillResolves(selectionConfig, targetKey(pick.target), pinnedRouteIdentity);
@@ -413,6 +426,7 @@ export function prepareComboChildAttempt(args: {
     isHostedWebSearchStream: () => hostedWebSearchStream,
     settleServingSuccess, childRoute, childDestinationMoved, callbackGate,
     get nativeChild() { return nativeChild; },
+    get accountRoute() { return accountRoute; },
     planDispatch, onFirstOutput, handleAttemptException,
   };
 }

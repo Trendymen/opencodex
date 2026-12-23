@@ -1,5 +1,11 @@
 import { withSseIdleKeepalive } from "../../lib/sse-idle-keepalive";
 import { hasResponseMediaType } from "../../lib/http-response-semantics";
+import type { ForkModelApiBinder } from "../../fork/model-api-listener";
+import type { WsData } from "../ws-bridge";
+import {
+  carryCodexPassthroughResponse,
+  codexPassthroughResponsePermissions,
+} from "../../fork/codex-passthrough-turn";
 import { currentServiceHomes, serviceStatePathsForOpenCodexHome } from "../../service";
 import type { OcxConfig } from "../../types";
 import { isPlaintextV2AgentMessagesEnabled } from "../../config/multi-agent-surface";
@@ -116,7 +122,24 @@ export function withMessagesRequestLogId(response: Response, requestId: string):
   return correlated;
 }
 
-export function withRequestLogId(response: Response, requestId: string, responsesKeepalive = false): Response {
+export function withRequestLogId(
+  response: Response,
+  requestId: string,
+  responsesKeepalive = false,
+  addRequestId = true,
+): Response {
+  const keepaliveBody = responsesKeepalive && response.body && hasResponseMediaType(response.headers, "text/event-stream")
+    ? withSseIdleKeepalive(response.body)
+    : response.body;
+  if (!addRequestId) {
+    return keepaliveBody === response.body
+      ? response
+      : carryCodexPassthroughResponse(response, new Response(keepaliveBody, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: new Headers(response.headers),
+      }));
+  }
   const headers = new Headers(response.headers);
   headers.set(REQUEST_LOG_ID_RESPONSE_HEADER, requestId);
   // A custom `x-` header is not CORS-safelisted, so cross-origin JavaScript gets null from
@@ -138,17 +161,33 @@ export function withRequestLogId(response: Response, requestId: string, response
       exposed ? `${exposed}, ${REQUEST_LOG_ID_RESPONSE_HEADER}` : REQUEST_LOG_ID_RESPONSE_HEADER,
     );
   }
-  return new Response(responsesKeepalive && response.body && hasResponseMediaType(headers, "text/event-stream")
-    ? withSseIdleKeepalive(response.body) : response.body, {
+  return carryCodexPassthroughResponse(response, new Response(keepaliveBody, {
     status: response.status,
     statusText: response.statusText,
     headers,
-  });
+  }));
+}
+
+export function withCodexResponseHeaders(
+  response: Response,
+  req: Request,
+  policy: RequestPolicyView,
+  requestId: string,
+  responsesKeepalive = false,
+): Response {
+  const permissions = codexPassthroughResponsePermissions(response);
+  return withRequestLogId(
+    withCors(response, req, policy, permissions?.addResponseBrowserHeaders !== false),
+    requestId,
+    responsesKeepalive,
+    permissions?.addResponseRequestId !== false,
+  );
 }
 
 export interface StartServerDeps {
   /** Test-only observer of what the hub-link admission reports to the link listener (route proofs). */
   observeAuthenticatedCatalog?: (apiKeyId: string, routeProofId?: string) => void;
+  bindListener?: ForkModelApiBinder<WsData>;
   /** Test-only CONNECT binder; permits kernel-assigned ports without probe-and-release races. */
   startClaudeInterceptProxy?: typeof import("../../claude/intercept/connect-proxy").startConnectProxy;
   /** Test-only seam; production always initializes its own management credential state. */

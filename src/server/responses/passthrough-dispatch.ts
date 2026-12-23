@@ -1,10 +1,14 @@
 import type { AdapterRequest } from "../../adapters/base";
 import { formatErrorResponse } from "../../bridge";
-import { releaseCodexAuthContextProbeLease } from "../../codex/auth-context";
+import { releaseCodexAuthContextProbeLease, unwrapUpstreamRetryEvidenceError } from "../../codex/auth-context";
 import { markProxyError } from "../../lib/client-error-body";
 import { isLocalUpstream } from "../../lib/local-upstream";
 import { createProviderOfflineResendWait } from "../../lib/offline-resend";
-import { applyUpstreamRecoveryInit, errorDestinationLabel, fetchWithTransientRetry, hasUpstreamReplayRefusal, isAutomaticReplayBlocked, isNonReplayableResponse, isReplayRefusalResponse, refetchAfterProtocolSafeReset, SendBudgetExhaustedError } from "../../lib/upstream-retry";
+import { applyUpstreamRecoveryInit, errorDestinationLabel, fetchWithTransientRetry, hasUpstreamReplayRefusal, isAutomaticReplayBlocked, isNonReplayableResponse, isReplayRefusalResponse, preserveCodexReplacementFailure, refetchAfterProtocolSafeReset, SendBudgetExhaustedError } from "../../lib/upstream-retry";
+import { codexPassthroughProviderFetch } from "../../fork/codex-passthrough-fetch";
+import { codexPrivateRetryBodyReader } from "../../fork/codex-passthrough-secrets";
+import { codexPassthroughStreamPolicy, resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
+import { maybeRecoverNativeEncryptedAgentTask } from "../../fork/passthrough-agent-task-recovery";
 import { captureAccountAutoPauseAttempt, wasAccountAutoPaused, wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
 import { failoverAccountSnapshot, hasEligibleGenericOAuthFailoverTarget, isGenericOAuthFailoverEnabled, rotateGenericOAuthAccountOn429 } from "../../oauth/generic-account-failover";
 import { rateLimitRetryPolicyFor, transientRetryPolicyFor } from "../../providers/key-failover";
@@ -29,7 +33,7 @@ import { linkAbortSignal } from "./core-lifetime";
 import type { OpaqueBlobRecoveryGuard } from "./core-opaque-recovery";
 import type { PassthroughAdmissionState, ResponsesAdmissionState, ResponsesRequestContext } from "./core-options";
 import { physicalSendAccounting } from "./deferred-send-reporter";
-import { codexWsAdmittedCaller, fetchWithHeaderTimeout, providerFetch, safeHostLabel } from "./fetch-helpers";
+import { codexWsAdmittedCaller, fetchWithHeaderTimeout, safeHostLabel } from "./fetch-helpers";
 import { createNativeContinuationDispatch } from "./native-continuation-send";
 import { nativeResponseControlEligible } from "./native-response-control";
 import { projectXaiResetRefusal } from "./non-replayable-error";
@@ -58,12 +62,12 @@ function createPassthroughNativeTransport(env: PassthroughDispatchEnv, codexWsCa
     onRecoveryPhysicalDispatch: () => void;
     replayOverride?: boolean;
     preOutputRefusalHold?: ReturnType<typeof subscriptionPreOutputRefusalHold>;
-  }) => providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-    account: accountRoute, codexWsCooldown: env.codexWsCooldown, httpOnly: env.canonicalBufferedJson, codexWsCaller,
+  }) => codexPassthroughProviderFetch(route.provider, options.codexWsRuntimeIdentity, {
+    account: accountRoute, codexWsCooldown: env.codexWsCooldown, codexPassthroughPermissions: env.currentCodexPermissions(), httpOnly: env.canonicalBufferedJson, codexWsCaller,
     captureCodexWsRecovery: capturePhysicalSendRecovery,
     onRecoveryPhysicalDispatch: opts.onRecoveryPhysicalDispatch,
     nativeControl: eligibleNativeControl(),
-    dispatchOverride: transportState.oauthDispatch(state.request, parsed, "passthrough", opts.replayOverride),
+    dispatchOverride: transportState.oauthDispatch(state.request, env.requestState.parsed, "passthrough", opts.replayOverride),
     providerName: route.providerName, modelId: route.modelId, onWireSend: env.onWireSend,
     onPhysicalDispatch: opts.onPhysicalDispatch,
     onContinuationDispatch,
@@ -92,9 +96,10 @@ function createPassthroughNativeTransport(env: PassthroughDispatchEnv, codexWsCa
         }),
       })),
       {
+        codexPassthroughPermissions: env.currentCodexPermissions(),
         abortSignal: upstream.signal, label: safeHostLabel(state.request.url), destination: errorDestinationLabel(state.request.url),
         attempts: remainingTransientSendBudget(transientSendAttempts()),
-        overloadBackoff: env.overloadBackoff(), reserveRetrySpend: env.reserveRetrySpend, retryFrom,
+        overloadBackoff: env.overloadBackoff(), reserveRetrySpend: env.reserveRetrySpend, readRetryResponseBody: env.retryBodyReader(), retryFrom,
         onSendsConsumed: accounting.report, claimAmbiguousResend: env.claimPreHeaderResend,
       },
     );
@@ -110,9 +115,10 @@ function createPassthroughNativeTransport(env: PassthroughDispatchEnv, codexWsCa
         }));
       },
       {
+        codexPassthroughPermissions: env.currentCodexPermissions(),
         abortSignal: upstream.signal, label: safeHostLabel(state.request.url), destination: errorDestinationLabel(state.request.url),
         attempts: remainingTransientSendBudget(transientSendAttempts()),
-        overloadBackoff: env.overloadBackoff(), reserveRetrySpend: env.reserveRetrySpend, retryFrom,
+        overloadBackoff: env.overloadBackoff(), reserveRetrySpend: env.reserveRetrySpend, readRetryResponseBody: env.retryBodyReader(), retryFrom,
         onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: env.claimPreHeaderResend,
       },
     );
@@ -122,9 +128,9 @@ function createPassthroughNativeTransport(env: PassthroughDispatchEnv, codexWsCa
 
 function createPassthroughRebuildFetcher(env: PassthroughDispatchEnv, nativeTransport: ReturnType<typeof createPassthroughNativeTransport>): PassthroughRebuildFn {
   const { requestState: { route }, transportState, sendBudgetState: { recoverySendAllowance, recoveryClassFor }, upstream, state, transientSendAttempts } = env;
-  return async (recovery: AttemptRecoveryKind, preserveFailureResponse?: Response, staged?: PassthroughCredentialReplay) => {
+  return async (recovery: AttemptRecoveryKind, preserveFailureResponse?: Response, staged?: PassthroughCredentialReplay, oneShot = false, discardBeforeSend?: Response) => {
     const replay = staged ?? (credentialRecoveryStatus(recovery) === undefined ? undefined : transportState.createCredentialReplayAttempt(state.currentStatus, recovery));
-    const prepared = await preparePassthroughRebuildRequest(env, recovery, replay);
+    const prepared = await preparePassthroughRebuildRequest(env, recovery, replay, oneShot, discardBeforeSend);
     if ("failed" in prepared) return prepared;
     const allowance = recoverySendAllowance(
       transientSendAttempts(),
@@ -136,7 +142,9 @@ function createPassthroughRebuildFetcher(env: PassthroughDispatchEnv, nativeTran
     if (preserveFailureResponse && allowance.attempts < 1) { state.request.releaseBodyObservation?.(); return { failed: preserveFailureResponse }; }
     const recoveryAccounting = env.sendAccounting(allowance.permit);
     try {
-      return await fetchWithTransientRetry(
+      if (allowance.attempts === 0 && discardBeforeSend) return discardBeforeSend;
+      if (oneShot) allowance.attempts = Math.min(1, allowance.attempts);
+      const replacement = await fetchWithTransientRetry(
         innerRecovery => {
           if (!recoveryAccounting.onPhysicalDispatch && allowance.permit && !allowance.permit.use()) {
             throw new SendBudgetExhaustedError(errorDestinationLabel(state.request.url));
@@ -149,14 +157,18 @@ function createPassthroughRebuildFetcher(env: PassthroughDispatchEnv, nativeTran
           }));
         },
         {
+          codexPassthroughPermissions: env.currentCodexPermissions(),
           abortSignal: upstream.signal, label: safeHostLabel(state.request.url), destination: errorDestinationLabel(state.request.url),
           attempts: allowance.attempts, overloadBackoff: env.overloadBackoff(), reserveRetrySpend: env.reserveRetrySpend,
+          readRetryResponseBody: env.retryBodyReader(),
           retryFrom: env.reserveRetrySpend() ? preserveFailureResponse : undefined,
-          onSendsConsumed: recoveryAccounting.report, claimAmbiguousResend: recovery === "empty-completion" ? undefined : env.claimPreHeaderResend,
+          onSendsConsumed: recoveryAccounting.report, claimAmbiguousResend: oneShot || recovery === "empty-completion" ? undefined : env.claimPreHeaderResend,
         },
       );
+      if (oneShot) discardResponseBody(discardBeforeSend);
+      return replacement;
     } catch (err) {
-      return { failed: env.transportFailureResponse(err, replay) };
+      return { failed: env.transportFailureResponse(err, replay, !oneShot) };
     } finally {
       allowance.permit?.release();
       state.request.releaseBodyObservation?.();
@@ -262,6 +274,7 @@ async function runPassthroughRecoveryLoop(
   rebuildAndRefetch: PassthroughRebuildFn,
   isSelfContained: () => boolean,
   sendAmbiguousReplacement: (signal?: AbortSignal) => Promise<Response>,
+  taskRecoveryReplayed: boolean,
 ): Promise<{ upstreamResponse: Response; pool401OutcomeSettled: boolean } | { returned: Response | PassthroughAdapterHandoff }> {
   const { requestContext, admissionState, requestState, transportState, sendBudgetState, upstream, state, transientSendAttempts } = env;
   const { route, parsed } = requestState;
@@ -280,6 +293,7 @@ async function runPassthroughRecoveryLoop(
   passthroughRecovery: for (;;) {
     setUpstream(upstreamResponse);
     await hasUpstreamReplayRefusal(upstreamResponse, upstream.signal, { requireCompleteBody: true });
+    if (taskRecoveryReplayed) break;
     if (!isAutomaticReplayBlocked(upstreamResponse) && wasAccountAutoPaused(upstreamResponse) && route.provider.authMode !== "forward") {
       const paused = await runPassthroughAutoPauseRecovery(env, upstreamResponse, rebuildAndRefetch);
       if (paused.kind === "return") return { returned: paused.response };
@@ -378,12 +392,19 @@ export async function preparePassthroughExchange(
   );
   const { bindRefreshedAdapter, handoffToChat } = createPassthroughHandoffHelpers({ requestContext, requestState, transportState, upstream, cleanupUpstreamAbort });
   const preOutputRefusals = new PoolPreOutputRefusals();
+  const currentCodexPermissions = () => resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire: requestState.inboundWire });
+  const streamPolicy = codexPassthroughStreamPolicy(route.provider, currentCodexPermissions(), parsed.stream, clientRequestedStream);
+  const retryBodyReader = () => codexPrivateRetryBodyReader({
+    enabled: currentCodexPermissions()?.privateErrorBodyReadDeadline === false, request: state.request, callerHeaders: req.headers,
+    configuredHeaders: route.provider.headers, stallTimeoutSec: config.stallTimeoutSec, authCtx: admissionState.authCtx,
+    substituteMainCredential: requestState.substituteMainCredential, translatorBudget: requestState.translatorBudget,
+  });
   const env: PassthroughDispatchEnv = {
     requestContext, admissionState, requestState, transportState, responseEffects, sendBudgetState, hostCircuit,
     codexWsCooldown: new CodexWsCooldownTurn(codexWsCaller), upstream, cleanupUpstreamAbort, connectMs,
     sendConnectMs: () => route.provider.authMode === "forward" ? resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: isLocalUpstream(state.request.url) }) : 0,
-    upstreamRequestsStream: parsed.stream === true || isCanonicalOpenAiForwardProvider(route.provider),
-    canonicalBufferedJson: clientRequestedStream !== true && isCanonicalOpenAiForwardProvider(route.provider),
+    upstreamRequestsStream: streamPolicy.upstreamRequestsStream,
+    canonicalBufferedJson: streamPolicy.canonicalBufferedJson,
     state, preOutputRefusals,
     preOutputRefusalHold: () => subscriptionPreOutputRefusalHold(admissionState.authCtx, route.provider, connectMs, options.comboAttempt),
     transientSendPolicy, transientSendAttempts, configuredTransientSendBudgetExhausted: () => transientSendPolicy() !== null && transientSendAttempts() === 0,
@@ -397,16 +418,19 @@ export async function preparePassthroughExchange(
     },
     onWireSend: pacing.onWireSend, recordPhysicalSend, dispatchGuard: pacing.dispatchGuard,
     claimRecoveryResend: pacing.claimRecoveryResend, claimPreHeaderResend: pacing.claimPreHeaderResend,
-    recordReplayAndPhysicalSend: (retryRequest, body) => { pacing.replayGuard.record(retryRequest, body); pacing.observePhysicalSend(retryRequest); },
+    recordReplayAndPhysicalSend: (retryRequest, body) => { pacing.kimiReplay.record(retryRequest, body); pacing.observePhysicalSend(retryRequest); },
+    hasRetainedReasoning: pacing.kimiReplay.hasRetainedReasoning,
+    currentCodexPermissions, retryBodyReader,
     refreshUndeclaredToolGuard: tools.refreshUndeclaredToolGuard, recordPassthroughReasoning: tools.recordPassthroughReasoning,
-    refuseOversizedOutboundBody: (builtRequest: AdapterRequest, refusalAuthCtx = admissionState.authCtx) =>
-      refuseOversizedPassthroughBody(requestContext, requestState, upstream, hostCircuit, builtRequest, refusalAuthCtx),
+    refuseOversizedOutboundBody: (builtRequest: AdapterRequest, refusalAuthCtx = admissionState.authCtx, preserveOriginalResponse = false) =>
+      refuseOversizedPassthroughBody(requestContext, requestState, upstream, hostCircuit, builtRequest, refusalAuthCtx, preserveOriginalResponse),
     bindRefreshedAdapter, handoffToChat,
-    transportFailureResponse: (err, replay) => {
-      cleanupUpstreamAbort(); upstream.abort();
-      if (err instanceof SendBudgetExhaustedError) {
+    transportFailureResponse: (err, replay, abortUpstream = true) => {
+      if (abortUpstream || options.abortSignal?.aborted || req.signal.aborted) { cleanupUpstreamAbort(); upstream.abort(); }
+      const refusal = unwrapUpstreamRetryEvidenceError(err);
+      if (refusal instanceof SendBudgetExhaustedError) {
         logCtx.terminalSource = "synthetic"; hostCircuit.release(); releaseCodexAuthContextProbeLease(admissionState.authCtx);
-        return unboundPoolSpendRefusalResponse(logCtx) ?? markProxyError(formatErrorResponse(429, "request_send_budget_exhausted", err.message));
+        return preserveCodexReplacementFailure(err, unboundPoolSpendRefusalResponse(logCtx) ?? markProxyError(formatErrorResponse(429, "request_send_budget_exhausted", refusal.message)), "hard-budget", currentCodexPermissions());
       }
       return mapPassthroughNonBudgetFailure(env, err, replay);
     },
@@ -420,6 +444,7 @@ export async function preparePassthroughExchange(
   const sendAmbiguousReplacement = createPassthroughAmbiguousReplacement(env);
 
   let initialResponse: Response;
+  let transientRetryExhausted = false;
   try {
     initialResponse = await fetchWithTransientRetry(
       recovery => {
@@ -432,11 +457,13 @@ export async function preparePassthroughExchange(
         })).then(preOutputRefusals.observe);
       },
       {
+        codexPassthroughPermissions: currentCodexPermissions(),
         abortSignal: upstream.signal, label: safeHostLabel(state.request.url), destination: errorDestinationLabel(state.request.url),
         attempts: sendBudgetState.initialSendAllowance(transientSendAttempts()),
-        overloadBackoff: overloadBackoff(), reserveRetrySpend,
+        overloadBackoff: overloadBackoff(), reserveRetrySpend, readRetryResponseBody: retryBodyReader(),
         onSendsConsumed: initialAccounting.report, claimAmbiguousResend: pacing.claimPreHeaderResend,
         offlineWait: options.comboAttempt ? undefined : createProviderOfflineResendWait(route.providerName, route.provider, state.request.url, config.offlineResendWaitSec),
+        onTransientExhausted: () => { transientRetryExhausted = true; },
       },
     );
   } catch (err) {
@@ -447,7 +474,17 @@ export async function preparePassthroughExchange(
   }
 
   const rebuildAndRefetch = createPassthroughRebuildFetcher(env, nativeTransport);
-  const recovered = await runPassthroughRecoveryLoop(env, initialResponse, nativeTransport, rebuildAndRefetch, () => pacing.ambiguousResend()?.selfContained === true, sendAmbiguousReplacement);
+  const taskRecovery = await maybeRecoverNativeEncryptedAgentTask({
+    transientRetryExhausted, upstreamResponse: initialResponse, inboundWire: requestState.inboundWire,
+    threadSpawn: requestState.threadSpawn, comboAttempt: options.comboAttempt, provider: route.provider,
+    parsed: requestState.parsed, config, req, parentThreadId: requestState.parentThreadId, abortSignal: options.abortSignal,
+    replay: recovered => { requestState.adoptParsedRequest(recovered); return rebuildAndRefetch("agent-task-recovery", undefined, undefined, true, initialResponse); },
+    restore: response => preOutputRefusals.restore(response),
+  });
+  if (taskRecovery.kind === "aborted") return env.transportFailureResponse(taskRecovery.reason);
+  if (taskRecovery.kind === "failed") return taskRecovery.response;
+  if (taskRecovery.kind === "replayed") initialResponse = taskRecovery.response;
+  const recovered = await runPassthroughRecoveryLoop(env, initialResponse, nativeTransport, rebuildAndRefetch, () => pacing.ambiguousResend()?.selfContained === true, sendAmbiguousReplacement, taskRecovery.kind === "replayed");
   if ("returned" in recovered) return recovered.returned;
   const upstreamResponse = await guardPassthroughCompletion(recovered.upstreamResponse, state.request, config, upstream.signal, logCtx, rebuildAndRefetch);
   return buildPassthroughExchangeResult(env, tools, upstreamResponse, recovered.pool401OutcomeSettled);

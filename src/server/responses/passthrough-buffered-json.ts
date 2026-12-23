@@ -23,10 +23,16 @@ interface BufferedJsonHelperArgs {
   holdReplayVeto: (response: Response, bodyVeto?: boolean) => Response;
 }
 
+function disposeBufferedNativeState(deps: PassthroughDeliveryDeps): void {
+  deps.nativeExchange.nestedExecInspection?.dispose();
+  deps.nativeExchange.nestedExecRepairCoordinator?.dispose();
+}
+
 function failBufferedResponsesTurn(args: BufferedJsonHelperArgs, message: string, failure?: BufferedResponsesSseFailure): Response {
   const { deps, headers, terminalRecorder, synthesizedCopyMask, holdReplayVeto } = args;
   const { logCtx, options } = deps.requestContext;
   const { responseEffects, nativeExchange } = deps;
+  disposeBufferedNativeState(deps);
   nativeExchange.upstream.abort(new Error(message));
   const upstreamError = failure?.upstreamError;
   const upstreamRefusalCode = failure?.upstreamRefusalCode;
@@ -107,6 +113,7 @@ function deliverBufferedFailedCompletion(
     ? markProjectedNativeTerminalResponse(Response.json(projection.fields, { status: projection.http.status, headers: failureHeaders }), projection.http.coded)
     : formatPassthroughUpstreamError(status, JSON.stringify({ error: clientError }), { headers: failureHeaders }));
   markResponseNonReplayable(response);
+  disposeBufferedNativeState(deps);
   return response;
 }
 
@@ -120,7 +127,11 @@ async function prepareBufferedClientJsonPayload(
   const { deps, signal, holdReplayVeto } = args;
   const { logCtx, options, req } = deps.requestContext;
   const terminalBodyVeto = replayRefusalVerdict(terminalResponse).explicitVeto;
-  const requiredFailure = terminalReplayHttp ? undefined : await requiredToolFailure(JSON.stringify(terminalResponse));
+  let requiredFailure: Response | undefined;
+  if (!terminalReplayHttp) {
+    try { requiredFailure = await requiredToolFailure(JSON.stringify(terminalResponse)); }
+    catch (error) { disposeBufferedNativeState(deps); throw error; }
+  }
   if (requiredFailure) {
     const usage = usageFromResponsesPayload(terminalResponse.usage);
     if (usage && !logCtx.usageFromBridge) {
@@ -130,14 +141,16 @@ async function prepareBufferedClientJsonPayload(
       }
       logCtx.usageWireParsed = true;
     }
+    disposeBufferedNativeState(deps);
     return { response: holdReplayVeto(requiredFailure, terminalBodyVeto) };
   }
   if (signal.aborted) return { response: cancelAfterValidation() };
   let clientJson = JSON.stringify(terminalResponse);
-  if (options.comboAttempt && isLocalCodexImageClient(req.headers, options.admission?.kind, options.inboundWire)) {
+  if (deps.codexPermissions?.normalizeHostedImages !== false && options.comboAttempt && isLocalCodexImageClient(req.headers, options.admission?.kind, options.inboundWire)) {
     const display = createHostedImageDisplayRewrite();
     try { clientJson = display.json(clientJson); }
     catch (error) {
+      disposeBufferedNativeState(deps);
       if (error instanceof RangeError) {
         return { response: holdReplayVeto(formatErrorResponse(502, "upstream_error", "hosted image result exceeds local display limits"), terminalBodyVeto) };
       }
@@ -174,6 +187,7 @@ export function createBufferedJsonHelpers(args: BufferedJsonHelperArgs) {
   const cancelAfterValidation = (): Response => {
     responseEffects.responseCompletionCancelled = true;
     options.onNativePassthroughCancel?.();
+    disposeBufferedNativeState(deps);
     return clientCancelledResponse();
   };
   const reportNativeTerminal = responseEffects.recordTerminalOutcomes
@@ -184,6 +198,7 @@ export function createBufferedJsonHelpers(args: BufferedJsonHelperArgs) {
     : undefined;
   return {
     cancelAfterValidation,
+    disposeBufferedState: () => disposeBufferedNativeState(deps),
     reportNativeTerminal,
     failBufferedTurn: (message: string, failure?: BufferedResponsesSseFailure) => failBufferedResponsesTurn(args, message, failure),
     deliverFailedCompletion: (completion: BufferedFailedCompletion) => deliverBufferedFailedCompletion(args, cancelAfterValidation, reportNativeTerminal, completion),

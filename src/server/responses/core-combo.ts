@@ -65,7 +65,9 @@ async function dispatchComboChildTarget(args: {
       ...(targetRoute.codexAccountNamespace !== undefined && targetRoute.codexAccountId !== undefined
         ? { comboExpectedCodexAccount: { namespace: targetRoute.codexAccountNamespace, accountId: targetRoute.codexAccountId } } : {}),
       comboSpeedTiers, jevQuotaPacing: combo.jevQuotaPacing === true,
-      comboChildRoute: child.childRoute, comboVisionSidecar,
+      comboChildRoute: child.childRoute,
+      officialApiAgentTaskFallbackIsCurrent: admitted.officialApiFallback.officialApiAgentTaskFallbackIsCurrent(pick.target),
+      comboVisionSidecar,
       ...(mutable.omittingImages ? { comboOmitImages: true }
         : capability.requiresVisionPlan(pick.target) ? { comboRequiresVisionPlan: true } : {}),
       ...(capability.unservable === "context" ? { comboContextDegraded: true } : {}),

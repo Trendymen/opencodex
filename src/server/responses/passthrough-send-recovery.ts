@@ -9,7 +9,10 @@ import { clientFacingModelText } from "../../lib/error-destination";
 import { redactSecretString } from "../../lib/redact";
 import type { RequestFailureStage } from "../../lib/request-failure-model";
 import { classifyTransportFailureKind } from "../../lib/upstream-reachability";
-import { isAutomaticReplayBlocked, retainPacedRetryResponse } from "../../lib/upstream-retry";
+import { isAutomaticReplayBlocked, isProtectedCodexReplacementFailure, preserveCodexReplacementFailure, retainPacedRetryResponse } from "../../lib/upstream-retry";
+import { codexLocalGatewayResponse, decideCodexLocalError, markCodexLocalFailure } from "../../fork/codex-passthrough-local-errors";
+import type { codexPrivateRetryBodyReader } from "../../fork/codex-passthrough-secrets";
+import { resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
 import { isRetryableOAuthRefreshRefusal, publicOAuthAuthenticationErrorMessage, publicOAuthErrorPresentation, type OAuthAccessSnapshot } from "../../oauth";
 import { wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
 import { resolveCopilotApiBaseUrl } from "../../oauth/github-copilot";
@@ -48,9 +51,9 @@ export type PassthroughCredentialReplay = ReturnType<ResponsesTransport["createC
 
 export type PassthroughRequestState = Pick<
   PreparedResponsesRequest,
-  | "route" | "toolBridgeMaps" | "parsed" | "translatorBudget" | "responseStateOptions" | "selectedForwardHeaders"
+  | "route" | "toolBridgeMaps" | "parsed" | "adoptParsedRequest" | "translatorBudget" | "responseStateOptions" | "selectedForwardHeaders"
   | "clientRequestedStream" | "inboundWire" | "clientDeclaredEmptyToolCatalog" | "substituteMainCredential"
-  | "callerAuthHeaders" | "subagentFallbackAccountId"
+  | "callerAuthHeaders" | "subagentFallbackAccountId" | "parentThreadId" | "threadSpawn"
 >;
 
 export type PassthroughTransportState = Pick<
@@ -103,17 +106,22 @@ export interface PassthroughDispatchEnv {
   dispatchGuard: () => ReturnType<typeof createPacedDispatchGuard> | undefined;
   claimRecoveryResend: (stage: RequestFailureStage) => boolean; claimPreHeaderResend: () => boolean;
   recordReplayAndPhysicalSend: (retryRequest: AdapterRequest, body: BodyInit | null | undefined) => void;
+  hasRetainedReasoning: (body: string | undefined) => boolean;
+  currentCodexPermissions: () => ReturnType<typeof resolveCodexPassthroughAttempt>;
+  retryBodyReader: () => ReturnType<typeof codexPrivateRetryBodyReader>;
   refreshUndeclaredToolGuard: (request: AdapterRequest) => void; recordPassthroughReasoning: (request: AdapterRequest) => void;
-  refuseOversizedOutboundBody: (builtRequest: AdapterRequest, refusalAuthCtx?: CodexAuthContext) => Response | undefined;
+  refuseOversizedOutboundBody: (builtRequest: AdapterRequest, refusalAuthCtx?: CodexAuthContext, preserveOriginalResponse?: boolean) => Response | undefined;
   bindRefreshedAdapter: (adapter: ProviderAdapter, publishAttempt?: boolean) => void;
   handoffToChat: (adapter: ProviderAdapter, replay?: PassthroughCredentialReplay) => PassthroughAdapterHandoff;
-  transportFailureResponse: (err: unknown, replay?: PassthroughCredentialReplay) => Response | PassthroughAdapterHandoff;
+  transportFailureResponse: (err: unknown, replay?: PassthroughCredentialReplay, abortUpstream?: boolean) => Response | PassthroughAdapterHandoff;
 }
 
 export type PassthroughRebuildFn = (
   recovery: AttemptRecoveryKind,
   preserveFailureResponse?: Response,
   staged?: PassthroughCredentialReplay,
+  oneShot?: boolean,
+  discardBeforeSend?: Response,
 ) => Promise<Response | { failed: Response | PassthroughAdapterHandoff }>;
 
 export function refuseOversizedPassthroughBody(
@@ -123,11 +131,15 @@ export function refuseOversizedPassthroughBody(
   hostCircuit: UpstreamHostCircuitGuard,
   builtRequest: AdapterRequest,
   refusalAuthCtx: CodexAuthContext,
+  preserveOriginalResponse = false,
 ): Response | undefined {
   const { config, logCtx, options } = requestContext;
   const result = checkOutboundBodySize(builtRequest.body, config.maxUpstreamBodyBytes);
   if (result.admitted) return undefined;
   builtRequest.releaseBodyObservation?.();
+  if (preserveOriginalResponse) {
+    return formatErrorResponse(413, "outbound_body_too_large", describeOutboundBodyRefusal(result));
+  }
   upstream.abort();
   hostCircuit.release();
   releaseCodexAuthContextProbeLease(refusalAuthCtx);
@@ -140,7 +152,7 @@ export function refuseOversizedPassthroughBody(
 }
 
 export function mapPassthroughNonBudgetFailure(
-  env: Pick<PassthroughDispatchEnv, "requestContext" | "admissionState" | "requestState" | "transportState" | "hostCircuit" | "connectMs" | "state" | "bindRefreshedAdapter" | "handoffToChat">,
+  env: Pick<PassthroughDispatchEnv, "requestContext" | "admissionState" | "requestState" | "transportState" | "hostCircuit" | "connectMs" | "state" | "currentCodexPermissions" | "bindRefreshedAdapter" | "handoffToChat">,
   err: unknown,
   replay?: PassthroughCredentialReplay,
 ): Response | PassthroughAdapterHandoff {
@@ -161,9 +173,12 @@ export function mapPassthroughNonBudgetFailure(
   if (localDispatchRefusal) { releaseAll(); return localDispatchRefusal; }
   const oauthRefusal = localOAuthPoolRefusalResponse(refusal, { comboAttempt: options.comboAttempt, logCtx });
   if (oauthRefusal) { releaseAll(); return oauthRefusal; }
+  const codexPerms = env.currentCodexPermissions();
   const localRefusal = spendLedgerStorageErrorResponse(err, logCtx)
-    ?? mapCodexAuthContextErrorToResponse(refusal, { now: Date.now(), accountSelector: route.codexAccountNamespace });
-  if (localRefusal) { releaseAll(); return localRefusal; }
+    ?? mapCodexAuthContextErrorToResponse(refusal, { now: Date.now(), accountSelector: route.codexAccountNamespace })
+    ?? (codexPerms && isProtectedCodexReplacementFailure(err)
+      ? formatErrorResponse(502, "upstream_error", redactSecretString(refusal instanceof Error ? refusal.message : String(refusal))) : undefined);
+  if (localRefusal) { releaseAll(); return preserveCodexReplacementFailure(err, localRefusal, "account-policy", codexPerms); }
   const outcome = classifyTransportFailureKind(err);
   hostCircuit.recordFailure(outcome, err);
   if (usesCodexForwardPoolAuth(admissionState.authCtx, route.provider)) {
@@ -175,7 +190,9 @@ export function mapPassthroughNonBudgetFailure(
     });
   }
   const msg = outcome === "timeout" ? `Provider connect timeout after ${env.connectMs}ms` : describeUpstreamConnectFailure(err, env.connectMs);
-  return formatErrorResponse(502, "upstream_error", msg);
+  const failure = { kind: "transport", reason: outcome === "timeout" ? "timeout" : "connection" } as const;
+  const decision = decideCodexLocalError(codexPerms, failure);
+  return decision.kind === "gateway" ? codexLocalGatewayResponse(decision, failure) : markCodexLocalFailure(formatErrorResponse(502, "upstream_error", msg), failure);
 }
 
 export async function recoverPassthroughCodex401(
@@ -195,7 +212,7 @@ export async function recoverPassthroughCodex401(
   const commit = canReplay ? transportState.createCredentialReplayAttempt(upstreamResponse.status, "oauth-401") : undefined;
   const poolAuthCtx = admissionState.authCtx.kind === "pool" ? admissionState.authCtx : undefined;
   const rejection = await readPool401(poolAuthCtx, upstreamResponse, upstream.signal);
-  const retryFrom = canReplay && env.reserveRetrySpend() ? await retainPacedRetryResponse(upstreamResponse, upstream.signal) : undefined;
+  const retryFrom = canReplay && env.reserveRetrySpend() ? await retainPacedRetryResponse(upstreamResponse, upstream.signal, env.retryBodyReader()) : undefined;
   if (canReplay && !retryFrom) discardResponseBody(upstreamResponse);
   const poolReplay = poolAuthCtx
     ? await refreshPoolForwardAuth({ req, config, route, authCtx: poolAuthCtx, rejection, substituteMainCredential, options, logCtx: canReplay ? logCtx : undefined })
@@ -222,10 +239,15 @@ export async function recoverPassthroughCodex401(
     return { kind: "return", response: replay.response };
   }
   const rejectedAuthCtx = admissionState.authCtx, rejectedAccountLabel = logCtx.accountLogLabel, rejectedProvider = route.provider;
+  const rejectedSnapshot = { request: env.state.request, forwardHeaders: requestState.selectedForwardHeaders, estimate: env.state.estimate, usageEstimate: logCtx.usageLogInputTokens };
   admissionState.authCtx = replay.authCtx;
   if (retryFrom) logCtx.accountLogLabel = codexAuthContextLogLabel(replay.authCtx, config);
   route.provider = replay.provider;
-  requestState.selectedForwardHeaders = withClaudeNativeSession(replay.headers, replay.provider, options.claudeNativeSessionId);
+  requestState.selectedForwardHeaders = withClaudeNativeSession(
+    replay.headers, replay.provider, options.claudeNativeSessionId,
+    resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: replay.provider, inboundWire: options.inboundWire ?? "responses" }),
+    options.codexSessionIdSynthesized,
+  );
   const replayAdapter = transportState.resolveSelectionAdapter(
     resolveWireProtocolOverride(route.providerName, route.modelId, replay.provider, inboundWire, route.staticPolicy), config.cacheRetention,
   );
@@ -257,6 +279,9 @@ export async function recoverPassthroughCodex401(
   }
   if (retryFrom && upstreamResponse === retryFrom) {
     admissionState.authCtx = rejectedAuthCtx; logCtx.accountLogLabel = rejectedAccountLabel; route.provider = rejectedProvider;
+    env.state.request = rejectedSnapshot.request; requestState.selectedForwardHeaders = rejectedSnapshot.forwardHeaders;
+    env.state.estimate = rejectedSnapshot.estimate; logCtx.usageLogInputTokens = rejectedSnapshot.usageEstimate;
+    env.responseEffects.refreshRequestToolAliases(env.state.request); env.refreshUndeclaredToolGuard(env.state.request);
     releaseCodexAuthContextProbeLease(replay.authCtx);
     codex401State.pool401OutcomeSettled = true;
     return { kind: "break", response: upstreamResponse };

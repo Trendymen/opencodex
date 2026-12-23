@@ -22,13 +22,20 @@ import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { failLinkTurnExpansion, markLinkTurnMissing, observeLinkTurnExpansion } from "../link-turn";
 import { beginRequestAttempt, finishRequestAttempt, markLocalRequestLogRefusal, noteAttemptSend, usageFromResponsesPayload, type RequestLogContext } from "../request-log";
 import { attributePhysicalAttempt } from "../request-log-failure-attribution";
-import { agentTaskRecoveryConfig, recoverEncryptedAgentTaskWithResult, restoreCachedEncryptedAgentTasks, type AgentTaskRecoveryFailureReason } from "./agent-task-recovery";
+import { agentTaskRecoveryConfig, recoverEncryptedAgentTaskWithResult, replaceTimedOutEncryptedAgentTaskWithNotice, restoreCachedEncryptedAgentTasks, type AgentTaskRecoveryFailureReason } from "./agent-task-recovery";
 import { eagerCodexToolCatalogSurface, warnEagerCodexToolCatalog } from "./codex-tool-catalog";
 import { codexRouteCredentialDomainHeaders, codexRouteCredentialOwnership } from "./core-auth";
 import { unreadableEncryptedAgentTaskResponse } from "./core-errors";
 import { canPassThroughEncryptedV2AgentTask } from "./core-normalize";
 import type { HandleResponsesOptions } from "./core-options";
-import { hasUnreadableEncryptedAgentTask, sanitizeEncryptedContentInPlace, stripAgentMessageCiphertextInPlace } from "./encrypted-payload";
+import { sanitizeEncryptedContentInPlace, strictBackendEncryptedAgentTaskContentPart, stripAgentMessageCiphertextInPlace, stripToolCallCiphertextArgumentsInPlace } from "./encrypted-payload";
+import { codexAccountSoftPrecheckOptions } from "../../fork/codex-passthrough-local-errors";
+import { recordCodexContinuationRefusal, rewriteCodexAnnotationInstructions, sanitizeCanonicalCodexInput } from "../../fork/codex-passthrough-request";
+import { routedCodexPassthroughPermissions } from "../../fork/codex-passthrough-routing";
+import { bindCodexRequestHistory } from "../../fork/codex-passthrough-source";
+import { codexPassthroughRequestSource, codexPassthroughSourceRequired } from "../../fork/codex-passthrough-turn";
+import { isOfficialOpenAiComboAgentTaskRoute } from "../../fork/official-openai-combo-agent-task";
+import { hasUnreadableOrStrictEncryptedAgentTask } from "../../fork/passthrough-agent-task-recovery";
 import { refuseForcedChoiceBeforeRecovery } from "./mandatory-tool-choice";
 import type { PolicyRequestScope } from "./policy-request-scope";
 import { expandRequestHistory, selectResponseReplayOwner } from "./replay-owner";
@@ -90,15 +97,18 @@ export function expandAndSanitizeRequestHistory(args: {
     body = expandRequestHistory(req, body, replayThreadId, replayOwnerKey);
     const replayFailure = previousResponseReplayFailure(body);
     if (replayFailure?.reason === "scope_mismatch") console.warn("[opencodex] refusing continuation because the client task scope does not match replay state");
-    if (replayFailure) {
+    if (replayFailure && (replayFailure.reason === "scope_mismatch" || !codexPassthroughSourceRequired(options.codexPassthroughTurn))) {
       failLinkTurnExpansion(options.linkTurn, req, logCtx, body, replayFailure.reason);
       if (strictReplay) attributeStrictReplayFailure({ config, logCtx, options, body, code: replayFailure.code, concreteSelection, memoryModelApplies, shadowCallMatches });
       return markProxyError(formatErrorResponse(400, replayFailure.code, "Continuation state is unavailable or corrupt; resend the full conversation without previous_response_id."));
     }
   }
+  const deferredReplayFailure = previousResponseReplayFailure(body);
+  const linkExpansionBody = body;
+  bindCodexRequestHistory(codexPassthroughRequestSource(options.codexPassthroughTurn), body);
   const previousResponseInputExpanded = options.comboReplaySnapshot?.previousResponseInputExpanded
     ?? (body !== originalBody && typeof (body as { previous_response_id?: unknown }).previous_response_id === "string");
-  if (!options.comboReplaySnapshot) {
+  if (!options.comboReplaySnapshot && !deferredReplayFailure) {
     observeLinkTurnExpansion(options.linkTurn, req, logCtx, body, previousResponseInputExpanded ? "chained"
       : body && typeof body === "object" && typeof (body as { previous_response_id?: unknown }).previous_response_id === "string" ? "unexpanded" : "none");
   }
@@ -115,29 +125,37 @@ export function expandAndSanitizeRequestHistory(args: {
   if (rewritten > 0) console.warn(`[opencodex] rewrote ${rewritten} plaintext encrypted_content part(s) to input_text (spawn-message compatibility)`);
   const skillsSnapshotScopeKey = resolveSkillsSnapshotScopeKey({ req, config, admission: options.admission, promptCacheKeyIsSharedCohort: options.promptCacheKeyIsSharedCohort });
   const commitSkillsSnapshot = snapshotSkillsCatalogInBody(body, skillsSnapshotScopeKey, config);
+  rewriteCodexAnnotationInstructions(body);
   const turnMembership = responseTurnMembership(req, config, options.admission);
   if (turnMembership && body && typeof body === "object" && "input" in body && Array.isArray(body.input)) {
     body.input = turnMembership.normalize(body.input);
   }
-  return { body, originalBody, inboundClientThreadId, inboundOwnThreadId, strictReplay, replayOwnerKey, replayConnectionScope, cursorClientThreadId, previousResponseInputExpanded, commitSkillsSnapshot, turnMembership };
+  return {
+    body, originalBody, inboundClientThreadId, inboundOwnThreadId, strictReplay, replayThreadId, replayOwnerKey,
+    replayConnectionScope, cursorClientThreadId, previousResponseInputExpanded, deferredReplayFailure,
+    linkExpansionBody, skillsSnapshotScopeKey, commitSkillsSnapshot, turnMembership,
+  };
 }
 
 export function computeCodexPreviewOwnership(args: {
   req: Request;
   route: RouteResult;
   options: HandleResponsesOptions;
+  inboundWire: NonNullable<HandleResponsesOptions["inboundWire"]>;
   credentialDomainWasRewritten: boolean;
   config: OcxConfig;
   mainProfileDraining: boolean;
 }) {
-  const { req, route, options, credentialDomainWasRewritten, config, mainProfileDraining } = args;
+  const { req, route, options, inboundWire, credentialDomainWasRewritten, config, mainProfileDraining } = args;
   const authHeaders = codexRouteCredentialDomainHeaders(req, route, options, credentialDomainWasRewritten, config);
   const requestScopedMainCredential = codexRouteCredentialOwnership(authHeaders, config, route, options).requestScopedMainCredential
     && hasCallerCodexBearer(authHeaders);
   const nativeMainBlocked = isNativeMainTrafficBlocked();
   const nativeMainReadsForbidden = requestScopedMainCredential || nativeMainBlocked || mainProfileDraining;
+  const softQuotaOptions = codexAccountSoftPrecheckOptions(routedCodexPassthroughPermissions(options.codexPassthroughTurn, route, inboundWire));
   const preserveRequestOwnedMainPin = requestOwnedMainPinState(
     authHeaders, config, options.codexAuthPolicy ?? config, requestScopedMainCredential, route.codexAccountId, codexQuotaScopeForModel(route.modelId),
+    softQuotaOptions,
   ).preserve;
   const requestOwnedMainCredentialLive = requestOwnedMainCredentialIsLive({
     preserveRequestOwnedMainPin,
@@ -148,6 +166,7 @@ export function computeCodexPreviewOwnership(args: {
   });
   return {
     authHeaders,
+    softQuotaOptions,
     requestScopedMainCredential,
     nativeMainBlocked,
     nativeMainReadsForbidden,
@@ -179,6 +198,7 @@ function copyReparsedRequestMetadata(parsed: OcxParsedRequest, reparsed: OcxPars
   if (parsed._reasoningReplayScope !== undefined) reparsed._reasoningReplayScope = parsed._reasoningReplayScope;
   if (parsed._admissionPrincipalId !== undefined) reparsed._admissionPrincipalId = parsed._admissionPrincipalId;
   if (parsed._acpResumeOwner !== undefined) reparsed._acpResumeOwner = parsed._acpResumeOwner;
+  if (parsed._reasoningReplayExplicitRejection !== undefined) reparsed._reasoningReplayExplicitRejection = parsed._reasoningReplayExplicitRejection;
   if (parsed._nativeReasoningRetention !== undefined) reparsed._nativeReasoningRetention = parsed._nativeReasoningRetention;
   if (parsed._cursorIsolateConversation !== undefined) reparsed._cursorIsolateConversation = parsed._cursorIsolateConversation;
   if (parsed._codexNewHistory !== undefined) reparsed._codexNewHistory = parsed._codexNewHistory;
@@ -207,11 +227,12 @@ export async function runEncryptedAgentTaskRecovery(args: {
 }> {
   const { req, body, route, config, options, logCtx, policyScope, agentTaskRecovery, parentThreadId, hasUnexpandedPreviousResponse } = args;
   let recovered = restoreCachedEncryptedAgentTasks(req, (body as { input?: unknown } | undefined)?.input, config, { parentThreadId, requestRecovery: options.requestTaskRecovery }) > 0;
-  let unreadableEncryptedAgentTask = hasUnreadableEncryptedAgentTask((body as { input?: unknown } | undefined)?.input);
+  let unreadableEncryptedAgentTask = hasUnreadableOrStrictEncryptedAgentTask(body, true);
   const forcedChoiceRefusal = unreadableEncryptedAgentTask && refuseForcedChoiceBeforeRecovery({ body, route, config, req, options, logCtx, policyCandidate: Boolean(policyScope.eligibility) });
   if (forcedChoiceRefusal) return forcedChoiceRefusal;
   let recoveryFailureReason: AgentTaskRecoveryFailureReason | undefined;
   let recoveryAttempts: PersistedUsageAttempt[] | undefined;
+  let recoveryNoticeInjected = false;
   if (unreadableEncryptedAgentTask) {
     try {
       const result = await recoverEncryptedAgentTaskWithResult(req, (body as { input?: unknown } | undefined)?.input, agentTaskRecovery, config, {
@@ -230,14 +251,17 @@ export async function runEncryptedAgentTaskRecovery(args: {
       });
       recovered = result.recovered;
       recoveryFailureReason = result.recovered ? undefined : result.reason;
+      if (!result.recovered && result.reason === "recovery_timeout") {
+        recoveryNoticeInjected = replaceTimedOutEncryptedAgentTaskWithNotice(req, (body as { input?: unknown } | undefined)?.input, agentTaskRecovery, config, { parentThreadId });
+      }
     } catch {
       recovered = false;
       recoveryFailureReason = undefined;
     }
   }
   let parsed = args.parsed;
-  if (recovered) {
-    unreadableEncryptedAgentTask = hasUnreadableEncryptedAgentTask((body as { input?: unknown } | undefined)?.input);
+  if (recovered || recoveryNoticeInjected) {
+    unreadableEncryptedAgentTask = hasUnreadableOrStrictEncryptedAgentTask(body, true);
     if (!unreadableEncryptedAgentTask) {
       try {
         const reparsed = parseRequest(body);
@@ -253,43 +277,53 @@ export async function runEncryptedAgentTaskRecovery(args: {
   return { recovered, unreadableEncryptedAgentTask, recoveryFailureReason, recoveryAttempts, parsed };
 }
 
-export function enforcePostRecoveryEncryptedAndContinuationGuards(args: {
+export function enforcePostRecoveryEncryptedGuards(args: {
   body: unknown;
   parsed: OcxParsedRequest;
   route: RouteResult;
   inboundWire: NonNullable<HandleResponsesOptions["inboundWire"]>;
   options: HandleResponsesOptions;
-  logCtx: RequestLogContext;
   unreadableEncryptedAgentTask: boolean;
   recoveryFailureReason?: AgentTaskRecoveryFailureReason;
-  recoveryAttempts?: PersistedUsageAttempt[];
-  hasUnexpandedPreviousResponse: boolean;
-}): Response | null {
-  const { body, parsed, route, inboundWire, options, logCtx, unreadableEncryptedAgentTask, recoveryFailureReason, recoveryAttempts, hasUnexpandedPreviousResponse } = args;
+}): Response | { officialApiComboAgentTask: boolean } {
+  const { body, parsed, route, inboundWire, options, unreadableEncryptedAgentTask, recoveryFailureReason } = args;
+  const strictTaskPart = strictBackendEncryptedAgentTaskContentPart((body as { input?: unknown } | undefined)?.input);
+  if (strictTaskPart !== null) markBodyNonPersistable(parsed._rawBody);
   if (inboundWire === "responses" && isCanonicalOpenAiForwardProvider(route.provider)) {
-    const rewritten = sanitizeEncryptedContentInPlace((body as { input?: unknown } | undefined)?.input);
-    if (rewritten > 0) console.warn(`[opencodex] rewrote ${rewritten} non-Fernet encrypted_content part(s) before canonical native replay`);
+    sanitizeCanonicalCodexInput(body, strictTaskPart);
   }
-  const finalRouteCanPassThroughEncryptedTask = !options.comboAttempt && canPassThroughEncryptedV2AgentTask(route, inboundWire);
+  const officialApiComboAgentTask = options.comboAttempt === true && options.officialApiAgentTaskFallbackIsCurrent !== undefined
+    && (unreadableEncryptedAgentTask || strictTaskPart !== null)
+    && isOfficialOpenAiComboAgentTaskRoute(route, inboundWire);
+  const finalRouteCanPassThroughEncryptedTask = officialApiComboAgentTask
+    || (!options.comboAttempt && canPassThroughEncryptedV2AgentTask(route, inboundWire));
   if ((route.combo !== undefined || !isCanonicalOpenAiForwardProvider(route.provider)) && !finalRouteCanPassThroughEncryptedTask && unreadableEncryptedAgentTask) {
     return unreadableEncryptedAgentTaskResponse(recoveryFailureReason);
   }
   if (inboundWire === "responses" && !finalRouteCanPassThroughEncryptedTask) {
     const wireProvider = resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, inboundWire, route.staticPolicy);
     if (wireProvider.adapter === "openai-responses" && !isCanonicalOpenAiForwardProvider(wireProvider)) {
-      const repaired = stripAgentMessageCiphertextInPlace((body as { input?: unknown } | undefined)?.input);
-      if (repaired > 0) console.warn(`[opencodex] replaced ciphertext in ${repaired} replayed agent message(s) with an omission marker; the selected provider cannot read native ChatGPT ciphertext`);
+      const input = (body as { input?: unknown } | undefined)?.input;
+      const repaired = stripAgentMessageCiphertextInPlace(input) + stripToolCallCiphertextArgumentsInPlace(input);
+      if (repaired > 0) console.warn(`[opencodex] replaced ciphertext in ${repaired} replayed agent item(s) with an omission marker; the selected provider cannot read native ChatGPT ciphertext`);
     }
   }
+  return { officialApiComboAgentTask };
+}
+
+export function enforcePostRecoveryContinuationGuards(args: {
+  parsed: OcxParsedRequest;
+  route: RouteResult;
+  inboundWire: NonNullable<HandleResponsesOptions["inboundWire"]>;
+  logCtx: RequestLogContext;
+  recoveryAttempts?: PersistedUsageAttempt[];
+  hasUnexpandedPreviousResponse: boolean;
+}): Response | null {
+  const { parsed, route, inboundWire, logCtx, recoveryAttempts, hasUnexpandedPreviousResponse } = args;
   if (hasUnexpandedPreviousResponse && isCanonicalOpenAiForwardProvider(route.provider)) {
     markLinkTurnMissing(logCtx);
     const code = "previous_response_not_found";
-    logCtx.provider = route.providerName;
-    logCtx.model = route.modelId;
-    logCtx.errorCode = code;
-    if (recoveryAttempts) (logCtx.attempts ??= []).push(...recoveryAttempts);
-    if (logCtx.attempts?.some(attempt => attempt.sendCount > 0)) logCtx.terminalSource = "synthetic";
-    else markLocalRequestLogRefusal(logCtx, code);
+    recordCodexContinuationRefusal(logCtx, route, recoveryAttempts, code);
     return markProxyError(formatErrorResponse(400, code, "Continuation state is unavailable or corrupt; resend the full conversation without previous_response_id."));
   }
   if (hasUnexpandedPreviousResponse) {

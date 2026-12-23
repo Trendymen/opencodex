@@ -52,7 +52,7 @@ function createRebuildAndRefetch(
   return async (recovery, onDispatch, preserveFailureResponse, staged, queuedScopeRefusal) => {
     const replay = staged ?? (!logCtx.activeAttempt?.sendCount || credentialRecoveryStatus(recovery) === undefined
       ? undefined : transportState.createCredentialReplayAttempt(getUpstreamResponse().status, recovery));
-    let replacementAdmitted = false;
+    let replacementAdmitted = false, physicalAdmissionRefused = false;
     const chargeFastDowngradeWorkflowSend = createFastDowngradeWorkflowCharger(sendBudgetState, recovery);
     const built = await buildRetryAdapterRequest(sendCtx, recovery, preserveFailureResponse, replay, (err, preserved, rec) => mapAdapterBuildError(sendCtx, err, { preserveFailureResponse: preserved, recovery: rec }));
     if ("failed" in built) return built;
@@ -68,13 +68,15 @@ function createRebuildAndRefetch(
         }
         return await dispatchRetryGenericAdapter(sendCtx, {
           retryRequest, retryEstimate, recovery, replay, onDispatch, preserveFailureResponse, queuedScopeRefusal,
-          onReplacementAdmitted: () => { replacementAdmitted = true; }, chargeFastDowngradeWorkflowSend,
+          onReplacementAdmitted: () => { replacementAdmitted = true; },
+          onPhysicalAdmissionRefused: () => { physicalAdmissionRefused = true; },
+          chargeFastDowngradeWorkflowSend,
         });
       } finally {
         retryRequest.releaseBodyObservation?.();
       }
     } catch (err) {
-      const mapped = mapAdapterNonBudgetError(sendCtx, err, { recovery, preserveFailureResponse, queuedScopeRefusal, replacementAdmitted });
+      const mapped = mapAdapterNonBudgetError(sendCtx, err, { recovery, preserveFailureResponse, queuedScopeRefusal, replacementAdmitted, physicalAdmissionRefused });
       if (mapped) return { failed: mapped };
       if (err instanceof SendBudgetExhaustedError) {
         return { failed: adapterSendBudgetRefusal(logCtx, sendBudgetState.workflowRootId, err.message) };

@@ -96,10 +96,10 @@ export function updateAdmissionFailure(error) {
 }
 
 /**
- * @param {{ phase?: string; rolledBack?: boolean; code?: string; snapshotDir?: string; pkgName: string; version?: string; tag?: string; platform?: NodeJS.Platform }} failure
+ * @param {{ phase?: string; rolledBack?: boolean; live?: string; code?: string; snapshotDir?: string; recoveryUnsafe?: boolean; pkgName: string; version?: string; tag?: string; platform?: NodeJS.Platform }} failure
  * @returns {{ previousVersionKept: boolean; lines: string[] }}
  */
-export function npmUpdateFailureGuidance({ phase, rolledBack, live, code, snapshotDir, pkgName, version, tag, platform = process.platform }) {
+export function npmUpdateFailureGuidance({ phase, rolledBack, live, code, snapshotDir, recoveryUnsafe, pkgName, version, tag, platform = process.platform }) {
   // No install command here: a manual install of the refused version would skip the check.
   if (phase === "compatibility") {
     return {
@@ -136,6 +136,17 @@ export function npmUpdateFailureGuidance({ phase, rolledBack, live, code, snapsh
     bin: "npm", args: ["install", "-g", "--allow-scripts=bun", pkgName + "@" + (version || tag || "latest")], platform,
   });
   const kept = live === "untouched" || UNTOUCHED_PHASES.has(phase ?? "") || rolledBack === true;
+  if (recoveryUnsafe === true) {
+    return {
+      previousVersionKept: kept,
+      lines: [
+        kept ? "The previous version is still installed, but transaction recovery is unsafe."
+          : "The package transaction is in an uncertain recovery state.",
+        "Next: inspect any .ocx-transaction.json and .ocx-recovery.json next to the package and resolve the recovery state before retrying or reinstalling.",
+        ...manual,
+      ],
+    };
+  }
   if (!kept) {
     return {
       previousVersionKept: false,

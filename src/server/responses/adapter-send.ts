@@ -23,7 +23,9 @@ import { clientCancelledResponse } from "./core-errors";
 import { linkAbortSignal } from "./core-lifetime";
 import { responsesTimeoutProvider, type ResponsesAdmissionState, type ResponsesRequestContext } from "./core-options";
 import { deferPhysicalSendReporter } from "./deferred-send-reporter";
-import { fetchWithHeaderTimeout, providerFetch, safeHostLabel } from "./fetch-helpers";
+import { fetchWithHeaderTimeout, safeHostLabel } from "./fetch-helpers";
+import { codexPassthroughProviderFetch } from "../../fork/codex-passthrough-fetch";
+import { resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
 import { createAnthropicImageRecovery } from "./image-context-recovery";
 import { createPacedDispatchGuard, createPacingDispatchObserver } from "./jev-quota-pacing-apply";
 import { observeResponsesRecoveryResponse } from "./non-replayable-error";
@@ -172,7 +174,8 @@ export async function dispatchAdapterFetchResponse(
         },
         onRecoveryWithheld: sendBudgetState.noteAdapterRecoveryWithheld,
         stream: parsed.stream,
-        executor: providerFetch(route.provider, options.codexWsRuntimeIdentity, {
+        executor: codexPassthroughProviderFetch(route.provider, options.codexWsRuntimeIdentity, {
+          codexPassthroughPermissions: resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire: options.inboundWire ?? "responses" }),
           pacingSlotAcquired: true, pacingSlot,
           dispatchOverride: transportState.oauthDispatch(args.request, parsed, "adapter", true),
           onWireSend: ctx.observeDispatch(args.request), onPhysicalDispatch: publish,
@@ -245,7 +248,8 @@ export async function dispatchInitialGenericAdapter(
           return fetchWithHeaderTimeout(builtInitialRequest.url,
             applyUpstreamRecoveryInit({ method: builtInitialRequest.method, headers: builtInitialRequest.headers, body: builtInitialRequest.body }, recovery),
             upstream.signal, ctx.sendConnectMs(), parsed.stream,
-            providerFetch(route.provider, options.codexWsRuntimeIdentity, {
+            codexPassthroughProviderFetch(route.provider, options.codexWsRuntimeIdentity, {
+              codexPassthroughPermissions: resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire: options.inboundWire ?? "responses" }),
               dispatchOverride: transportState.oauthDispatch(builtInitialRequest, parsed, "adapter", Boolean(handoffReplay)),
               providerName: route.providerName, modelId: route.modelId, onWireSend: ctx.observeDispatch(builtInitialRequest),
               onPhysicalDispatch: () => {
@@ -270,6 +274,7 @@ export async function dispatchInitialGenericAdapter(
           label: safeHostLabel(builtInitialRequest.url), destination: errorDestinationLabel(builtInitialRequest.url),
           claimAmbiguousResend: ctx.claimPreHeaderResend, reserveRetrySpend: ctx.reserveCompactRetrySpend,
           offlineWait: options.comboAttempt ? undefined : createProviderOfflineResendWait(route.providerName, route.provider, builtInitialRequest.url, config.offlineResendWaitSec),
+          codexPassthroughPermissions: resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire: options.inboundWire ?? "responses" }),
           ...(trackSends ? {
             ...(applyAttempts ? { attempts: Math.min(initialSendCap, sendBudgetState.initialSendAllowance(initialSendCap) + (compactPrepaid ? 1 : 0)) } : {}),
             ...(receiptMode ? {} : { onSendsConsumed: deferredInitial?.report ?? initialReporter }),
@@ -295,6 +300,7 @@ export async function dispatchRetryGenericAdapter(
     preserveFailureResponse?: Response;
     queuedScopeRefusal?: Response;
     onReplacementAdmitted: () => void;
+    onPhysicalAdmissionRefused?: () => void;
     chargeFastDowngradeWorkflowSend: () => void;
   },
 ): Promise<Response> {
@@ -341,12 +347,16 @@ export async function dispatchRetryGenericAdapter(
         return fetchWithHeaderTimeout(retryRequest.url,
           applyUpstreamRecoveryInit({ method: retryRequest.method, headers: retryRequest.headers, body: retryRequest.body }, recoveryKind),
           upstream.signal, ctx.sendConnectMs(), parsed.stream,
-          providerFetch(route.provider, options.codexWsRuntimeIdentity, {
+          codexPassthroughProviderFetch(route.provider, options.codexWsRuntimeIdentity, {
+            codexPassthroughPermissions: resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire: options.inboundWire ?? "responses" }),
             dispatchOverride: transportState.oauthDispatch(retryRequest, parsed, "adapter", Boolean(replay)),
             onWireSend: ctx.observeDispatch(retryRequest),
             onPhysicalDispatch: () => {
               if (replay) upstream.signal.throwIfAborted();
-              if (deferredRefetch && !deferredRefetch.beforeDispatch()) throw new SendBudgetExhaustedError(errorDestinationLabel(retryRequest.url));
+              if (deferredRefetch && !deferredRefetch.beforeDispatch()) {
+                args.onPhysicalAdmissionRefused?.();
+                throw new SendBudgetExhaustedError(errorDestinationLabel(retryRequest.url));
+              }
               if (queuedScopeRefusal) args.onReplacementAdmitted();
               if (deferredRefetch || replay) confirmDispatch();
               replay?.(retryRequest, transportState.activeAdapter.name, recoveryKind);
@@ -358,6 +368,7 @@ export async function dispatchRetryGenericAdapter(
         abortSignal: upstream.signal,
         label: safeHostLabel(retryRequest.url), destination: errorDestinationLabel(retryRequest.url),
         claimAmbiguousResend: ctx.claimPreHeaderResend, reserveRetrySpend: ctx.reserveCompactRetrySpend,
+        codexPassthroughPermissions: resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire: options.inboundWire ?? "responses" }),
         ...(refetchAllowance ? { attempts: refetchAllowance.attempts, onSendsConsumed: deferredRefetch?.report ?? refetchReporter } : {}),
       },
     );
