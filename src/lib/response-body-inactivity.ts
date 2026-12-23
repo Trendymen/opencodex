@@ -1,6 +1,7 @@
 /** A response-body guard owns one reader, never the request-wide abort controller. */
 interface ResponseBodyInactivityGuard {
   response: Response;
+  readonly timeoutError?: ResponseBodyInactivityError;
   dispose: () => void;
 }
 
@@ -150,6 +151,7 @@ export function guardResponseBodyInactivity(
       statusText: response.statusText,
       headers: response.headers,
     }),
+    timeoutError: timeoutEnabled ? timeoutError : undefined,
     dispose: () => {
       if (!settle()) return;
       try { output.close(); } catch { /* parser already settled */ }

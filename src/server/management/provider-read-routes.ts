@@ -163,6 +163,7 @@ if (url.pathname === "/api/providers" && req.method === "GET") {
       forwardAdvisorTool: p.forwardAdvisorTool,
       liveModels: p.liveModels !== false, modelDiscovery: p.modelDiscovery,
       requestPacing: p.requestPacing,
+      codexPassthrough: p.codexPassthrough,
       models: p.models ?? [],
       contextWindow: p.contextWindow, inferContextWindow: p.inferContextWindow,
       modelContextWindows: p.modelContextWindows, modelContextTiers: p.modelContextTiers, githubCopilotHost: p.githubCopilotHost,
@@ -175,6 +176,8 @@ if (url.pathname === "/api/providers" && req.method === "GET") {
       unsupportedHostedToolsWithClientTools: p.unsupportedHostedToolsWithClientTools,
       retainModels: p.retainModels, embeddingModels: p.embeddingModels,
       omitReasoningEffortWithToolsModels: p.omitReasoningEffortWithToolsModels,
+      inferResponsesMessagePhaseModels: p.inferResponsesMessagePhaseModels,
+      agentMessageFormat: p.agentMessageFormat,
       upstreamHttpVersion: p.upstreamHttpVersion,
       transientRetryOn5xx: p.transientRetryOn5xx,
       upstreamWebsocket: p.upstreamWebsocket, // Unset keeps upstream WebSocket enabled for canonical OpenAI.

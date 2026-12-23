@@ -18,7 +18,7 @@ export function configuredAdminAuthToken(): string | undefined {
   return token || undefined;
 }
 
-export function assertServerAuthConfig(config: OcxConfig): void {
+export function assertServerAuthConfig(config: RequestPolicyView): void {
   const hasConfiguredDataCredential = !!configuredApiAuthToken(config)
     || (config.apiKeys ?? []).some(entry => !!entry.key.trim());
   if (isApiAuthRequired(config) && !hasConfiguredDataCredential) {
@@ -108,6 +108,13 @@ export function isContextPrincipalCurrent(principal: string | undefined, config:
   return false;
 }
 
+const filteredLoopbackBearerPrincipals = new WeakMap<Request, string>();
+
+export function carryFilteredLoopbackBearerPrincipal(source: Request, target: Request): void {
+  const principal = filteredLoopbackBearerPrincipals.get(source);
+  if (principal) filteredLoopbackBearerPrincipals.set(target, principal);
+}
+
 export function resolveContextPrincipal(req: Request, config: OcxConfig, admission: DataPlaneAdmission | undefined): string | undefined {
   const named = contextPrincipalIdOf(admission);
   if (named) return named;
@@ -116,10 +123,46 @@ export function resolveContextPrincipal(req: Request, config: OcxConfig, admissi
   const bearer = authorizationCredential(req.headers);
   const apiKey = req.headers.get("x-api-key")?.trim();
   for (const [token, source] of [[dedicated, "dedicated"], [bearer, "bearer"], [apiKey, "x-api-key"]] as const) {
+    if (source === "bearer") {
+      const retained = filteredLoopbackBearerPrincipals.get(req);
+      if (retained && isContextPrincipalCurrent(retained, config)) return retained;
+    }
     if (!token) continue;
     const resolved = resolveDataPlaneAdmissionSecret(token, config, source);
     const principal = contextPrincipalIdOf(resolved ?? undefined);
     if (principal) return principal;
+  }
+  return undefined;
+}
+
+function filteredBearerFingerprint(token: string): string {
+  return createHmac("sha256", CONTEXT_PRINCIPAL_SALT)
+    .update("filtered-websocket-bearer\0").update(token.trim()).digest("hex");
+}
+
+export function captureFilteredLoopbackBearer(req: Request, config: OcxConfig, admission: DataPlaneAdmission): string | undefined {
+  const bearer = authorizationCredential(req.headers);
+  if (!bearer || admission.kind !== "loopback") return undefined;
+  const principal = contextPrincipalIdOf(resolveDataPlaneAdmissionSecret(bearer, config, "bearer") ?? undefined);
+  return principal && principal === resolveContextPrincipal(req, config, admission)
+    ? filteredBearerFingerprint(bearer) : undefined;
+}
+
+export function resolveFilteredLoopbackBearer(fingerprint: string, config: OcxConfig): string | undefined {
+  const match = (token: string | undefined): string | undefined => {
+    if (!token || !secretEquals(fingerprint, filteredBearerFingerprint(token))) return undefined;
+    return contextPrincipalIdOf(resolveDataPlaneAdmissionSecret(token, config, "bearer") ?? undefined);
+  };
+  const environment = match(configuredApiAuthToken(config));
+  if (environment) return environment;
+  for (const key of config.apiKeys ?? []) {
+    const current = match(key.key);
+    if (current) return current;
+    const pending = key.pendingRotation;
+    if (pending && Date.parse(pending.expiresAt) > Date.now()) {
+      const rotated = match(pending.key);
+      if (rotated) return rotated;
+    }
   }
   return undefined;
 }
@@ -131,12 +174,77 @@ export function resolveFilteredReplayPrincipal(
   forwardHeaders: Headers,
 ): Readonly<{ clientPrincipalId: string }> | undefined {
   if (admission.kind !== "loopback"
-    || !(req.headers.has("x-opencodex-api-key") || req.headers.has("x-api-key"))) return undefined;
+    || !(req.headers.has("x-opencodex-api-key") || req.headers.has("x-api-key")
+      || (req.headers.has("authorization") && !forwardHeaders.has("authorization")))) return undefined;
   const principal = resolveContextPrincipal(req, config, admission);
   const forwardedPrincipal = resolveContextPrincipal(new Request(req.url, { headers: forwardHeaders }), config, admission);
 
   if (principal && principal !== forwardedPrincipal) return Object.freeze({ clientPrincipalId: principal });
   return undefined;
+}
+
+function configuredRelayKey(token: string | null | undefined, config: OcxConfig) {
+  const resolved = token ? resolveDataPlaneAdmissionSecret(token, config) : null;
+  return resolved?.kind === "configured" ? resolved : undefined;
+}
+
+export function resolveLoopbackResponsesRelayUsage(headers: Headers, config: OcxConfig) {
+  const relayBearer = configuredRelayKey(authorizationCredential(headers), config);
+  const selected = configuredRelayKey(headers.get("x-opencodex-api-key"), config)
+    ?? relayBearer ?? configuredRelayKey(headers.get("x-api-key"), config);
+  return selected === undefined ? undefined : {
+    apiKeyId: selected.keyId,
+    contextPrincipalId: selected.contextPrincipalId,
+    stripBearer: relayBearer !== undefined,
+  };
+}
+
+export function removeLoopbackRelayBearer(headers: Headers): void {
+  headers.delete("authorization");
+  headers.delete("chatgpt-account-id");
+}
+
+export function withLoopbackRelayBearerRemoved(req: Request, config: OcxConfig, admission: DataPlaneAdmission): Request {
+  const filtered = new Request(req);
+  removeLoopbackRelayBearer(filtered.headers);
+  const replay = resolveFilteredReplayPrincipal(req, config, admission, filtered.headers);
+  if (replay) filteredLoopbackBearerPrincipals.set(filtered, replay.clientPrincipalId);
+  return filtered;
+}
+
+const loopbackRelayRecoveryRequests = new WeakSet<Request>();
+const forkModelApiRecoveryRequests = new WeakMap<Request, string | null>();
+
+export function markLoopbackRelayRecoveryRequest(req: Request): void {
+  loopbackRelayRecoveryRequests.add(req);
+}
+
+export function forkModelApiRecoveryPrincipal(
+  req: Request,
+  admission: DataPlaneAdmission,
+  config: OcxConfig,
+  directLoopback: boolean,
+): string | null {
+  if (!directLoopback || req.headers.has("x-api-key")
+    || admission.kind !== "configured" || admission.source !== "dedicated") return null;
+  const selected = configuredRelayKey(req.headers.get("x-opencodex-api-key"), config);
+  return selected?.keyId === admission.keyId && selected.contextPrincipalId === admission.contextPrincipalId
+    ? selected.contextPrincipalId ?? null : null;
+}
+
+export function markForkModelApiRecoveryRequest(req: Request, principal: string | null): void {
+  forkModelApiRecoveryRequests.set(req, principal);
+}
+
+export function hasBlockingRelayRecoveryHeader(req: Request, config: OcxConfig): boolean {
+  const forkPrincipal = forkModelApiRecoveryRequests.get(req);
+  if (forkPrincipal !== undefined) {
+    if (!forkPrincipal || !isContextPrincipalCurrent(forkPrincipal, config) || req.headers.has("x-api-key")) return true;
+    const dedicated = req.headers.get("x-opencodex-api-key");
+    return dedicated !== null && configuredRelayKey(dedicated, config)?.contextPrincipalId !== forkPrincipal;
+  }
+  return ["x-opencodex-api-key", "x-api-key"].some(name => req.headers.has(name)
+    && (!loopbackRelayRecoveryRequests.has(req) || configuredRelayKey(req.headers.get(name), config) === undefined));
 }
 
 export function resolveDurableReplayPrincipal(

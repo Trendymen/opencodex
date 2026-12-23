@@ -29,6 +29,9 @@ import { attachInheritedConfigurationUpdateReasoning } from "./configuration-upd
 import type { HandleResponsesOptions, ResponsesAdmissionState } from "./core-options";
 import { deepSeekImageFileBody, needsDeepSeekImageFiles } from "./deepseek-image-files";
 import { providerFetch } from "./provider-fetch";
+import { codexPassthroughProviderFetch } from "../../fork/codex-passthrough-fetch";
+import { resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
+import { preserveKimiAgentTaskRoutePermission } from "../../fork/spawn-agent-compat";
 import type { HostedAdvisorSpendRefusal } from "./policy-request-scope";
 import type { PreparedResponsesRequest } from "./request-prepare";
 import { copilotInferenceReceipts, type DispatchBinding, type TransportMutableState } from "./transport-copilot-negotiation";
@@ -213,7 +216,8 @@ async function executeSingleAdapterTurnAttempt(
       }
       beforeCredentialSend(); incoming.beforePhysicalSend?.();
     };
-    const fetch = providerFetch(route.provider, options.codexWsRuntimeIdentity, {
+    const fetch = codexPassthroughProviderFetch(route.provider, options.codexWsRuntimeIdentity, {
+      codexPassthroughPermissions: resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire: options.inboundWire ?? "responses" }),
       providerName: route.providerName, modelId: route.modelId, pacingSlotAcquired: true, pacingSlot: attemptSlot, turnScopedPacing: true,
       accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, oauth: binding?.kind === "oauth" ? binding.snapshot : undefined }, headers),
       beforeDispatch: beforePhysicalSend,
@@ -455,14 +459,17 @@ function bindAdapterReasoning(adapter: ProviderAdapter, logCtx: RequestLogContex
 }
 
 export function createSelectionAdapterResolver(args: SelectionResolverArgs) {
-  const { config, logCtx, admissionState, requestState, state, adapterBindings } = args;
-  const { route, parsed } = requestState;
+  const { config, logCtx, options, admissionState, requestState, state, adapterBindings } = args;
+  const { route, parsed, inboundWire } = requestState;
   const rawRunTurns = new WeakMap<ProviderAdapter, NonNullable<ProviderAdapter["runTurn"]>>();
   return (provider: OcxProviderConfig, retention = config.cacheRetention): ProviderAdapter => {
     if (state.copilotAutoAdapter) provider = { ...provider, adapter: state.copilotAutoAdapter };
-    const resolved = resolveAdapter(provider, retention, route.providerName);
-    bindCodexDaybreakWire(resolved, provider, route.modelId, admissionState.authCtx, requestState.substituteMainCredential,
-      !isCodexDaybreakAlias(route.modelId) && requestsNativeDaybreak(provider, parsed._rawBody));
+    const adapterProvider = options.comboAttempt && provider.allowEncryptedV2AgentTasks === true
+      ? preserveKimiAgentTaskRoutePermission({ ...provider, allowEncryptedV2AgentTasks: false }, provider)
+      : provider;
+    const resolved = resolveAdapter(adapterProvider, retention, route.providerName);
+    bindCodexDaybreakWire(resolved, adapterProvider, route.modelId, admissionState.authCtx, requestState.substituteMainCredential,
+      !isCodexDaybreakAlias(route.modelId) && requestsNativeDaybreak(adapterProvider, parsed._rawBody));
     wrapAdapterToolLoadingAndAdvisor(args, resolved, provider);
     const bindServedModel = (response: object): void => { observeResponseServedModel(response, model => recordObservedServedModel(logCtx, model)); };
     if (resolved.parseStream) {
@@ -473,7 +480,12 @@ export function createSelectionAdapterResolver(args: SelectionResolverArgs) {
       const parseResponseServed = resolved.parseResponse.bind(resolved);
       resolved.parseResponse = (...parseArgs) => { bindServedModel(parseArgs[0]); return parseResponseServed(...parseArgs); };
     }
-    if (route.provider.authMode === "forward") return bindAdapterReasoning(resolved, logCtx);
+    if (route.provider.authMode === "forward") {
+      const build = resolved.buildRequest.bind(resolved);
+      const permissions = resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: adapterProvider, inboundWire });
+      if (permissions) resolved.buildRequest = (requestParsed, incoming) => build(requestParsed, { ...incoming, codexPassthroughPermissions: permissions });
+      return bindAdapterReasoning(resolved, logCtx);
+    }
     const binding: DispatchBinding | undefined = route.provider.authMode === "oauth"
       ? state.oauthSelection && state.servingOAuthSnapshot ? { kind: "oauth", selection: { ...state.oauthSelection }, snapshot: state.servingOAuthSnapshot } : undefined
       : { kind: "api-key", provider: { ...route.provider } };

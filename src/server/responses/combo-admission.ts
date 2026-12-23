@@ -4,6 +4,9 @@ import { comboCapabilityGate } from "../../combos/request-capability";
 import { resolveComboTargetProvider } from "../../combos/target-provider";
 import { comboExclusion, comboRequestHasImageInput, comboTargetUnavailableCause, comboUnavailableDiagnostics, getCombo, JEV_PROVIDER_ID, pickComboTargetWithWait, targetKey, type ComboPick } from "../../combos";
 import { isPlaintextV2AgentMessagesEnabled } from "../../config/multi-agent-surface";
+import { createOfficialApiComboFallbackPolicy, filterComboRecoveryEligible } from "../../fork/official-openai-combo-agent-task";
+import { bindCodexRequestHistory } from "../../fork/codex-passthrough-source";
+import { codexPassthroughRequestSource } from "../../fork/codex-passthrough-turn";
 import { markProxyError } from "../../lib/client-error-body";
 import { clientFacingModelLabel, clientFacingModelText, type ClientFacingModelLabel } from "../../lib/error-destination";
 import { isRequestExecutionBudget } from "../../lib/request-execution-budget";
@@ -110,6 +113,7 @@ export async function prepareComboIngressAndAdmission(args: {
   const strictReplay = options.plaintextV2Decision ?? isPlaintextV2AgentMessagesEnabled(config);
   const { replayOwnerKey } = selectResponseReplayOwner(strictReplay, replayPrincipal.clientPrincipalId, inboundOwnThreadId, options);
   const body = expandRequestHistory(req, rawBody, strictReplay ? inboundOwnThreadId : inboundClientThreadId, replayOwnerKey);
+  bindCodexRequestHistory(codexPassthroughRequestSource(options.codexPassthroughTurn), body);
   const replayFailure = previousResponseReplayFailure(body);
   if (replayFailure?.reason === "scope_mismatch") console.warn("[opencodex] refusing continuation because the client task scope does not match replay state");
   if (replayFailure) {
@@ -205,7 +209,7 @@ function createComboMuseToolEligibility(args: ComboIngressBase, mutable: { force
 }
 
 async function evaluateComboEligibility(args: ComboIngressBase) {
-  const { req, body, comboId, combo, config, logCtx, options, responseModel, requestedModel, admissionSnapshot, admittedBindings, comboVisionSidecar, replayPrincipal, admissionScope, currentAdmissionScope, protocolLanes, inboundClientThreadId, unresolvedPrevious, jevFallback, subscriptionAllowed, mayUseTarget } = args;
+  const { req, body, comboId, combo, config, liveConfig, logCtx, options, responseModel, requestedModel, admissionSnapshot, admittedBindings, comboVisionSidecar, replayPrincipal, admissionScope, currentAdmissionScope, protocolLanes, inboundClientThreadId, unresolvedPrevious, jevFallback, subscriptionAllowed, mayUseTarget } = args;
   const reasoningReplayConversationId = reasoningReplayConversationIdFromResponsesRequest({
     clientThreadId: inboundClientThreadId, threadIdHeader: req.headers.get("thread-id"), sessionIdHeader: sessionIdHeaderFromRequest(req.headers),
   });
@@ -219,6 +223,7 @@ async function evaluateComboEligibility(args: ComboIngressBase) {
     } catch { return true; }
   };
   const adoptFailedChildLog = (childLog: RequestLogContext): void => {
+    delete logCtx.upstreamHttpStatus;
     adoptComboFailureLog(logCtx, childLog, comboId, responseModel);
     if (requestedModel !== responseModel) {
       projectLocalModelRefusalLog(logCtx, args.clientModelLabel);
@@ -226,12 +231,21 @@ async function evaluateComboEligibility(args: ComboIngressBase) {
       if (options.clientModelLabel) logCtx.jevDecision = undefined;
     }
   };
-  const unreadableEncryptedAgentTask = hasUnreadableEncryptedAgentTask((body as { input?: unknown } | undefined)?.input);
+  const taskInput = (body as { input?: unknown } | undefined)?.input;
+  const unreadableTask = hasUnreadableEncryptedAgentTask(taskInput);
+  const officialApiFallback = createOfficialApiComboFallbackPolicy({
+    config, liveConfig, comboId, comboStrategy: combo.strategy, targets: combo.targets,
+    inboundWire: options.inboundWire ?? "responses", taskInput, unreadableTask,
+  });
+  const unreadableEncryptedAgentTask = unreadableTask || officialApiFallback.strictFallbackDecryptNeeded;
   const canDecryptUnreadableAgentTask = (target: (typeof combo.targets)[number]): boolean => {
     const provider = resolveComboTargetProvider(config, target).provider;
     if (!provider || provider.disabled === true) return false;
-    try { return isCanonicalOpenAiForwardProvider(routeAdmittedComboTarget(config, admittedBindings, target).provider); }
-    catch { return false; }
+    try {
+      const route = routeAdmittedComboTarget(config, admittedBindings, target);
+      return isCanonicalOpenAiForwardProvider(route.provider)
+        || officialApiFallback.canFallbackDecrypt(target, route);
+    } catch { return false; }
   };
   const mutable = {
     comboPayloadReadable: false, forcedChoiceModel: undefined as string | undefined, omittingImages: false,
@@ -293,7 +307,7 @@ async function evaluateComboEligibility(args: ComboIngressBase) {
   };
   return {
     ...muse, capability, visionRejectedTargets, useImageDegradation, recoveryEligible, denial, comboMembers, targetEligible,
-    onlyReplayIncompatibleTargetsRemain, unreadableEncryptedAgentTask, adoptFailedChildLog, mutable,
+    onlyReplayIncompatibleTargetsRemain, unreadableEncryptedAgentTask, officialApiFallback, adoptFailedChildLog, mutable,
   };
 }
 
@@ -307,6 +321,7 @@ function buildComboEncryptedRecoveryAndPicker(
   let recoveryFailureReason: AgentTaskRecoveryFailureReason | undefined;
   const recovery = agentTaskRecoveryConfig(config);
   const encryptedTaskRecoveryAdmitted = (options.inboundWire ?? "responses") === "responses" && isThreadSpawnRequest(req.headers) && !!recovery && !options.comboAttempt;
+  const recoveryAttemptEligible = filterComboRecoveryEligible(config, encryptedTaskRecoveryAdmitted, elig.recoveryEligible);
   const recoverUnreadableEncryptedTask = async (): Promise<boolean> => {
     if (encryptedTaskRecoveryAttempted) return false;
     encryptedTaskRecoveryAttempted = true;
@@ -345,7 +360,7 @@ function buildComboEncryptedRecoveryAndPicker(
     }).then(pick => withComboTargetBinding(admittedBindings, pick));
   };
   return {
-    encryptedTaskRecoveryAdmitted,
+    encryptedTaskRecoveryAdmitted, recoveryAttemptEligible,
     getRecoveryFailureReason: () => recoveryFailureReason,
     recoverUnreadableEncryptedTask, toolLoopLane, quotaExhausted, pickWithWait,
   };
@@ -355,8 +370,8 @@ async function buildComboEligibilityAndInitialPick(args: ComboIngressBase) {
   const { req, rawBody, body, comboId, combo, config, selectionConfig, logCtx, options, responseModel, requestedModel, admittedBindings, resolvedAdmittedDestination, protocolLanes, inboundClientThreadId, jevFallback, subscriptionAllowed, maySpendOnTarget } = args;
   const elig = await evaluateComboEligibility(args);
   if (elig instanceof Response) return elig;
-  const { capability, visionRejectedTargets, useImageDegradation, recoveryEligible, denial, comboMembers, targetEligible, onlyReplayIncompatibleTargetsRemain, unreadableEncryptedAgentTask, forcedChoiceTargets, museToolEligible, onlyMuseToolIncompatible, unsupportedToolChoice, museToolIncompatibleResponse, adoptFailedChildLog, mutable } = elig;
-  const { encryptedTaskRecoveryAdmitted, getRecoveryFailureReason, recoverUnreadableEncryptedTask, toolLoopLane, quotaExhausted, pickWithWait } = buildComboEncryptedRecoveryAndPicker(args, elig);
+  const { capability, visionRejectedTargets, useImageDegradation, recoveryEligible, denial, comboMembers, targetEligible, onlyReplayIncompatibleTargetsRemain, unreadableEncryptedAgentTask, officialApiFallback, forcedChoiceTargets, museToolEligible, onlyMuseToolIncompatible, unsupportedToolChoice, museToolIncompatibleResponse, adoptFailedChildLog, mutable } = elig;
+  const { encryptedTaskRecoveryAdmitted, recoveryAttemptEligible, getRecoveryFailureReason, recoverUnreadableEncryptedTask, toolLoopLane, quotaExhausted, pickWithWait } = buildComboEncryptedRecoveryAndPicker(args, elig);
   const initialNow = Date.now();
   const overrideRoute = Boolean(options.compactionRoutingOverride || options.mainHardLockFallbackOverride);
   const recordedServingModel = overrideRoute || !isToolLoopContinuation(body) ? undefined : servingModelForLane(toolLoopLane, comboId);
@@ -391,11 +406,11 @@ async function buildComboEligibilityAndInitialPick(args: ComboIngressBase) {
     }
     const resolveFallbackOrMissingPick = async (): Promise<Response | ComboPick> => {
       if (unreadableEncryptedAgentTask) {
-        const recoveredPick = await pickWithWait({ eligible: recoveryEligible, allowCooldownReprobe: encryptedTaskRecoveryAdmitted, now: initialNow });
+        const recoveredPick = await pickWithWait({ eligible: recoveryAttemptEligible, allowCooldownReprobe: encryptedTaskRecoveryAdmitted, now: initialNow });
         if (!recoveredPick) {
           discardEncryptedAgentTaskRecovery(req, (body as { input?: unknown } | undefined)?.input, config, { parentThreadId: inboundClientThreadId });
           if (!options.abortSignal?.aborted && onlyMuseToolIncompatible()) return museToolIncompatibleResponse();
-          return options.abortSignal?.aborted ? clientCancelledResponse() : comboUnavailable(comboId, undefined, comboExclusion(config, comboId, recoveryEligible));
+          return options.abortSignal?.aborted ? clientCancelledResponse() : comboUnavailable(comboId, undefined, comboExclusion(config, comboId, recoveryAttemptEligible));
         }
         if (!(await recoverUnreadableEncryptedTask())) return options.abortSignal?.aborted ? clientCancelledResponse() : unreadableEncryptedAgentTaskResponse(getRecoveryFailureReason());
         return recoveredPick;
@@ -442,8 +457,8 @@ async function buildComboEligibilityAndInitialPick(args: ComboIngressBase) {
   );
   return {
     ...args,
-    capability, visionRejectedTargets, useImageDegradation, recoveryEligible, denial, comboMembers, targetEligible,
-    onlyReplayIncompatibleTargetsRemain, unreadableEncryptedAgentTask, recoverUnreadableEncryptedTask,
+    capability, visionRejectedTargets, useImageDegradation, recoveryEligible, recoveryAttemptEligible, denial, comboMembers, targetEligible,
+    onlyReplayIncompatibleTargetsRemain, unreadableEncryptedAgentTask, officialApiFallback, recoverUnreadableEncryptedTask,
     toolLoopLane, quotaExhausted, pickWithWait, toolLoopPin, pinnedRouteIdentity, initialPick: pick,
     jevPin, toolLoopTurnEffort, primaryTarget, preservedModel, checkProactivePrimaryHop,
     adoptFailedChildLog, clientOverflowResponse, unsupportedToolChoice, mutable,

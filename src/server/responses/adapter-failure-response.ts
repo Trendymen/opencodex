@@ -10,6 +10,7 @@ import { redactSecretString } from "../../lib/redact";
 import { resolveClientRetryAfter } from "../../lib/retry-after";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { carryReplayRefusal, isReplayRefusalCode, isTerminalResetReplacement, SendBudgetExhaustedError, UpstreamRetryEvidenceError } from "../../lib/upstream-retry";
+import { wasAccountAutoPaused } from "../../oauth/account-auto-pause";
 import { classifyAnthropic429 } from "../../oauth/anthropic-rate-limit-policy";
 import { QueuedMistralKeysExhaustedError } from "../../providers/key-failover";
 import { applyMistralKeyScopeComboFailure, mistralKeyScopeRefusalResponse } from "../../providers/mistral-key-scope-refusal";
@@ -102,7 +103,7 @@ export function mapAdapterBuildError(
 export function mapAdapterNonBudgetError(
   ctx: AdapterSendContext,
   err: unknown,
-  recoveryCtx?: { recovery: AttemptRecoveryKind; preserveFailureResponse?: Response; queuedScopeRefusal?: Response; replacementAdmitted: boolean },
+  recoveryCtx?: { recovery: AttemptRecoveryKind; preserveFailureResponse?: Response; queuedScopeRefusal?: Response; replacementAdmitted: boolean; physicalAdmissionRefused?: boolean },
 ): Response | null {
   const { options, logCtx, req } = ctx.requestContext;
   const { route } = ctx.requestState;
@@ -141,7 +142,8 @@ export function mapAdapterNonBudgetError(
     return codexRefusal;
   }
   if (recoveryCtx?.preserveFailureResponse && (recoveryCtx.recovery !== "reasoning-effort-downgrade" || err instanceof SendBudgetExhaustedError)
-    && !recoveryCtx.replacementAdmitted && !aborted) {
+    && !recoveryCtx.replacementAdmitted && !aborted
+    && !(recoveryCtx.physicalAdmissionRefused && err instanceof SendBudgetExhaustedError && wasAccountAutoPaused(recoveryCtx.preserveFailureResponse))) {
     return recoveryCtx.preserveFailureResponse;
   }
   if (recoveryCtx) {

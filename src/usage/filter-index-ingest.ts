@@ -12,6 +12,7 @@ import {
   scanUsageLedgerCooperatively, UsageLedgerRebuildRequiredError, type UsageLedgerScanResult,
 } from "./ledger-scanner";
 import type { PersistedUsageEntry } from "./log";
+import { KEY_ATTRIBUTION_ADMISSION_KINDS } from "./source-filter";
 import { usageAttributions } from "./summary";
 import type { UsageTimeWindow } from "./time-range";
 
@@ -201,7 +202,7 @@ export async function foldApiKeyRollupSlices(
   try {
     const usable = "timestamp BETWEEN -8640000000000000 AND 8640000000000000";
     const groupStatement = ids.length ? db.query(
-      `SELECT api_key_id AS apiKeyId, COUNT(*) AS totalRequests, SUM(CASE WHEN ${usable} AND timestamp >= ? THEN 1 ELSE 0 END) AS requests7d, MAX(CASE WHEN ${usable} THEN timestamp END) AS lastUsedAt, SUM(CASE WHEN ${usable} AND (timestamp < -62167219200000 OR timestamp >= 253402300800000) THEN 1 ELSE 0 END) AS extendedYears FROM usage_rows WHERE generation = ? AND byte_offset >= ? AND byte_offset < ? AND admission_kind = 'configured' AND api_key_id IN (${ids.map(() => "?").join(",")}) GROUP BY api_key_id`,
+      `SELECT api_key_id AS apiKeyId, COUNT(*) AS totalRequests, SUM(CASE WHEN ${usable} AND timestamp >= ? THEN 1 ELSE 0 END) AS requests7d, MAX(CASE WHEN ${usable} THEN timestamp END) AS lastUsedAt, SUM(CASE WHEN ${usable} AND (timestamp < -62167219200000 OR timestamp >= 253402300800000) THEN 1 ELSE 0 END) AS extendedYears FROM usage_rows WHERE generation = ? AND byte_offset >= ? AND byte_offset < ? AND admission_kind IN (${KEY_ATTRIBUTION_ADMISSION_KINDS.map(() => "?").join(",")}) AND api_key_id IN (${ids.map(() => "?").join(",")}) GROUP BY api_key_id`,
     ) : null;
     const sinceStatement = db.query(`SELECT MIN(timestamp) AS since FROM usage_rows WHERE generation = ? AND byte_offset >= ? AND byte_offset < ? AND admission_kind IS NOT NULL AND admission_kind != '' AND ${usable}`);
     const groups = new Map<string, UsageApiKeyRollupGroup>();
@@ -210,7 +211,7 @@ export async function foldApiKeyRollupSlices(
       projection,
       (start, end) => ({
         rows: groupStatement
-          ? groupStatement.all(cutoff, snapshot.generation, start, end, ...ids) as Array<UsageApiKeyRollupGroup & { extendedYears: number }>
+          ? groupStatement.all(cutoff, snapshot.generation, start, end, ...KEY_ATTRIBUTION_ADMISSION_KINDS, ...ids) as Array<UsageApiKeyRollupGroup & { extendedYears: number }>
           : [],
         since: (sinceStatement.get(snapshot.generation, start, end) as { since: number | null }).since,
       }),

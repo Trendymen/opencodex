@@ -1,4 +1,5 @@
 import { formatErrorResponse, type ResponsesTerminalStatus } from "../../bridge";
+import { releaseCodexAuthContextProbeLease } from "../../codex/auth-context";
 import { isWin32EagerRewrite, selectEagerPath } from "../../lib/bun-stream-caps";
 import { carryProxyError } from "../../lib/client-error-body";
 import { clientFacingModelText } from "../../lib/error-destination";
@@ -6,7 +7,17 @@ import { hasResponseMediaType } from "../../lib/http-response-semantics";
 import { markPacedStream } from "../../lib/paced-stream";
 import type { AuxiliaryModelSend } from "../../lib/request-execution-budget";
 import { guardResponseBodyInactivity, isResponseBodyInactivityGuarded } from "../../lib/response-body-inactivity";
-import { applyTerminalRefusalClientHeaders, hasExplicitClientReplayVeto, isNonReplayableResponse, isReplayRefusalResponse, requireClientReplayVeto } from "../../lib/upstream-retry";
+import { applyTerminalRefusalClientHeaders, hasExplicitClientReplayVeto, isNonReplayableResponse, isReplayRefusalResponse, markResponseNonReplayable, requireClientReplayVeto } from "../../lib/upstream-retry";
+import { rendersArkQuotaAsClientError } from "../../fork/ark-quota-display";
+import { markCodexOverloadSource, resolvePassthroughCodexOverloadSource } from "../../fork/codex-overload-provenance";
+import { codexLocalFailure } from "../../fork/codex-passthrough-local-errors";
+import { relayUnmodifiedCodexSse, syncPassthroughUpstreamHttpStatus } from "../../fork/codex-passthrough-response";
+import { createCodexPassthroughPrivateDelivery } from "../../fork/codex-passthrough-secrets";
+import { resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
+import { createPassthroughResponsesDebugHelper } from "../../fork/inbound-response-debug";
+import { createKimiDeliveryHandlers } from "../../fork/kimi-passthrough-response";
+import { createPassthroughReasoningSummary } from "../../fork/passthrough-reasoning-summary";
+import { routeUsesResponsesMessagePhaseInference } from "../../fork/responses-message-phase";
 import { stampMetaMusePlanRefusal } from "../../providers/meta-muse-plan-refusal";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
 import { isXaiGrokOAuth } from "../../providers/xai-privacy-mode";
@@ -53,7 +64,7 @@ import { discardResponseBody } from "./recovery-attempt-primitives";
 import type { ResponsesSidecarAuth } from "./request-sidecar-auth";
 import type { ResponsesTransport } from "./request-transport";
 import { attachResponseToolOwnership } from "./response-tool-ownership";
-import { isCodexWsUpstreamResponse } from "./ws-upstream";
+import { isCodexWsPreludeProjection, isCodexWsUpstreamResponse } from "./ws-upstream";
 
 let relayPlatformForTests: NodeJS.Platform | undefined;
 
@@ -62,11 +73,13 @@ export function setRelayPlatformForTests(platform: NodeJS.Platform | undefined):
   relayPlatformForTests = platform;
 }
 
-function deliverNativeControlStream(deps: PassthroughDeliveryDeps, upstreamResponse: Response, headers: Headers): Response {
+async function deliverNativeControlStream(deps: PassthroughDeliveryDeps, upstreamResponse: Response, headers: Headers): Promise<Response> {
   const { options } = deps.requestContext;
   options.nativeControl!.relayActive = true;
   deps.responseEffects.commitReasoningReplayServingRoute(deps.nativeExchange.request.headers);
-  const body = trackStreamLifetime(upstreamResponse.body!, deps.nativeExchange.upstream, undefined, options.turnAdmissionLease);
+  const protectedBodyResult = await deps.privateDelivery.runProtected(() => deps.privateDelivery.protectSse(upstreamResponse.body!));
+  if (!protectedBodyResult.ok) return protectedBodyResult.failed;
+  const body = trackStreamLifetime(protectedBodyResult.value, deps.nativeExchange.upstream, undefined, options.turnAdmissionLease);
   return new Response(body, { status: upstreamResponse.status, headers });
 }
 
@@ -115,7 +128,7 @@ async function deliverCanonicalBufferedJson(args: {
       BUFFERED_RESPONSES_TOTAL_TIMEOUT_MS,
       bufferedResetSelectionStartedAt(nativeExchange.upstreamResponse) ?? Date.now(),
     );
-    const { cancelAfterValidation, reportNativeTerminal, failBufferedTurn, deliverFailedCompletion, mapBufferedReadError, prepareBufferedClientJson, buildBufferedJsonResponse } = createBufferedJsonHelpers({
+    const { cancelAfterValidation, disposeBufferedState, reportNativeTerminal, failBufferedTurn, deliverFailedCompletion, mapBufferedReadError, prepareBufferedClientJson, buildBufferedJsonResponse } = createBufferedJsonHelpers({
       deps, upstreamResponse, headers, passthroughHeaderOptions, signal, deadlineAt: bufferedRead.deadlineAt,
       terminalRecorder, synthesizedCopyMask, holdReplayVeto,
     });
@@ -148,16 +161,27 @@ async function deliverCanonicalBufferedJson(args: {
       onTerminal: reportNativeTerminal, logCtx, onParsedPayload: noteInspectedPayload,
       onFirstOutput: options.onFirstOutput, pinCompletedResponseIdToFirstSeen: githubCopilotRepairEnabled,
     });
+    let effectInspectionFinished = false;
     try {
       if (!await feedBufferedEffectInspectorChunks(rawBytes, effectInspector, signal)) return cancelAfterValidation();
       effectInspector.finish();
+      effectInspectionFinished = true;
     } finally {
       effectInspector.dispose();
+      if (!effectInspectionFinished) disposeBufferedState();
     }
     if (signal.aborted) return cancelAfterValidation();
-    if (!terminalReplayHttp) commitReasoningReplayServingRoute(nativeExchange.request.headers);
-    rawBytes = undefined;
-    if (!terminalReplayHttp && client.terminal.status === "completed") rememberPassthroughResponseChecked(client.terminal.response);
+    try {
+      if (!terminalReplayHttp) commitReasoningReplayServingRoute(nativeExchange.request.headers);
+      rawBytes = undefined;
+      if (!terminalReplayHttp && client.terminal.status === "completed") {
+        rememberPassthroughResponseChecked(client.terminal.response);
+        nativeExchange.nestedExecRepairCoordinator?.markClientCommitted();
+      }
+      deps.debugHelper.noteDownstreamJson(client.terminal.response);
+    } finally {
+      disposeBufferedState();
+    }
     return buildBufferedJsonResponse(prepared.clientJson, terminalReplayHttp);
   }
   return undefined;
@@ -177,17 +201,19 @@ async function deliverPassthroughSseStream(args: {
   terminalRecorder: ((status: ResponsesTerminalStatus, httpStatusOverride?: number) => void) | undefined;
   holdReplayVeto: (response: Response, bodyVeto?: boolean) => Response;
   requiredToolFailure: (text: string) => Promise<Response | undefined>;
+  setInboundDebugUsesRawTerminalRepairTap: (value: boolean) => void;
   dispatchSidecarSend?: AuxiliaryModelSend;
 }): Promise<Response | undefined> {
-  const { deps, request, isEventStream, canonicalBufferedJson, grokUpstreamEchoEnabled, estimateUsage, inputEstimate, upstreamResponse, headers, passthroughHeaderOptions, terminalRecorder, holdReplayVeto, requiredToolFailure, dispatchSidecarSend } = args;
+  const { deps, request, isEventStream, canonicalBufferedJson, grokUpstreamEchoEnabled, estimateUsage, inputEstimate, upstreamResponse, headers, passthroughHeaderOptions, terminalRecorder, holdReplayVeto, requiredToolFailure, setInboundDebugUsesRawTerminalRepairTap, dispatchSidecarSend } = args;
   const { logCtx, config, options } = deps.requestContext;
   const { parsed, route, translatorBudget } = deps.requestState;
   const { responseEffects, nativeExchange, sidecarState } = deps;
-  const { upstream, codexSafetyBufferingOptions, noteInspectedPayload, rememberPassthroughResponse, rememberPassthroughResponseChecked } = nativeExchange;
+  const { upstream, rememberPassthroughResponse, rememberPassthroughResponseChecked } = nativeExchange;
 
   if (isEventStream && upstreamResponse.body) {
     if (!canonicalBufferedJson) responseEffects.commitReasoningReplayServingRoute(nativeExchange.request.headers);
     const terminalRepairPolicy = route.staticPolicy.model.responsesTerminalRepair;
+    const useTerminalRepair = Boolean(terminalRepairPolicy) && deps.codexPermissions?.synthesizeTerminalFailure !== false;
     const webSearchBridgeAuth = resolvePassthroughWebSearchBridgeAuth(route.provider.webSearchBridge?.backend, config, sidecarState.openAiSidecar, route.providerName);
     const webSearchBridgePlan = planPassthroughWebSearchBridge(parsed, route.provider, {
       providerName: route.providerName, isPassthrough: true, stream: parsed.stream === true, auth: webSearchBridgeAuth,
@@ -196,18 +222,24 @@ async function deliverPassthroughSseStream(args: {
     const nativeSseBody = nativeSseStallMs > 0
       ? guardResponseBodyInactivity(upstreamResponse, upstream.signal, nativeSseStallMs, { explicitBudget: true }).response.body!
       : upstreamResponse.body;
-    let passthroughSseBody = terminalRepairPolicy
-      ? relayResponsesSseWithTerminalRepair(nativeSseBody, upstream, terminalRepairPolicy, translatorBudget, options.responsesTerminalRepairScheduler, logCtx)
-      : nativeSseBody;
+    setInboundDebugUsesRawTerminalRepairTap(Boolean(nativeExchange.inboundDebugObserver) && (useTerminalRepair || webSearchBridgePlan !== undefined));
+    const protectedSse = await deps.privateDelivery.protectNativeSse(nativeSseBody, {
+      canonicalBufferedJson,
+      upstreamInactivityGuarded: nativeSseStallMs > 0 || isResponseBodyInactivityGuarded(upstreamResponse),
+    });
+    if ("failed" in protectedSse) return protectedSse.failed;
+    let passthroughSseBody = terminalRepairPolicy && useTerminalRepair
+      ? relayResponsesSseWithTerminalRepair(protectedSse.body, upstream, terminalRepairPolicy, translatorBudget, options.responsesTerminalRepairScheduler, logCtx, deps.debugHelper.rawInboundSseTap())
+      : protectedSse.body;
     passthroughSseBody = webSearchBridgePlan
       ? createPassthroughWebSearchBridgeStream({
         firstLeg: passthroughSseBody,
-        ...buildPassthroughWebSearchBridgeOptions({ deps, request, plan: webSearchBridgePlan, auth: webSearchBridgeAuth, terminalRepairPolicy, dispatchSidecarSend }),
+        ...buildPassthroughWebSearchBridgeOptions({ deps, request, plan: webSearchBridgePlan, auth: webSearchBridgeAuth, terminalRepairPolicy, useTerminalRepair, dispatchSidecarSend }),
       })
       : passthroughSseBody;
     const repairConfig = route.provider.responsesItemIdRepair;
     const githubCopilotRepairEnabled = route.providerName === "github-copilot";
-    const { clientBlockRewrite, requiredStreamInspector, getTerminalReplayHttp, synthesizedCopyMask, forwardedEvidenceRedaction } = buildPassthroughSseRewriteChain({
+    const { clientBlockRewrite, hasClientCacheRewrite, requiredStreamInspector, getTerminalReplayHttp, synthesizedCopyMask, forwardedEvidenceRedaction } = buildPassthroughSseRewriteChain({
       deps, request, upstreamResponse, canonicalBufferedJson, grokUpstreamEchoEnabled, githubCopilotRepairEnabled, repairConfig,
       hasWebSearchBridge: Boolean(webSearchBridgePlan), estimateUsage, inputEstimate,
       buildGrokEchoRewrite: onCompleted => createGrokUpstreamEnvelopeEchoBlockRewrite(
@@ -233,8 +265,14 @@ async function deliverPassthroughSseStream(args: {
       config.streamMode ?? "auto",
     );
     const forceCodexWsEagerRelay = isCodexWsUpstreamResponse(upstreamResponse);
-    const inlineEagerRewrite = needsClientRewrite && (forceCodexWsEagerRelay || win32EagerRewrite || eagerPath?.useEagerRelay === true);
-    const onCompletedResponse = rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0
+    const overloadSource = resolvePassthroughCodexOverloadSource({
+      codexPermissions: deps.codexPermissions, inboundTransport: options.inboundTransport, inboundWire: options.inboundWire,
+      clientRequestedStream: deps.requestState.clientRequestedStream, canonicalBufferedJson,
+      isWebsocketUpstream: forceCodexWsEagerRelay, upstreamResponse, headers, signal: upstream.signal, maskCredential: deps.privateDelivery.guard?.mask,
+    });
+    const phaseBarrierRequiresEagerRelay = deps.inferResponsesMessagePhases;
+    const inlineEagerRewrite = needsClientRewrite && (forceCodexWsEagerRelay || win32EagerRewrite || eagerPath?.useEagerRelay === true || phaseBarrierRequiresEagerRelay);
+    const onCompletedResponse = !hasClientCacheRewrite && rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0
       ? rememberPassthroughResponseChecked : undefined;
     const reportNativeTerminal = responseEffects.recordTerminalOutcomes
       ? createNativeTerminalReporter({
@@ -243,16 +281,16 @@ async function deliverPassthroughSseStream(args: {
       })
       : undefined;
 
-    if (forceCodexWsEagerRelay || eagerPath?.useEagerRelay || win32EagerRewrite) {
+    if (forceCodexWsEagerRelay || eagerPath?.useEagerRelay || win32EagerRewrite || phaseBarrierRequiresEagerRelay) {
       return deliverEagerPassthroughSse({
         deps, upstreamResponse, passthroughSseBody, headers, clientBlockRewrite, requiredStreamInspector,
         reportNativeTerminal, onCompletedResponse, githubCopilotRepairEnabled, inlineEagerRewrite,
-        synthesizedCopyMask, forwardedEvidenceRedaction,
+        synthesizedCopyMask, forwardedEvidenceRedaction, overloadSource,
       });
     }
     return deliverTeePassthroughSse({
       deps, upstreamResponse, passthroughSseBody, headers, clientBlockRewrite, requiredStreamInspector,
-      reportNativeTerminal, onCompletedResponse, githubCopilotRepairEnabled, synthesizedCopyMask, forwardedEvidenceRedaction,
+      reportNativeTerminal, onCompletedResponse, githubCopilotRepairEnabled, synthesizedCopyMask, forwardedEvidenceRedaction, overloadSource,
     });
   }
   return undefined;
@@ -266,10 +304,11 @@ type PassthroughSseRelayArgs = {
   onCompletedResponse: ((response: { id?: unknown; output?: unknown; status?: unknown; model?: unknown }) => void) | undefined;
   githubCopilotRepairEnabled: boolean; synthesizedCopyMask: (text: string) => string;
   forwardedEvidenceRedaction: ReturnType<typeof buildPassthroughSseRewriteChain>["forwardedEvidenceRedaction"];
+  overloadSource: ReturnType<typeof resolvePassthroughCodexOverloadSource>;
 };
 
 function deliverEagerPassthroughSse(args: PassthroughSseRelayArgs & { inlineEagerRewrite: boolean }): Response {
-  const { deps, upstreamResponse, passthroughSseBody, headers, clientBlockRewrite, requiredStreamInspector, reportNativeTerminal, onCompletedResponse, githubCopilotRepairEnabled, inlineEagerRewrite, synthesizedCopyMask, forwardedEvidenceRedaction } = args;
+  const { deps, upstreamResponse, passthroughSseBody, headers, clientBlockRewrite, requiredStreamInspector, reportNativeTerminal, onCompletedResponse, githubCopilotRepairEnabled, inlineEagerRewrite, synthesizedCopyMask, forwardedEvidenceRedaction, overloadSource } = args;
   const { logCtx, options } = deps.requestContext;
   const { translatorBudget } = deps.requestState;
   const { responseEffects, nativeExchange } = deps;
@@ -278,19 +317,22 @@ function deliverEagerPassthroughSse(args: PassthroughSseRelayArgs & { inlineEage
   linkAbortSignal(upstream, turnAc.signal);
   registerTurn(turnAc, options.turnAdmissionLease);
   const inspector = (requiredStreamInspector?.inspectorFactory ?? createSseInspector)({
+    allowResponseDone: deps.codexPermissions?.synthesizeTerminalFailure === false,
     onTerminal: reportNativeTerminal, logCtx, onCompletedResponse,
     onParsedPayload: noteInspectedPayload, onFirstOutput: options.onFirstOutput, pinCompletedResponseIdToFirstSeen: githubCopilotRepairEnabled,
   });
+  const clientInspector = deps.debugHelper.createDownstreamSseInspector();
   const eagerBody = relaySseEagerBounded(passthroughSseBody, turnAc, {
     inspectChunk: chunk => inspector.feed(chunk),
     finishInspection: () => inspector.finish(),
-    disposeInspection: () => inspector.dispose(),
+    disposeInspection: deps.debugHelper.wrapInboundCleanup({ before: () => inspector.dispose(), after: () => nativeExchange.nestedExecInspection?.dispose() }),
+    ...(clientInspector ? { onClientChunk: (chunk: Uint8Array) => clientInspector.feed(chunk) } : {}),
     sawTerminal: () => inspector.terminalSeen(),
     ...(clientBlockRewrite ? { rewriteBlocks: clientBlockRewrite } : {}),
-    onSynthetic: (kind, reason) => {
+    onSynthetic: (kind, reason, httpStatusOverride) => {
       if (!reportNativeTerminal) return;
       if (kind === "incomplete") { logCtx.terminalSource = "synthetic"; reportNativeTerminal("incomplete"); }
-      else if (reason === "upstream_error") { logCtx.terminalSource = "synthetic"; reportNativeTerminal("failed", logCtx.terminalHttpStatus ?? 502); }
+      else if (reason === "upstream_error") { logCtx.terminalSource = "synthetic"; reportNativeTerminal("failed", httpStatusOverride ?? logCtx.terminalHttpStatus ?? 502); }
       else {
         logCtx.transportPhase = "mid_stream"; logCtx.terminalSource = "synthetic";
         if (logCtx.activeAttempt) logCtx.activeAttempt.streamAborted = true;
@@ -298,8 +340,9 @@ function deliverEagerPassthroughSse(args: PassthroughSseRelayArgs & { inlineEage
       }
     },
     onClientCancel: () => { responseEffects.responseCompletionCancelled = true; options.onNativePassthroughCancel?.(); },
-    onDone: () => unregisterTurn(turnAc),
+    onDone: deps.debugHelper.wrapDownstreamCleanup(clientInspector, () => { nativeExchange.nestedExecInspection?.dispose(); unregisterTurn(turnAc); }),
   }, {
+    synthesizeTerminalFailure: deps.codexPermissions?.synthesizeTerminalFailure,
     clientGoneSignal: options.abortSignal, terminalBoundary: codexSafetyBufferingOptions, maskCredential: synthesizedCopyMask,
     redactForwardedEvidence: forwardedEvidenceRedaction,
     onSyntheticTail: (payload, verdict) => noteRelaySyntheticTail(logCtx, payload, verdict),
@@ -307,11 +350,13 @@ function deliverEagerPassthroughSse(args: PassthroughSseRelayArgs & { inlineEage
     ...(logCtx.upstreamError === undefined ? {} : { upstreamError: logCtx.upstreamError }),
   });
   if (!headers.has("content-type")) headers.set("content-type", "text/event-stream");
-  return markEagerRelaySseResponse(markNativePassthroughSseResponse(new Response(eagerBody, { status: upstreamResponse.status, headers })));
+  const result = markEagerRelaySseResponse(markNativePassthroughSseResponse(new Response(eagerBody, { status: upstreamResponse.status, headers })));
+  if (overloadSource) markCodexOverloadSource(result, overloadSource);
+  return result;
 }
 
 function deliverTeePassthroughSse(args: PassthroughSseRelayArgs): Response {
-  const { deps, upstreamResponse, passthroughSseBody, headers, clientBlockRewrite, requiredStreamInspector, reportNativeTerminal, onCompletedResponse, githubCopilotRepairEnabled, synthesizedCopyMask, forwardedEvidenceRedaction } = args;
+  const { deps, upstreamResponse, passthroughSseBody, headers, clientBlockRewrite, requiredStreamInspector, reportNativeTerminal, onCompletedResponse, githubCopilotRepairEnabled, synthesizedCopyMask, forwardedEvidenceRedaction, overloadSource } = args;
   const { logCtx, options } = deps.requestContext;
   const { translatorBudget } = deps.requestState;
   const { responseEffects, nativeExchange } = deps;
@@ -323,34 +368,43 @@ function deliverTeePassthroughSse(args: PassthroughSseRelayArgs): Response {
   linkAbortSignal(upstream, turnAc.signal);
   registerTurn(turnAc, options.turnAdmissionLease);
   const inspectionConsumerOptions = {
-    ...(requiredStreamInspector ? { inspectorFactory: requiredStreamInspector.inspectorFactory } : {}),
+    inspectorFactory: (handlers: Parameters<typeof createSseInspector>[0]) =>
+      (requiredStreamInspector?.inspectorFactory ?? createSseInspector)({ ...handlers, allowResponseDone: deps.codexPermissions?.synthesizeTerminalFailure === false }),
     clientGoneSignal, drainBounds: { ms: 15_000, bytes: 32 * 1024 * 1024 },
     upstream, pinCompletedResponseIdToFirstSeen: githubCopilotRepairEnabled, onParsedPayload: noteInspectedPayload,
   };
+  const onInspectionDone = deps.debugHelper.wrapInboundCleanup({ after: () => { nativeExchange.nestedExecInspection?.dispose(); unregisterTurn(turnAc); } });
   if (reportNativeTerminal) {
     consumeForInspection(
-      inspectBody, reportNativeTerminal, turnAc.signal, () => unregisterTurn(turnAc), logCtx,
+      inspectBody, reportNativeTerminal, turnAc.signal, onInspectionDone, logCtx,
       () => { responseEffects.responseCompletionCancelled = true; options.onNativePassthroughCancel?.(); },
       onCompletedResponse, options.onFirstOutput, inspectionConsumerOptions,
     );
   } else {
-    consumeForResponseLogMetadata(inspectBody, logCtx, turnAc.signal, () => unregisterTurn(turnAc), onCompletedResponse, options.onFirstOutput, inspectionConsumerOptions);
+    consumeForResponseLogMetadata(inspectBody, logCtx, turnAc.signal, onInspectionDone, onCompletedResponse, options.onFirstOutput, inspectionConsumerOptions);
   }
   if (!headers.has("content-type")) headers.set("content-type", "text/event-stream");
   const rewrittenBody = clientBlockRewrite !== undefined
     ? relaySseWithBlockRewrite(nativeBody, clientBlockRewrite, translatorBudget)
     : nativeBody;
-  const clientBody = relaySseWithFailedTail(
-    rewrittenBody,
-    upstream,
-    reason => { responseEffects.responseCompletionCancelled = true; clientGone.abort(reason); },
-    {
-      upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential: synthesizedCopyMask,
-      redactForwardedEvidence: forwardedEvidenceRedaction,
-      onSyntheticTail: (payload, verdict) => noteRelaySyntheticTail(logCtx, payload, verdict)
-    },
-  );
-  return markNativePassthroughSseResponse(new Response(clientBody, { status: upstreamResponse.status, headers }));
+  const clientBody = deps.debugHelper.observeDownstreamSse(deps.codexPermissions?.synthesizeTerminalFailure === false
+    ? relayUnmodifiedCodexSse(rewrittenBody, upstream, createSseInspector({ allowResponseDone: true }), reason => {
+      responseEffects.responseCompletionCancelled = true;
+      clientGone.abort(reason);
+    })
+    : relaySseWithFailedTail(
+      rewrittenBody,
+      upstream,
+      reason => { responseEffects.responseCompletionCancelled = true; clientGone.abort(reason); },
+      {
+        upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential: synthesizedCopyMask,
+        redactForwardedEvidence: forwardedEvidenceRedaction,
+        onSyntheticTail: (payload, verdict) => noteRelaySyntheticTail(logCtx, payload, verdict),
+      },
+    ));
+  const result = markNativePassthroughSseResponse(new Response(clientBody, { status: upstreamResponse.status, headers }));
+  if (overloadSource) markCodexOverloadSource(result, overloadSource);
+  return result;
 }
 
 export async function deliverPassthroughResponse(
@@ -365,8 +419,15 @@ export async function deliverPassthroughResponse(
 ): Promise<Response> {
   const { request, ...nativeExchange } = exchange;
   const { logCtx, config, options, req } = requestContext;
-  const { parsed, route, clientRequestedStream, translatorBudget } = requestState;
+  const { parsed, route, clientRequestedStream, translatorBudget, inboundWire } = requestState;
   const { upstream, codexSafetyBufferingOptions, providerExecutedCallTypes } = nativeExchange;
+  const kimiDelivery = createKimiDeliveryHandlers({
+    provider: route.provider, modelId: route.modelId, plaintextDecision: parsed._plaintextV2Decision,
+    schemas: nativeExchange.functionRepairSchemas,
+    aliases: () => [responseEffects.routedNamespaceToolAliases, nativeExchange.authorizedBareNamespaceToolAliases],
+    budget: translatorBudget, logCtx,
+  });
+  const reasoningSummary = createPassthroughReasoningSummary(parsed._rawBody, route.provider, route.modelId, inboundWire, translatorBudget);
   const arrivalMainDispatch = liveMainQuotaDispatch(admissionState.authCtx, route.provider, nativeExchange.upstreamResponse);
   const estimateUsage = estimatesMissingUsage(route.provider, options);
   let usageInputEstimate: number | undefined;
@@ -379,7 +440,27 @@ export async function deliverPassthroughResponse(
     const verdict = await guardBufferedComboRequiredTool(candidate, parsed._rawBody, route.provider.adapter);
     return verdict.ok ? undefined : verdict;
   };
-  const canonicalBufferedJson = clientRequestedStream !== true && isCanonicalOpenAiForwardProvider(route.provider);
+  syncPassthroughUpstreamHttpStatus(logCtx, upstreamResponse.status, !isReplayRefusalResponse(upstreamResponse)
+    && !codexLocalFailure(upstreamResponse) && !isCodexWsPreludeProjection(upstreamResponse) && !isCodexWsUpstreamResponse(upstreamResponse));
+  const codexPermissions = resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire });
+  const privateDelivery = createCodexPassthroughPrivateDelivery({
+    enabled: codexPermissions !== undefined, outboundHeaders: request?.headers, callerHeaders: req.headers,
+    authCtx: admissionState.authCtx, substituteMainCredential: requestState.substituteMainCredential,
+    configuredHeaders: route.provider.headers, translatorBudget,
+    privateErrorBodyReadDeadline: codexPermissions?.privateErrorBodyReadDeadline,
+    privateSseReadDeadline: codexPermissions?.privateSseReadDeadline,
+    stallTimeoutMs: resolveStallTimeoutMs(config.stallTimeoutSec, { localUpstream: nativeExchange.localUpstream }),
+    upstream, clientSignal: options.abortSignal ?? req.signal, logCtx,
+    onNativePassthroughTerminal: options.onNativePassthroughTerminal,
+    onAbortCleanup: () => { releaseCodexAuthContextProbeLease(admissionState.authCtx); nativeExchange.nestedExecInspection?.dispose(); nativeExchange.nestedExecRepairCoordinator?.dispose(); },
+    markNonReplayable: markResponseNonReplayable,
+  });
+  const canonicalBufferedJson = clientRequestedStream !== true && isCanonicalOpenAiForwardProvider(route.provider)
+    && codexPermissions?.normalizeRequestParameters !== false;
+  const debugHelper = createPassthroughResponsesDebugHelper({
+    inboundObserver: nativeExchange.inboundDebugObserver, requestUrl: request?.url,
+    model: route.modelId, threadIdTag: request?.threadIdTag, httpStatus: upstreamResponse.status,
+  });
   const originalContentType = upstreamResponse.headers.get("content-type");
   if (isUsageDebugEnabled() && originalContentType) logCtx.usageDebugContentType = originalContentType;
   const maybeClassifyPlaintextV2Sse = async (): Promise<Response> => {
@@ -397,7 +478,10 @@ export async function deliverPassthroughResponse(
   upstreamResponse = await maybeClassifyPlaintextV2Sse();
 
   const passthroughHeaderOptions = { ...codexSafetyBufferingOptions, knownModels: [...routeKnownModels(logCtx), ...providerKnownModels(route.provider)], provider: logCtx.provider };
-  const headers = sanitizePassthroughHeaders(upstreamResponse.headers, passthroughHeaderOptions);
+  const sanitizedHeaders = sanitizePassthroughHeaders(upstreamResponse.headers, passthroughHeaderOptions);
+  const protectedHeaders = privateDelivery.protectHeadersResult(sanitizedHeaders, () => upstreamResponse.body);
+  if (!protectedHeaders.ok) return protectedHeaders.failed;
+  const headers = protectedHeaders.headers;
   if (!upstreamResponse.ok) noteUpstreamRequestId(logCtx, headers);
   const holdReplayVeto = (response: Response, bodyVeto = false): Response => {
     if (bodyVeto || hasExplicitClientReplayVeto(upstreamResponse)) { requireClientReplayVeto(response); applyTerminalRefusalClientHeaders(response.headers); }
@@ -411,25 +495,39 @@ export async function deliverPassthroughResponse(
   const passthroughCt = headers.get("content-type");
   const isEventStream = hasResponseMediaType(headers, "text/event-stream")
     || (responseEffects.plaintextV2AgentMessageToolNames.size === 0 && upstreamResponse.ok && !!upstreamResponse.body && !passthroughCt && (parsed.stream || canonicalBufferedJson));
+  exchange.isEventStream = Boolean(isEventStream);
+  const inferResponsesMessagePhases = codexPermissions?.backfillResponseFields !== false && routeUsesResponsesMessagePhaseInference(route.provider, route.modelId);
   const terminalRecorder = await recordPassthroughArrivalQuotaAndOutcome({
     requestContext, admissionState, requestState, nativeExchange, upstreamResponse, isEventStream, arrivalMainDispatch,
   });
-  const earlyExit = await deliverPassthroughNonReplayableOrRedirect({ upstreamResponse, requestContext, requestState, upstream, passthroughHeaderOptions });
+  const earlyExit = await deliverPassthroughNonReplayableOrRedirect({
+    upstreamResponse, requestContext, requestState, upstream, headers, passthroughCt, codexPermissions, privateDelivery,
+  });
   if (earlyExit) return earlyExit;
 
   if (!upstreamResponse.ok) {
+    if (codexPermissions?.redactUpstreamErrors === false && !(upstreamResponse.status === 413 && codexPermissions.synthesizeTerminalFailure)) {
+      return await privateDelivery.buildProtectedResponse(upstreamResponse, headers, () => relayWithAbort(upstreamResponse.body, upstream));
+    }
     const grokOAuth = isXaiGrokOAuth(route.providerName, route.provider);
+    const comboPrivate = privateDelivery.comboArgs(passthroughCt, headers);
     if (options.comboAttempt) {
       const comboCause: Pick<typeof logCtx, "causeHint"> = {};
-      const failure = await consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, grokOAuth);
+      const failureResult = await privateDelivery.runProtected(() =>
+        consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, grokOAuth, comboPrivate?.protect, comboPrivate?.headers, comboPrivate?.deadlines));
+      if (!failureResult.ok) return failureResult.failed;
+      const failure = failureResult.value;
       if (comboCause.causeHint) logCtx.causeHint = comboCause.causeHint;
       options.onConsumedComboFailure?.(failure);
       return failure.response;
     }
-    const errorText = await readDisplaySafeErrorText(upstreamResponse, upstream.signal, "");
+    const errorTextResult = await privateDelivery.runProtected(() =>
+      privateDelivery.readErrorText(upstreamResponse, () => readDisplaySafeErrorText(upstreamResponse, upstream.signal, "")));
+    if (!errorTextResult.ok) return errorTextResult.failed;
+    const errorText = errorTextResult.value;
     const refusal = projectResponsesUpstreamRefusal(upstreamResponse, errorText, grokOAuth ? logCtx : undefined);
     if (refusal) return refusal;
-    if (upstreamResponse.status === 413) {
+    if (upstreamResponse.status === 413 && codexPermissions?.synthesizeTerminalFailure !== false) {
       if (options.clientModelLabel) projectLocalModelRefusalLog(logCtx, options.clientModelLabel);
       return clientRequestedStream ? streamingContextOverflowResponse(clientFacingModelText(options.clientModelLabel), translatorBudget) : jsonContextOverflowResponse();
     }
@@ -441,6 +539,7 @@ export async function deliverPassthroughResponse(
     stampMetaMusePlanRefusal(logCtx, upstreamResponse.status, errorText);
     return carryPolicyCandidateRefusal(upstreamResponse, carryProxyError(upstreamResponse, formatPassthroughUpstreamError(upstreamResponse.status, errorText, {
       statusText: upstreamResponse.statusText, headers, replayRefusal: isReplayRefusalResponse(upstreamResponse),
+      renderQuotaAsClientError: rendersArkQuotaAsClientError(route.providerName),
     })));
   }
 
@@ -448,15 +547,18 @@ export async function deliverPassthroughResponse(
   const deps: PassthroughDeliveryDeps = {
     requestContext, admissionState, requestState, transportState, sidecarState, responseEffects,
     nativeExchange: { ...nativeExchange, request: { headers: request.headers } },
+    codexPermissions, privateDelivery, debugHelper, kimiDelivery, reasoningSummary, inferResponsesMessagePhases,
   };
   if (options.nativeControl && isNativeControlResponse(upstreamResponse) && upstreamResponse.body) {
-    return deliverNativeControlStream(deps, upstreamResponse, headers);
+    return await deliverNativeControlStream(deps, upstreamResponse, headers);
   }
   const grokUpstreamEchoEnabled = isXaiResponsesDestination(route.provider)
       && responsesRequestMayReplayToolOutput(parsed._rawBody);
   const sseResponse = await deliverPassthroughSseStream({
     deps, request, isEventStream, canonicalBufferedJson, grokUpstreamEchoEnabled, estimateUsage, inputEstimate,
-    upstreamResponse, headers, passthroughHeaderOptions, terminalRecorder, holdReplayVeto, requiredToolFailure, dispatchSidecarSend,
+    upstreamResponse, headers, passthroughHeaderOptions, terminalRecorder, holdReplayVeto, requiredToolFailure,
+    setInboundDebugUsesRawTerminalRepairTap: value => { exchange.inboundDebugUsesRawTerminalRepairTap = value; },
+    dispatchSidecarSend,
   });
   if (sseResponse) return sseResponse;
   if (hasResponseMediaType(headers, "application/json")) {
@@ -466,6 +568,10 @@ export async function deliverPassthroughResponse(
     discardResponseBody(upstreamResponse);
     return holdReplayVeto(formatErrorResponse(502, "upstream_error", "plaintext V2 agent-message response used an unsupported content type"));
   }
+  const unclassifiedFailure = privateDelivery.failUnclassifiedBody(() => upstreamResponse.body);
+  if (unclassifiedFailure) return unclassifiedFailure;
+  nativeExchange.nestedExecInspection?.dispose();
+  nativeExchange.nestedExecRepairCoordinator?.dispose();
   responseEffects.commitReasoningReplayServingRoute(request.headers);
   const body = relayWithAbort(upstreamResponse.body, upstream);
   const turnAc = new AbortController();

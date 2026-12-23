@@ -38,6 +38,7 @@ import {
 import { knownModelIdsForProvider } from "../../router";
 import { effectiveModelAliases, MODEL_ALIAS_PATTERN, templateAliasPlan } from "../../providers/default-aliases";
 import { aliasTemplateError } from "../../providers/alias-template";
+import { isReservedNativeOpenAiAlias } from "../../providers/openai-model-identity";
 
 
 
@@ -204,7 +205,7 @@ if (modelAliasMatch && req.method === "PUT") {
       const heldBy = Object.entries(next).find(([other, alias]) => other !== id && alias.toLowerCase() === lower)?.[0]
         ?? known.find(native => native.toLowerCase() === lower)
         ?? Object.entries(config.combos ?? {}).find(([, combo]) => comboPublicModelId("", combo).toLowerCase() === lower)?.[0];
-      if (heldBy || /^(?:gpt-|o1-|o3-|o4-|codex-)/i.test(value)) conflicts.push({ alias: value, heldBy: heldBy ?? "native OpenAI family" });
+      if (heldBy || isReservedNativeOpenAiAlias(value)) conflicts.push({ alias: value, heldBy: heldBy ?? "native OpenAI family" });
       else next[id] = value;
     }
     if (conflicts.length) return jsonResponse({ error: "model alias collision", conflicts }, 409, req, config);

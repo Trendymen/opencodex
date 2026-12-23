@@ -2,6 +2,7 @@ import { currentServingCommand } from "../config/serving-runtimes";
 import { admitUpdateRestartChild } from "./update-restart-child";
 import { clientStartupRefusalMessage, inspectClientRotationRecoveryGate } from "../client/state";
 import { loadConfig } from "../config";
+import { resolveForkModelApiTopology } from "../fork/model-api-listener-config";
 import { SpendLedgerOwnerError } from "../lib/spend-ledger-owner";
 import { HomeLeaseError } from "../runtime/home-lease";
 import { saveSelectedPort } from "./start-config-write";
@@ -27,7 +28,7 @@ async function prepareListener(config: ReturnType<typeof loadConfig>, preferred:
       `Port ${preferred} is reserved for unauthenticatedLoopbackListener; choose a different proxy port.`,
     );
   }
-  await (await import("./auxiliary-listener-preflight")).assertAuxiliaryListenerPortsAvailable(config);
+  await (await import("./auxiliary-listener-preflight")).assertAuxiliaryListenerPortsAvailable(config, preferred);
   if (hardPin && preferred > 0) {
     const { reclaimListenPort } = await import("../server/port-reclaim");
     await reclaimListenPort(preferred, config.hostname ?? "127.0.0.1", {
@@ -83,7 +84,7 @@ export async function startListener(initialPort: number, requestedPort: number |
         console.error(`❌ ${err.message}`);
         throw new StartCommandExit(1);
       }
-      if (err instanceof AuxiliaryListenerBindError || !isAddrInUse(err) || attempt >= 2) throw err;
+      if (config.forkModelApiListener?.enabled || err instanceof AuxiliaryListenerBindError || !isAddrInUse(err) || attempt >= 2) throw err;
       if (requestedPort !== undefined) {
         console.log(`⚠️  Port ${port} was taken while starting; waiting to retry the same port...`);
         const hostname = config.hostname ?? "127.0.0.1";
@@ -106,13 +107,15 @@ export async function selectPort(requestedPort: number | undefined, options: { s
   checkHolder: (preferred: number, selected: number, hardPin: boolean, hostname?: string) => Promise<void>) {
   const config = loadConfig();
   const preferred = requestedPort ?? config.port ?? 10100;
-  const hardPin = requestedPort !== undefined && requestedPort > 0;
+  const topology = resolveForkModelApiTopology(config, preferred);
+  const hardPin = (requestedPort !== undefined && requestedPort > 0) || (preferred > 0 && topology.mode !== "disabled");
   const reservedLoopbackPort = await prepareListener(config, preferred, hardPin);
   try {
     const selected = await findAvailablePort(preferred, config.hostname ?? "127.0.0.1", {
       ...retryPolicy(hardPin), preferRetryIntervalMs: 50,
       ...(reservedLoopbackPort !== undefined ? { reservedPort: reservedLoopbackPort } : {}),
     });
+    resolveForkModelApiTopology(config, selected);
     if (selected !== preferred) await checkHolder(preferred, selected, hardPin, config.hostname);
     if (shouldPersistSelectedPort(config.port, selected, preferred, options)) {
       saveSelectedPort(selected, config.port);
