@@ -4,7 +4,7 @@ import { card, cardHint, cardTitle, quietButton } from "../components/v2-logs/cl
 import type { DebugSettings } from "./debug-shared";
 import { isDebugFlagEnabled } from "./debug-shared";
 
-const FLAGS = ["debug", "usage", "injection", "claude"] as const;
+const FLAGS = ["debug", "providerText", "usage", "injection", "claude"] as const;
 
 export function DebugSettingsPanel({
   debug,
@@ -14,7 +14,7 @@ export function DebugSettingsPanel({
 }: {
   debug: DebugSettings;
   debugBusy: boolean;
-  onSetFlag: (flag: "debug" | "usage" | "injection" | "claude", enabled: boolean) => void;
+  onSetFlag: (flag: "debug" | "providerText" | "usage" | "injection" | "claude", enabled: boolean) => void;
   onReset: () => void;
 }) {
   const { t } = useI18n();
