@@ -1031,10 +1031,7 @@ export async function preparePassthroughExchange(
             headers: request.headers,
             body: request.body,
           }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-            providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-              account: accountRoute,
-              codexWsCooldown,
-              codexPassthroughPermissions: currentCodexPermissions(),
+            providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute, codexWsCooldown, codexPassthroughPermissions: currentCodexPermissions(),
               httpOnly: canonicalBufferedJson, codexWsCaller, captureCodexWsRecovery: capturePhysicalSendRecovery, onRecoveryPhysicalDispatch: recordPhysicalSend(),
               nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                 && responseEffects.plaintextV2AgentMessageToolNames.size === 0
@@ -1117,10 +1114,7 @@ export async function preparePassthroughExchange(
         recovery => fetchWithHeaderTimeout(request.url, applyUpstreamRecoveryInit({
           method: request.method, headers: request.headers, body: request.body,
         }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-          providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-            account: accountRoute,
-            codexWsCooldown,
-            codexPassthroughPermissions: currentCodexPermissions(),
+          providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute, codexWsCooldown, codexPassthroughPermissions: currentCodexPermissions(),
             httpOnly: canonicalBufferedJson, codexWsCaller, captureCodexWsRecovery: capturePhysicalSendRecovery, onRecoveryPhysicalDispatch: recordPhysicalSend(() => commit(request, adapter)),
             nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
               && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? options.nativeControl : undefined,
@@ -1225,10 +1219,7 @@ export async function preparePassthroughExchange(
               headers: request.headers,
               body: request.body,
             }, innerRecovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-              providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                account: accountRoute,
-                codexWsCooldown,
-                codexPassthroughPermissions: currentCodexPermissions(),
+              providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute, codexWsCooldown, codexPassthroughPermissions: currentCodexPermissions(),
                 httpOnly: canonicalBufferedJson, codexWsCaller, captureCodexWsRecovery: capturePhysicalSendRecovery, onRecoveryPhysicalDispatch: recordPhysicalSend(),
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                   && responseEffects.plaintextV2AgentMessageToolNames.size === 0
@@ -1627,10 +1618,7 @@ export async function preparePassthroughExchange(
               headers: request.headers,
               body: request.body,
             }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-              providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                account: accountRoute,
-                codexWsCooldown,
-                codexPassthroughPermissions: currentCodexPermissions(),
+              providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute, codexWsCooldown, codexPassthroughPermissions: currentCodexPermissions(),
                 httpOnly: canonicalBufferedJson, codexWsCaller, captureCodexWsRecovery: capturePhysicalSendRecovery, onRecoveryPhysicalDispatch: recordPhysicalSend(),
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                   && responseEffects.plaintextV2AgentMessageToolNames.size === 0
