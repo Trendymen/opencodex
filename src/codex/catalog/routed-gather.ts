@@ -772,6 +772,9 @@ async function gatherRoutedModelsUncached(
         ...projectThoughtLevels({ efforts: replaced.reasoningEfforts ?? [], current: replaced.defaultReasoningEffort },
           cm.reasoningEfforts, cm.defaultReasoningEffort),
       } : {}),
+      ...(base.pricingStatus === undefined && replaced.pricingStatus !== undefined
+        ? { pricingStatus: replaced.pricingStatus }
+        : {}),
     } : base;
     const customProviderHints = effectiveProvider
       && (replaced?.webSearchToolType === undefined

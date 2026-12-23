@@ -65,8 +65,23 @@ export function winswListenPort(deps: { readXml?: () => string } = {}): number |
  */
 /** Bytes are written as they are: a restored snapshot must not be re-encoded through `encoding`. */
 export function writeServiceDefinitionFile(path: string, content: string | Buffer, encoding: "utf8" | "utf16le"): void {
-  if (typeof content === "string") writeFileSync(path, content, { encoding, mode: 0o600 });
-  else writeFileSync(path, content, { mode: 0o600 });
+  if (process.platform === "win32") {
+    const expectedBytes = typeof content === "string" ? Buffer.from(content, encoding) : content;
+    let unchanged = false;
+    try {
+      const stat = lstatSync(path);
+      unchanged = stat.isFile() && !stat.isSymbolicLink()
+        && stat.size === expectedBytes.length
+        && readFileSync(path).equals(expectedBytes);
+    } catch {
+      unchanged = false;
+    }
+    if (!unchanged) writeFileSync(path, expectedBytes, { mode: 0o600 });
+  } else if (typeof content === "string") {
+    writeFileSync(path, content, { encoding, mode: 0o600 });
+  } else {
+    writeFileSync(path, content, { mode: 0o600 });
+  }
   try { chmodSync(path, 0o600); } catch { /* superseded by the Windows ACL below */ }
   if (process.platform === "win32") {
     const text = typeof content === "string" ? content : content.toString(encoding);

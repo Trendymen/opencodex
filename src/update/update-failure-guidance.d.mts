@@ -8,6 +8,7 @@ export function npmUpdateFailureGuidance(failure: {
   phase?: string;
   rolledBack?: boolean;
   code?: string;
+  recoveryUnsafe?: boolean;
   pkgName: string;
   version?: string;
   tag?: string;
