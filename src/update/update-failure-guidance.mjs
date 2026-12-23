@@ -49,14 +49,25 @@ export function manualUpdateFailureGuidance({ bin, args, owner, platform = proce
 const UNTOUCHED_PHASES = new Set(["stage", "verify", "authorize", "swap-backup"]);
 
 /**
- * @param {{ phase?: string; rolledBack?: boolean; code?: string; pkgName: string; version?: string; tag?: string; platform?: NodeJS.Platform }} failure
+ * @param {{ phase?: string; rolledBack?: boolean; code?: string; recoveryUnsafe?: boolean; pkgName: string; version?: string; tag?: string; platform?: NodeJS.Platform }} failure
  * @returns {{ previousVersionKept: boolean; lines: string[] }}
  */
-export function npmUpdateFailureGuidance({ phase, rolledBack, code, pkgName, version, tag, platform = process.platform }) {
+export function npmUpdateFailureGuidance({ phase, rolledBack, code, recoveryUnsafe, pkgName, version, tag, platform = process.platform }) {
   const manual = manualUpdateFailureGuidance({
     bin: "npm", args: ["install", "-g", "--allow-scripts=bun", pkgName + "@" + (version || tag || "latest")], platform,
   });
   const kept = UNTOUCHED_PHASES.has(phase ?? "") || rolledBack === true;
+  if (recoveryUnsafe === true) {
+    return {
+      previousVersionKept: kept,
+      lines: [
+        kept ? "The previous version is still installed, but transaction recovery is unsafe."
+          : "The package transaction is in an uncertain recovery state.",
+        "Next: inspect any .ocx-transaction.json and .ocx-recovery.json next to the package and resolve the recovery state before retrying or reinstalling.",
+        ...manual,
+      ],
+    };
+  }
   if (!kept) {
     return {
       previousVersionKept: false,

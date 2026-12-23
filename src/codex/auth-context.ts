@@ -32,6 +32,7 @@ import {
   pickAlternateCodexAccount, previewCodexHardLockSelection, resolveCodexAccountForThreadDetailed,
   type CodexAffinityDecision, type CodexThreadResolution, type TransientProbeGrant,
 } from "./routing";
+import { codexQuotaPrecheckSnapshot, type CodexAccountSelectionOptions } from "./routing/selection";
 // The half-open TRANSIENT-HOLD lease (#4701). Not the quota-cooldown probe lease imported from
 // ./routing above -- different module, different domain, and a request never holds both.
 import { releaseTransientProbe } from "../routing/probe-lease";
@@ -556,7 +557,7 @@ function observeSelectedMainCredential(
 
 export { MAIN_HARD_LOCK_MIN_POOL_RETRY_MS, mainHardLockRetryAt } from "./main-hard-lock-retry";
 
-export interface ResolveCodexAuthContextOptions {
+export interface ResolveCodexAuthContextOptions extends Pick<CodexAccountSelectionOptions, "skipOrdinaryCachedQuotaPrecheck"> {
   /** Initial automatic Pool selection produced no account. Contains fixed enums only. */
   onInitialPoolEmpty?: (reasons: readonly CodexPoolCandidateExclusion[]) => void;
   /** Run Pool selection only to establish a policy refusal for fallback-only Search. */
@@ -776,7 +777,7 @@ async function resolveCodexAuthContextUnannotated(
   // down. Unrelated caller-owned credentials and explicit Direct keep their own policy.
   // The identity match and scoped health read are memory-only; never probe the auth file.
   const callerOwnedMainPoolCooldown = () => mode === "pool" && callerMatchesObservedMain(headers)
-    ? getCodexQuotaHealthSnapshot(MAIN_CODEX_ACCOUNT_ID, quotaScope)
+    ? codexQuotaPrecheckSnapshot(config, MAIN_CODEX_ACCOUNT_ID, quotaScope, options)
     : null;
   const assertCallerOwnedMainPoolNotCooled = () => {
     const cooldown = callerOwnedMainPoolCooldown();
@@ -787,7 +788,7 @@ async function resolveCodexAuthContextUnannotated(
     }
   };
   const mainPinState = () => requestOwnedMainPinState(
-    headers, config, policy, requestScopedMainCredential, fixedAccountId, quotaScope,
+    headers, config, policy, requestScopedMainCredential, fixedAccountId, quotaScope, options,
   );
   const requestOwnedMainPinCandidate = mainPinState().candidate;
   // During an owned startup, equality cannot be established until recovery and the
@@ -1045,6 +1046,7 @@ async function resolveCodexAuthContextUnannotated(
       quotaEvidenceAccountIds: new Set<string>(),
       // A fixed selector (exact account, Reserve) is outside the pool-only policy (#7410).
       explicitAccountSelector: fixedAccountId !== undefined,
+      skipOrdinaryCachedQuotaPrecheck: options.skipOrdinaryCachedQuotaPrecheck,
       // Temporary switch drain keeps the candidate until the atomic claim rejects
       // it. Retained recovery makes main wholly ineligible so pool routing continues.
       nativeMainSelectionOnly,
@@ -1328,14 +1330,11 @@ async function resolveCodexAuthContextUnannotated(
   }
   // Snapshot (not just the deadline) so a refused request can report WHY it is cooled:
   // a literal Retry-After reads very differently to a user than a reset-derived guess.
-  const cooldown = getCodexQuotaHealthSnapshot(accountId, quotaScope);
+  const cooldown = codexQuotaPrecheckSnapshot(config, accountId, quotaScope, options, transientProbe !== undefined);
   const cooldownUntil = cooldown?.cooldownUntil;
-  // A transient-hold trial and a quota cooldown cannot both describe this account:
-  // `isTransientOnlyAffinityBlock` refuses to recognise a transient hold on an account carrying
-  // quota health, so the cooldown branch below is unreachable while a trial is held. That is
-  // also why no request pays two recovery permits for one send. The release is defensive --
-  // should that invariant ever move, the trial is handed back rather than stranded behind a
-  // refusal that belongs to the other domain.
+  // A granted transient trial keeps its existing recovery lease when ordinary quota checks
+  // are skipped. Without that grant, mixed health retains the old cooldown refusal.
+  // Release the trial if a quota refusal still applies, so one send never holds two permits.
   if (cooldownUntil && transientProbe) releaseTransientProbeGrant();
   // A cooled-down account never sends traffic, so upstream recovery can never be
   // observed and the cooldown outlives the real limit. Admit one probe per
@@ -1464,11 +1463,11 @@ async function resolveCodexAuthContextUnannotated(
   }
 }
 
-export function assertCodexAuthContextNotCooled(ctx: CodexAuthContext | undefined): void {
+export function assertCodexAuthContextNotCooled(ctx: CodexAuthContext | undefined, selectionOptions?: CodexAccountSelectionOptions): void {
   if (ctx?.kind !== "pool" && ctx?.kind !== "main-pool") return;
   if (ctx.kind === "pool") assertPoolAccountCredits(ctx.accountId, poolContextCreditHoldResetAt(ctx), poolContextCreditRecoveryNeeded(ctx), ctx.quotaScope);
   // A context holding the probe lease was deliberately admitted through the cooldown.
-  if (ctx.probeLeaseId) return;
+  if (ctx.probeLeaseId || selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true) return;
   const cooldown = getCodexQuotaHealthSnapshot(ctx.accountId, ctx.quotaScope);
   if (cooldown?.cooldownUntil) {
     throw new CodexAccountCooldownError(ctx.accountId, cooldown.cooldownUntil, cooldown.cooldownSource, cooldown.quotaScope);
