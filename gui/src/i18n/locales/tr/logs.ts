@@ -1,6 +1,12 @@
 import type { logs as source } from "../en/logs";
 
 export const logs: Record<keyof typeof source, string> = {
+  "logs.detail.attempt.recovery.agentTaskRecovery": "Şifreli ajan görevi kurtarma",
+  "debug.providerText": "Yanıt/akıl yürütme metni (kalıcı)",
+  "logs.col.upstreamHttpStatus": "Üst hizmet HTTP durumu",
+  "logs.col.localReason": "Yerel neden",
+  "logs.detail.localFailure": "Yerel yanıt iletimi başarısız",
+  "logs.detail.localFailureDesc": "OCX yanıtı güvenle iletemedi. Üst hizmetin HTTP durumu ayrı gösterilir.",
   "logs.modelTooltip.quotaPacing": "Kota ayarı: istenen {requested}; gönderilen {sent}; neden: {reason}",
   // logs
   "logs.title": "İstek Günlükleri",

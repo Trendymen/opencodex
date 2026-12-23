@@ -229,11 +229,14 @@ export default function ModelSettingsDialog({ row, apiBase, onRefresh, onFeedbac
       patch.inputModalities = modalities.length > 0 ? [...modalities] : null;
     }
     const ladderKey = reasoning ? sortedKey(ladder) : "";
-    if (reasoning !== base.reasoning || ladderKey !== sortedKey(base.ladder)) {
+    const ladderChanged = reasoning !== base.reasoning || ladderKey !== sortedKey(base.ladder);
+    if (ladderChanged) {
       patch.reasoningEfforts = reasoning ? [...ladder] : null;
     }
     const nextDefault = reasoning && ladder.includes(defaultEffort) ? defaultEffort : "";
-    if (nextDefault !== base.defaultEffort) patch.defaultReasoningEffort = nextDefault || null;
+    if ((ladderChanged || defaultEffort !== base.defaultEffort) && nextDefault !== base.defaultEffort) {
+      patch.defaultReasoningEffort = nextDefault || null;
+    }
     // Only what the operator actually touched is submitted. Writing an untouched field would
     // convert a fact the row merely inherits into a stored override, which is the failure this
     // whole surface exists to avoid.

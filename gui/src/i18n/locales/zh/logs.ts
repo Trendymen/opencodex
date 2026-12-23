@@ -1,6 +1,12 @@
 import type { logs as source } from "../en/logs";
 
 export const logs: Record<keyof typeof source, string> = {
+  "logs.detail.attempt.recovery.agentTaskRecovery": "加密子任务恢复",
+  "debug.providerText": "响应／推理文本（持久化）",
+  "logs.col.upstreamHttpStatus": "上游 HTTP 状态",
+  "logs.col.localReason": "本地原因",
+  "logs.detail.localFailure": "本地响应交付失败",
+  "logs.detail.localFailureDesc": "OCX 无法安全交付响应。原始上游 HTTP 状态单独显示。",
   "logs.modelTooltip.quotaPacing": "额度调速：请求 {requested}；实际发送 {sent}；原因：{reason}",
   // logs
   "logs.title": "请求日志",

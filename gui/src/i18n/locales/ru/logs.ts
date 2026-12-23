@@ -1,6 +1,12 @@
 import type { logs as source } from "../en/logs";
 
 export const logs: Record<keyof typeof source, string> = {
+  "logs.detail.attempt.recovery.agentTaskRecovery": "Восстановление зашифрованной задачи агента",
+  "debug.providerText": "Текст ответа/рассуждений (сохраняется)",
+  "logs.col.upstreamHttpStatus": "HTTP-статус провайдера",
+  "logs.col.localReason": "Локальная причина",
+  "logs.detail.localFailure": "Локальная ошибка доставки ответа",
+  "logs.detail.localFailureDesc": "OCX не удалось безопасно доставить ответ. HTTP-статус провайдера показан отдельно.",
   "logs.modelTooltip.quotaPacing": "Скорость по квоте: запрошено {requested}; отправлено {sent}; причина: {reason}",
   // logs
   "logs.title": "Журнал запросов",
