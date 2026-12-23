@@ -1,4 +1,5 @@
 import { markProxyError, rememberProxyErrorMessage } from "../../lib/client-error-body";
+import { markCodexPassthroughResponse, markCodexPassthroughAttemptResponse } from "../../fork/codex-passthrough-turn";
 import { supportsNativeResponsesCompactionTrigger } from "../../providers/openai-tiers";
 import type { OcxConfig } from "../../types";
 import type { RequestLogContext } from "../request-log";
@@ -31,7 +32,7 @@ import { markResponseNonReplayable } from "../../lib/upstream-retry";
 import { localAcpPreflightResponse } from "./vibe-acp-preflight";
 import { codexAppServerInputRefusal } from "./codex-app-server-refusal";
 import { commandCodeDecisionRouteRefusal } from "./command-code-decision-refusal";
-import { runTurnAdapterSseResponses } from "./core-lifetime";
+import { carryWrappedResponseMarkers } from "./core-lifetime";
 import { wrapSessionInspectorResponse } from "../../session-inspector/request-log-hook";
 import { COMPACT_CONTEXT_UNAVAILABLE_MESSAGE } from "./core-replay";
 import { compactReplayInputSnapshot, routedCompactLacksReadableHistory } from "./compact-readable-guard";
@@ -53,24 +54,29 @@ export async function handleResponsesInner(
   };
   let retention: ReturnType<typeof prepareCompactionRetention>;
   let releasePendingSend = () => {};
+  let finish = (response: Response): Response => response;
   try {
     const requestState = await prepareResponsesRequest(requestContext, admissionState, requestDispatchers);
-    if (requestState instanceof Response) return requestState;
+    if (requestState instanceof Response) return admissionState.codexPassthroughPermissions
+      ? markCodexPassthroughResponse(requestState, admissionState.codexPassthroughPermissions) : requestState;
     // #8997: refuse a Command Code decision model before transport preparation (OAuth credential
     // resolution or refresh), sidecar auth or sidecar work. Nothing is sent, so the candidate is not
     // reported as a compaction-recovery source route either.
-    const decisionRefusal = commandCodeDecisionRouteRefusal(requestState.route.provider, requestState.parsed.modelId, logCtx);
+    const decisionRefusal = commandCodeDecisionRouteRefusal(requestState.route.provider, requestState.route.modelId, logCtx);
     if (decisionRefusal) return decisionRefusal;
+    finish = response => markCodexPassthroughAttemptResponse(response, options.codexPassthroughTurn, {
+      providerName: requestState.route.providerName, provider: requestState.route.provider, inboundWire: options.inboundWire ?? "responses",
+    });
     const routedCompactReplayGuard = options.compactionRecoveryKind === "compaction-v1"
       && requestState.parsed._compactionRequest === true;
     const compactReplayInputBefore = routedCompactReplayGuard ? compactReplayInputSnapshot(requestState.parsed) : undefined;
     const transportState = await prepareResponsesTransport(requestContext, admissionState, requestState);
-    if (transportState instanceof Response) return markProxyError(transportState);
+    if (transportState instanceof Response) return finish(markProxyError(transportState));
     if (routedCompactReplayGuard && routedCompactLacksReadableHistory({
       parsed: requestState.parsed, provider: transportState.initialAdapterProvider,
       adapterName: transportState.adapter.name, beforeInput: compactReplayInputBefore,
     })) {
-      return jsonProviderContextOverflowResponse(COMPACT_CONTEXT_UNAVAILABLE_MESSAGE);
+      return finish(jsonProviderContextOverflowResponse(COMPACT_CONTEXT_UNAVAILABLE_MESSAGE));
     }
     const compactionProtection = prepareCompactionProtection({
       req, config, logCtx, options, parsed: requestState.parsed, provider: transportState.initialAdapterProvider,
@@ -84,13 +90,13 @@ export async function handleResponsesInner(
       inboundTransport: options.inboundTransport, unattendedHttpTurn: options.agyAcpUnattendedHttpTurn, logCtx,
       policyRoute: requestState.route.routeKind === "policy" || options.policyFallbackCandidate !== undefined,
     });
-    if (agyAcpRefusal) return agyAcpRefusal;
+    if (agyAcpRefusal) return finish(agyAcpRefusal);
     if (transportState.runTurnAdapter.name === "codex-app-server") {
       const inputRefusal = codexAppServerInputRefusal(requestState.parsed, requestState.route.provider, logCtx);
-      if (inputRefusal) return inputRefusal;
+      if (inputRefusal) return finish(inputRefusal);
     }
     const hostedAdvisorRefusal = initialHostedAdvisorSpendRefusal(requestContext, requestState, transportState);
-    if (hostedAdvisorRefusal) return hostedAdvisorRefusal;
+    if (hostedAdvisorRefusal) return finish(hostedAdvisorRefusal);
     if (transportState.runTurnAdapter.name === "claude-cli") {
       const instructionImage = options.chatInstructionImage || options.responsesInstructionImage
         || responsesHasInstructionImage(requestState.parsed._rawBody)
@@ -106,7 +112,7 @@ export async function handleResponsesInner(
         rememberProxyErrorMessage(logCtx, message, { status: 400, type: "invalid_request_error", code: "unsupported_input_modality" });
         markProxyError(response);
         markResponseNonReplayable(response);
-        return response;
+        return finish(response);
       }
     }
     options.onCompactionRecoveryRoute?.(requestState.route);
@@ -191,15 +197,14 @@ export async function handleResponsesInner(
     };
     const response = await execute();
     if (response.ok) compactionProtection.accepted();
-    const delivered = retention ? retention.deliver(response) : response;
+    const delivered = finish(retention ? retention.deliver(response) : response);
     const wrapped = wrapSessionInspectorResponse(logCtx, delivered, "openai-responses");
     // Vibe owns same-turn recovery within its profile pool. Never hand a failed turn to a paid combo or policy target.
     if (!wrapped.ok && transportState.runTurnAdapter.name === "vibe-acp") markResponseNonReplayable(wrapped);
-    if (wrapped !== delivered && runTurnAdapterSseResponses.has(delivered)) runTurnAdapterSseResponses.add(wrapped);
-    return wrapped;
+    return wrapped !== delivered ? carryWrappedResponseMarkers(delivered, wrapped) : wrapped;
   } catch (error) {
     retention?.dispose();
-    if (error instanceof InvalidRetainedCompactionSummary) return formatErrorResponse(502, "invalid_compaction_summary", error.message);
+    if (error instanceof InvalidRetainedCompactionSummary) return finish(formatErrorResponse(502, "invalid_compaction_summary", error.message));
     throw error;
   } finally {
     releasePendingSend();

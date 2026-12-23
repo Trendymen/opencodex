@@ -99,14 +99,16 @@ export function readInputModalities(raw: unknown): { values?: DeclaredInputModal
   // answering 200 — the opposite of the contract this validator exists to state. An empty
   // array stays valid: that is how `ocx models edit --modalities -` clears the field.
   const rejected: string[] = [];
+  const values: string[] = [];
   for (const value of raw) {
     if (typeof value !== "string") return { error: "inputModalities must contain only strings" };
     if (!ALLOWED_INPUT_MODALITIES.has(value)) rejected.push(value);
+    else if (!values.includes(value)) values.push(value);
   }
   if (rejected.length > 0) {
     return { error: `unsupported input modality: ${rejected.join(", ")} (allowed: text, image, audio)` };
   }
-  return { values: raw as DeclaredInputModality[] };
+  return { values: values as DeclaredInputModality[] };
 }
 
 /**
@@ -133,9 +135,17 @@ export function readReasoningEfforts(raw: unknown, allowPersistent = false): { v
   return { values: [...canonicalizeListedReasoningLevels(values), ...(values.includes("persistent") ? ["persistent"] : [])] };
 }
 
-export function readDefaultReasoningEffort(raw: unknown, efforts: string[] | undefined): { value?: string; error?: string } {
+export function readDefaultReasoningEffort(
+  raw: unknown,
+  efforts: string[] | undefined,
+  allowNullClear = false,
+): { value?: string; error?: string } {
   if (raw === undefined) return {};
-  if (raw === null) return { value: undefined };
+  if (raw === null) {
+    return allowNullClear
+      ? { value: undefined }
+      : { error: "defaultReasoningEffort must be a level name such as none, minimal, low, medium, high, xhigh, max or ultra" };
+  }
   if (typeof raw !== "string" || !isListableReasoningLevel(raw)) {
     return { error: "defaultReasoningEffort must be a level name such as none, minimal, low, medium, high, xhigh, max or ultra" };
   }

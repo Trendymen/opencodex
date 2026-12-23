@@ -1,4 +1,5 @@
 import { createTranslatorBudget, isTranslatorBudgetExceededError, type TranslatorBudget } from "../lib/translator-budget";
+import type { AnnotationDirectiveCodeSpanFilter } from "../responses/annotation-directive";
 import { escapeMemoryCitationMentions, type CitationMarkerFilter, type MemoryCitationEscaper } from "../responses/citation-markers";
 import type { ProgressiveFreeformInputReader } from "../responses/progressive-freeform-input";
 import type {
@@ -126,6 +127,7 @@ export class SseState {
     memoryCitationEscaper: MemoryCitationEscaper;
     /** Bytes the escaper currently holds, charged to the translator budget. */
     heldBytes: number;
+    annotationFilter: AnnotationDirectiveCodeSpanFilter;
     phase?: OcxMessagePhase;
   } | null = null;
   currentToolCall: {

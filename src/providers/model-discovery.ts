@@ -27,6 +27,21 @@ const MODEL_DISCOVERY_MAX_FILTER_VALUES = 256;
 const MODEL_DISCOVERY_MAX_FILTER_STRING_LENGTH = 1_024;
 const TRAILING_SLASHES = /\/+$/;
 const TRAILING_MODELS = /\/models$/;
+const ZHIPU_BIGMODEL_CODEX_PROVIDER = "zhipu-bigmodel-codex";
+const ZHIPU_BIGMODEL_CODEX_BASE_URL = "https://open.bigmodel.cn/api/v1";
+const ZHIPU_BIGMODEL_CODEX_DISCOVERY: ProviderModelDiscoverySpec = {
+  envelopeKey: "models",
+  idField: "slug",
+};
+
+function isZhipuBigmodelCodexDiscoveryProvider(
+  providerName: string,
+  provider: Pick<OcxProviderConfig, "baseUrl" | "adapter">,
+): boolean {
+  return providerName === ZHIPU_BIGMODEL_CODEX_PROVIDER
+    && provider.adapter === "openai-responses"
+    && provider.baseUrl.replace(/\/+$/, "") === ZHIPU_BIGMODEL_CODEX_BASE_URL;
+}
 
 const CODEX_CATALOG_SPEC: ProviderModelDiscoverySpec = {
   query: { client_version: CODEX_ROSTER_DISCOVERY_CLIENT_VERSION },
@@ -176,7 +191,11 @@ export function resolveProviderModelDiscovery(
     && provider.authMode !== "oauth" && provider.authMode !== "forward"
     && ["openai-chat", "openai-responses", "anthropic"].includes(provider.adapter)
     && /^https?:\/\//i.test(provider.baseUrl.trim());
-  const spec = codexCatalog ? CODEX_CATALOG_SPEC : entry?.modelDiscovery;
+  const spec = codexCatalog
+    ? CODEX_CATALOG_SPEC
+    : isZhipuBigmodelCodexDiscoveryProvider(providerName, provider)
+      ? ZHIPU_BIGMODEL_CODEX_DISCOVERY
+      : entry?.modelDiscovery;
   return {
     ...(codexCatalog ? { profile: "codex-catalog" as const } : {}),
     ...(spec ? { spec } : {}),

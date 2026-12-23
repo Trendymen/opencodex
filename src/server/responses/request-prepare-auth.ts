@@ -46,8 +46,41 @@ import { leaveDirectLaneIfRerouted } from "./request-prepare-direct-lane";
 import type { ComboRouteAdmission } from "./request-prepare-routing";
 import { requireSendAdmission } from "./send-admission";
 import type { responseTurnMembership } from "./turn-membership";
+import type { CodexPassthroughPermissions } from "../../fork/codex-passthrough-contract";
+import { routedCodexPassthroughPermissions } from "../../fork/codex-passthrough-routing";
 
-export async function normalizeAndValidatePreparedRoute(args: {
+export async function applyPreparedRouteNormalization(args: {
+  parsed: OcxParsedRequest;
+  route: RouteResult;
+  config: OcxConfig;
+  req: Request;
+  logCtx: RequestLogContext;
+  options: HandleResponsesOptions;
+  inboundWire: NonNullable<HandleResponsesOptions["inboundWire"]>;
+  policyScope: PolicyRequestScope;
+}): Promise<Response | { deferredGuidanceReasoning?: { value: OcxParsedRequest["options"]["reasoning"] } }> {
+  const { parsed, route, config, req, logCtx, options, inboundWire, policyScope } = args;
+  const admittedPolicyRoute = { providerName: route.providerName, modelId: route.modelId };
+  let deferredGuidanceReasoning: { value: OcxParsedRequest["options"]["reasoning"] } | undefined;
+  leaveDirectLaneIfRerouted(options, route, parsed, logCtx);
+  await applyFinalRouteRequestNormalization({
+    parsed, route, config, req, logCtx, inboundWire, inboundTransport: options.inboundTransport,
+    claudeGoAffinity: options.claudeGoAffinity, droidDefaultEffort: options.droidDefaultEffort,
+    comboSpeedTiers: options.comboSpeedTiers, jevQuotaPacing: options.jevQuotaPacing,
+    deferMultiAgentGuidance: inboundWire === "responses" && options.codexPassthroughTurn !== undefined,
+    onDeferredGuidanceReasoning: value => { deferredGuidanceReasoning = { value }; },
+  });
+  try {
+    assertPolicyNormalizedRoute(policyScope, admittedPolicyRoute, route);
+  } catch (error) {
+    const policyRefusal = policyCandidateRefusalResponse(error);
+    if (policyRefusal) return policyRefusal;
+    throw error;
+  }
+  return { deferredGuidanceReasoning };
+}
+
+export function validatePreparedRoutePostCanonical(args: {
   parsed: OcxParsedRequest;
   route: RouteResult;
   config: OcxConfig;
@@ -60,17 +93,9 @@ export async function normalizeAndValidatePreparedRoute(args: {
   admissionScope: AdmissionModelScope | undefined;
   clientRequestedStream: boolean;
   translatorBudget: TranslatorBudget;
-}): Promise<Response | { scopedDestination: { providerName: string; modelId: string }; inputRefusal: () => Response | undefined }> {
+}): Response | { scopedDestination: { providerName: string; modelId: string }; inputRefusal: () => Response | undefined } {
   const { parsed, route, config, req, logCtx, options, inboundWire, inboundSelector, policyScope, admissionScope, clientRequestedStream, translatorBudget } = args;
-  const admittedPolicyRoute = { providerName: route.providerName, modelId: route.modelId };
-  leaveDirectLaneIfRerouted(options, route, parsed, logCtx);
-  await applyFinalRouteRequestNormalization({
-    parsed, route, config, req, logCtx, inboundWire, inboundTransport: options.inboundTransport,
-    claudeGoAffinity: options.claudeGoAffinity, droidDefaultEffort: options.droidDefaultEffort,
-    comboSpeedTiers: options.comboSpeedTiers, jevQuotaPacing: options.jevQuotaPacing,
-  });
   try {
-    assertPolicyNormalizedRoute(policyScope, admittedPolicyRoute, route);
     const copilotNegotiationPending = route.providerName === "github-copilot" && route.provider.authMode !== "forward";
     if (!copilotNegotiationPending) assertMandatoryToolChoice({ parsed, provider: route.provider, modelId: route.modelId, config, req, options, logCtx });
   } catch (error) {
@@ -113,7 +138,9 @@ export async function normalizeAndValidatePreparedRoute(args: {
     && isCodexReserveOptInMissing(options.codexAuthPolicy ?? config, route.modelId, options.admission)) {
     return markProxyError(formatErrorResponse(400, "invalid_request_error", CODEX_RESERVE_OPT_IN_REQUIRED_MESSAGE));
   }
-  const inputRefusal = () => preparedInputRefusal(parsed, route, config, options, inboundSelector, clientRequestedStream, translatorBudget, logCtx);
+  const inputRefusal = () => routedCodexPassthroughPermissions(options.codexPassthroughTurn, route, inboundWire)?.localErrorPolicies.inputAdmissionPrecheck === false
+    ? undefined
+    : preparedInputRefusal(parsed, route, config, options, inboundSelector, clientRequestedStream, translatorBudget, logCtx);
   const aliasLimit = inputRefusal();
   if (aliasLimit) return aliasLimit;
   return { scopedDestination, inputRefusal };
@@ -287,39 +314,54 @@ export function annotateParsedRequestConversationAndLog(
 export async function finalizeResolvedCodexAuth<TResponseStateOptions>(args: PreparedAuthCommon & {
   headers: Headers; callerAuthHeaders: Headers; substituteMainCredential: boolean; nativeBlue: boolean; aliasBlue: boolean;
   inboundWire: NonNullable<HandleResponsesOptions["inboundWire"]>;
+  officialApiComboAgentTask: boolean;
   turnMembership: ReturnType<typeof responseTurnMembership>;
   commitSkillsSnapshot?: () => void;
+  codexPermissions?: CodexPassthroughPermissions;
+  commitCanonicalEffects?: () => void;
   clientToolCatalogRestriction: ClientToolCatalogRestriction | undefined;
   replayPrincipal?: string;
-  toolBridgeMaps: ReturnType<typeof buildToolBridgeMaps>;
+  getParsed: () => OcxParsedRequest;
+  adoptParsedRequest: (next: OcxParsedRequest) => void;
+  getToolBridgeMaps: () => ReturnType<typeof buildToolBridgeMaps>;
+  setToolBridgeMaps: (value: ReturnType<typeof buildToolBridgeMaps>) => void;
   responseStateOptions: TResponseStateOptions;
   subagentQuotaFailureModel: string;
   subagentFallbackSelected: boolean;
+  parentThreadId: string | null;
+  threadSpawn: boolean;
   clientRequestedStream: boolean;
 }) {
   const { req, parsed, route, options, inboundWire, turnMembership, inboundSelector, admissionScope } = args;
-  let selectedForwardHeaders = withClaudeNativeSession(args.headers, route.provider, options.claudeNativeSessionId);
-  const callerAuthHeaders = withClaudeNativeSession(args.callerAuthHeaders, route.provider, options.claudeNativeSessionId);
+  let selectedForwardHeaders = withClaudeNativeSession(args.headers, route.provider, options.claudeNativeSessionId, args.codexPermissions, options.codexSessionIdSynthesized);
+  const callerAuthHeaders = withClaudeNativeSession(args.callerAuthHeaders, route.provider, options.claudeNativeSessionId, args.codexPermissions, options.codexSessionIdSynthesized);
   const poolAffinityKey = codexPoolAffinityKey(completeClaudeBridgePoolIdentity(req.headers, options)) ?? null;
   const finalized = await finalizeCodexAuthAndSendAdmission({ ...args, selectedForwardHeaders, poolAffinityKey });
   if (finalized instanceof Response) return finalized;
   let subagentFallbackAccountId = finalized.subagentFallbackAccountId;
-  args.commitSkillsSnapshot?.();
+  if (args.codexPermissions) args.commitCanonicalEffects?.(); else args.commitSkillsSnapshot?.();
   return {
     inboundWire,
+    officialApiComboAgentTask: args.officialApiComboAgentTask,
     ...(turnMembership ? { turnMembership } : {}),
     ...(turnMembership && inboundWire === "responses" && parsed.stream && !parsed._compactionRequest ? { completedToolBlocks: true as const } : {}),
     clientDeclaredEmptyToolCatalog: options.clientDeclaredEmptyToolCatalog === true,
     clientToolCatalogRestriction: args.clientToolCatalogRestriction, inboundSelector, admissionScope,
     advisorAdmissionPolicy: options.advisorAdmissionPolicy, advisorCallerPrincipal: args.replayPrincipal,
-    translatorBudget: options.translatorBudget, parsed, toolBridgeMaps: args.toolBridgeMaps, responseStateOptions: args.responseStateOptions,
-    rememberKiroDeliveredFinalAnswer: (adapterName: string, response: unknown): void => { if (adapterName === "kiro") rememberDeliveredFinalAnswer(parsed, response); },
+    translatorBudget: options.translatorBudget,
+    get parsed(): OcxParsedRequest { return args.getParsed(); },
+    adoptParsedRequest: args.adoptParsedRequest,
+    get toolBridgeMaps() { return args.getToolBridgeMaps(); },
+    set toolBridgeMaps(value: ReturnType<typeof buildToolBridgeMaps>) { args.setToolBridgeMaps(value); },
+    responseStateOptions: args.responseStateOptions,
+    rememberKiroDeliveredFinalAnswer: (adapterName: string, response: unknown): void => { if (adapterName === "kiro") rememberDeliveredFinalAnswer(args.getParsed(), response); },
     route,
     get selectedForwardHeaders(): typeof selectedForwardHeaders { return selectedForwardHeaders; },
     set selectedForwardHeaders(value: typeof selectedForwardHeaders) { selectedForwardHeaders = value; },
     get subagentFallbackAccountId(): typeof subagentFallbackAccountId { return subagentFallbackAccountId; },
     set subagentFallbackAccountId(value: typeof subagentFallbackAccountId) { subagentFallbackAccountId = value; },
     subagentQuotaFailureModel: args.subagentQuotaFailureModel, subagentFallbackSelected: args.subagentFallbackSelected,
+    parentThreadId: args.parentThreadId, threadSpawn: args.threadSpawn,
     poolAffinityKey, clientRequestedStream: args.clientRequestedStream,
     substituteMainCredential: args.substituteMainCredential, callerAuthHeaders,
     rememberCollapsedComboLane: finalized.rememberCollapsedComboLane,

@@ -24,6 +24,7 @@ import { createHostedImageDisplayRewrite, isLocalCodexImageClient } from "../res
 import { createImageGenCallRestoreRewrite, restoreImageGenCalls } from "../responses-image-gen-repair";
 import { createResponsesItemIdPayloadRewrite, hasResponsesItemIdRepair } from "../responses-item-id-repair";
 import { createResponsesModelPayloadRewrite } from "../responses-model-rewrite";
+import { createNestedExecCallRepairBlockRewrite, createNestedExecClientOutcomeBlockRewrite } from "../responses-nested-exec-call-repair";
 import { createResponsesPhaseInferenceBlockRewrite, providerInfersMessagePhase } from "../responses-phase-inference";
 import { createSelfNamedToolCallNamespaceScrubRewrite, scrubSelfNamedToolCallNamespace } from "../responses-self-named-namespace-scrub";
 import { createResponsesSnapshotBlockRewrite, hasResponsesSnapshotRepair } from "../responses-snapshot-repair";
@@ -42,6 +43,9 @@ import type { PassthroughDeliveryDeps, PassthroughDeliveryExchange } from "./pas
 import { createResponsesFieldBackfillBlockRewrite } from "./responses-field-backfill";
 import { createForwardedEvidenceRedaction, createOutboundCredentialMask, createSynthesizedCopyMask, createTerminalErrorRedactionBlockRewrite } from "./terminal-error-redaction";
 import { createSentValueGuard } from "../../lib/outbound-credential-registry";
+import { buildPassthroughClientCacheBlockRewrite } from "../../fork/codex-passthrough-response";
+import { usesVolcengineAgentPlanResponses } from "../../fork/glm-kimi-compat";
+import { createResponsesMessagePhaseBlockRewrite } from "../../fork/responses-message-phase";
 
 export function buildPassthroughWebSearchBridgeOptions(args: {
   request: PassthroughDeliveryExchange["request"];
@@ -49,9 +53,10 @@ export function buildPassthroughWebSearchBridgeOptions(args: {
   plan: PassthroughWebSearchBridgePlan;
   auth: Parameters<typeof createPassthroughWebSearchBridgeExecutor>[1]["auth"];
   terminalRepairPolicy: PassthroughDeliveryDeps["requestState"]["route"]["staticPolicy"]["model"]["responsesTerminalRepair"];
+  useTerminalRepair: boolean;
   dispatchSidecarSend?: AuxiliaryModelSend;
 }) {
-  const { deps, request, plan, auth, terminalRepairPolicy, dispatchSidecarSend } = args;
+  const { deps, request, plan, auth, terminalRepairPolicy, useTerminalRepair, dispatchSidecarSend } = args;
   const { config, logCtx, options } = deps.requestContext;
   const { parsed, route, translatorBudget } = deps.requestState;
   const { nativeExchange, transportState, sidecarState } = deps;
@@ -81,10 +86,10 @@ export function buildPassthroughWebSearchBridgeOptions(args: {
       const guardedContinuation = continuationStallMs > 0
         ? guardResponseBodyInactivity(continuation, upstream.signal, continuationStallMs, { explicitBudget: true }).response
         : continuation;
-      if (!terminalRepairPolicy) return guardedContinuation;
+      if (!terminalRepairPolicy || !useTerminalRepair) return guardedContinuation;
       return new Response(
         relayResponsesSseWithTerminalRepair(
-          guardedContinuation.body!, upstream, terminalRepairPolicy, translatorBudget, options.responsesTerminalRepairScheduler, logCtx,
+          guardedContinuation.body!, upstream, terminalRepairPolicy, translatorBudget, options.responsesTerminalRepairScheduler, logCtx, deps.debugHelper.rawInboundSseTap(),
         ),
         guardedContinuation,
       );
@@ -103,6 +108,7 @@ export function buildPassthroughWebSearchBridgeOptions(args: {
     },
     onFinalize: () => releaseCodexAuthContextProbeLease(sidecarState.openAiSidecar?.authContext),
     signal: upstream.signal,
+    onRawPayload: useTerminalRepair ? undefined : (payload: unknown) => nativeExchange.inboundDebugObserver?.notePayload(payload),
   };
 }
 
@@ -121,32 +127,35 @@ function buildPassthroughPayloadRewrites(args: {
   const { imageGenCallAliases, selfNamedNamespaceScrubAuthorization, authorizedBareNamespaceToolAliases } = nativeExchange;
   const responseModelRewrite = parsed._responseModelId !== undefined && parsed._responseModelId !== parsed.modelId
     ? createResponsesModelPayloadRewrite(parsed._responseModelId) : undefined;
+  const { codexPermissions } = deps;
   return [
     (payload: string) => rewriteNonRetryableFailurePayload(payload, options.comboAttempt === true, synthesizedCopyMask,
       canonicalBufferedJson ? { status: upstreamResponse.status, onProjection: setTerminalReplayHttp } : undefined,
       nativeExchange.upstreamResponse, options.inboundWire === "anthropic"),
     rewriteResponsesIncompleteReasonJson,
-    createImageGenCallRestoreRewrite(imageGenCallAliases),
-    createSelfNamedToolCallNamespaceScrubRewrite(selfNamedNamespaceScrubAuthorization),
-    responseEffects.routedMuseToolNameAliases.size > 0 ? createMuseToolNameRestoreRewrite(responseEffects.routedMuseToolNameAliases) : undefined,
-    responseEffects.routedNamespaceToolAliases.size > 0 ? createRoutedNamespaceCallRestoreRewrite(responseEffects.routedNamespaceToolAliases) : undefined,
-    authorizedBareNamespaceToolAliases.size > 0 ? createRoutedNamespaceCallRestoreRewrite(authorizedBareNamespaceToolAliases) : undefined,
-    hasResponsesItemIdRepair(repairConfig) ? createResponsesItemIdPayloadRewrite(repairConfig!, translatorBudget) : undefined,
+    codexPermissions?.repairResponseToolCalls === false ? undefined : createImageGenCallRestoreRewrite(imageGenCallAliases),
+    codexPermissions?.repairResponseToolCalls === false ? undefined : createSelfNamedToolCallNamespaceScrubRewrite(selfNamedNamespaceScrubAuthorization),
+    codexPermissions?.repairResponseToolCalls !== false && responseEffects.routedMuseToolNameAliases.size > 0 ? createMuseToolNameRestoreRewrite(responseEffects.routedMuseToolNameAliases) : undefined,
+    codexPermissions?.repairResponseToolCalls !== false && responseEffects.routedNamespaceToolAliases.size > 0 ? createRoutedNamespaceCallRestoreRewrite(responseEffects.routedNamespaceToolAliases) : undefined,
+    codexPermissions?.repairResponseToolCalls !== false && authorizedBareNamespaceToolAliases.size > 0 ? createRoutedNamespaceCallRestoreRewrite(authorizedBareNamespaceToolAliases) : undefined,
+    codexPermissions?.backfillResponseFields !== false && hasResponsesItemIdRepair(repairConfig) ? createResponsesItemIdPayloadRewrite(repairConfig!, translatorBudget) : undefined,
     responseModelRewrite,
   ].filter((rewrite): rewrite is NonNullable<typeof rewrite> => rewrite !== undefined);
 }
 
 function createRequiredToolItemNormalizer(deps: PassthroughDeliveryDeps) {
-  const { responseEffects, nativeExchange } = deps;
+  const { responseEffects, nativeExchange, codexPermissions } = deps;
   const { imageGenCallAliases, selfNamedNamespaceScrubAuthorization, authorizedBareNamespaceToolAliases, declaredWireToolNames, declaredBareWireToolNames } = nativeExchange;
   return (item: unknown) => {
-    item = restoreImageGenCalls(item, imageGenCallAliases).value;
-    item = scrubSelfNamedToolCallNamespace(item, selfNamedNamespaceScrubAuthorization).value;
-    item = restoreMuseToolNames(item, responseEffects.routedMuseToolNameAliases).value;
-    item = restoreRoutedNamespaceCalls(item, responseEffects.routedNamespaceToolAliases).value;
-    item = restoreRoutedNamespaceCalls(item, authorizedBareNamespaceToolAliases).value;
-    if (responseEffects.plaintextV2AgentMessageToolNames.size > 0) {
-      item = restorePlaintextV2AgentMessageCalls(item, responseEffects.plaintextV2AgentMessageToolNames, responseEffects.plaintextV2AgentMessageAliasedToolNames).value;
+    if (codexPermissions?.repairResponseToolCalls !== false) {
+      item = restoreImageGenCalls(item, imageGenCallAliases).value;
+      item = scrubSelfNamedToolCallNamespace(item, selfNamedNamespaceScrubAuthorization).value;
+      item = restoreMuseToolNames(item, responseEffects.routedMuseToolNameAliases).value;
+      item = restoreRoutedNamespaceCalls(item, responseEffects.routedNamespaceToolAliases).value;
+      item = restoreRoutedNamespaceCalls(item, authorizedBareNamespaceToolAliases).value;
+      if (responseEffects.plaintextV2AgentMessageToolNames.size > 0) {
+        item = restorePlaintextV2AgentMessageCalls(item, responseEffects.plaintextV2AgentMessageToolNames, responseEffects.plaintextV2AgentMessageAliasedToolNames).value;
+      }
     }
     return normalizeDefaultNamespaceInItem(item, declaredWireToolNames, declaredBareWireToolNames).value;
   };
@@ -175,8 +184,10 @@ export function buildPassthroughSseRewriteChain(args: {
     providerExecutedCallTypes, declaredBareWireToolNames, recoverableBareCustomWireToolNames, rememberPassthroughResponse,
   } = nativeExchange;
 
+  const { codexPermissions, kimiDelivery, reasoningSummary, inferResponsesMessagePhases } = deps;
   const grokClientCompatibilityEnabled = logCtx.surface === "grok";
-  const snapshotRepairEnabled = hasResponsesSnapshotRepair(route.provider.responsesSnapshotRepair);
+  const snapshotRepairEnabled = codexPermissions?.backfillResponseFields !== false && route.provider.responsesSnapshotRepair !== false
+    && (hasResponsesSnapshotRepair(route.provider.responsesSnapshotRepair) || usesVolcengineAgentPlanResponses(route.provider));
   const repeatsSentValue = createSentValueGuard(nativeExchange.request.headers);
   noteRequestSentValueGuard(logCtx, repeatsSentValue);
   const synthesizedCopyMask = createSynthesizedCopyMask(nativeExchange.request.headers, repeatsSentValue);
@@ -186,29 +197,27 @@ export function buildPassthroughSseRewriteChain(args: {
     setTerminalReplayHttp: edits => { terminalReplayHttp = edits; },
   });
 
-  const plaintextInspector = !canonicalBufferedJson && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size > 0
-    ? createSseInspector({ onCompletedResponse: rememberPassthroughResponseChecked }) : undefined;
-  const plaintextEncoder = plaintextInspector ? new TextEncoder() : undefined;
-  const rememberPlaintextBlock = plaintextInspector
-    ? Object.assign((block: string): readonly string[] => {
-      plaintextInspector.feed(plaintextEncoder!.encode(`${block}\n\n`));
-      return [block];
-    }, { dispose: () => plaintextInspector.dispose() })
-    : undefined;
   const maskCredential = createOutboundCredentialMask(nativeExchange.request.headers);
   const forwardedEvidenceRedaction = createForwardedEvidenceRedaction(nativeExchange.request.headers, maskCredential);
   const requiredStreamGuard = options.comboAttempt && clientRequestedStream === true
     && (options.inboundWire === undefined || options.inboundWire === "responses")
     && route.provider.adapter === "openai-responses" && !isNonReplayableResponse(upstreamResponse)
     ? createComboRequiredToolStreamGuard(parsed._rawBody, providerExecutedCallTypes,
-      { replayUnsafe: args.hasWebSearchBridge }, createRequiredToolItemNormalizer(deps), args.request)
+      { replayUnsafe: args.hasWebSearchBridge }, createRequiredToolItemNormalizer(deps), args.request,
+      { allowResponseDone: codexPermissions?.synthesizeTerminalFailure === false })
     : undefined;
 
   const blockRewrites = [
     payloadRewrites.length > 0 ? payloadRewriteAsBlockRewrite(composeSsePayloadRewrites(...payloadRewrites)) : undefined,
-    routedCustomToolNames.size > 0 || routedCustomToolRepairNames.size > 0
+    kimiDelivery.splitBlockRewrite,
+    inferResponsesMessagePhases ? createResponsesMessagePhaseBlockRewrite(translatorBudget) : undefined,
+    reasoningSummary.blockRewrite,
+    codexPermissions?.repairResponseToolCalls !== false && nativeExchange.nestedExecRepairPlan && nativeExchange.nestedExecRepairCoordinator
+      ? createNestedExecCallRepairBlockRewrite(nativeExchange.nestedExecRepairPlan, nativeExchange.nestedExecRepairCoordinator, translatorBudget) : undefined,
+    codexPermissions?.repairResponseToolCalls !== false && (routedCustomToolNames.size > 0 || routedCustomToolRepairNames.size > 0)
       ? createRoutedCustomToolRestoreBlockRewrite(routedCustomToolNames, translatorBudget, routedCustomToolRepairNames, declaredWireToolNames) : undefined,
-    routedToolSearchNames.size > 0 ? createRoutedToolSearchRestoreBlockRewrite(routedToolSearchNames, translatorBudget) : undefined,
+    codexPermissions?.repairResponseToolCalls !== false && routedToolSearchNames.size > 0
+      ? createRoutedToolSearchRestoreBlockRewrite(routedToolSearchNames, translatorBudget) : undefined,
     githubCopilotRepairEnabled ? createGithubCopilotResponsesBlockRewrite(translatorBudget) : undefined,
     grokClientCompatibilityEnabled ? createGrokResponsesControlFrameBlockRewrite() : undefined,
     grokClientCompatibilityEnabled ? createGrokResponsesTimestampBlockRewrite() : undefined,
@@ -219,13 +228,15 @@ export function buildPassthroughSseRewriteChain(args: {
       convertedRoutedCustomToolNames: routedCustomToolNames,
     }) : undefined,
     snapshotRepairEnabled ? createResponsesSnapshotBlockRewrite(nativeExchange.outboundRequestBody, translatorBudget) : undefined,
-    providerInfersMessagePhase(route.provider) ? createResponsesPhaseInferenceBlockRewrite(translatorBudget) : undefined,
-    responseEffects.plaintextV2AgentMessageToolNames.size > 0
+    providerInfersMessagePhase(route.provider) && !inferResponsesMessagePhases ? createResponsesPhaseInferenceBlockRewrite(translatorBudget) : undefined,
+    codexPermissions?.repairResponseToolCalls !== false && responseEffects.plaintextV2AgentMessageToolNames.size > 0
       ? payloadRewriteAsBlockRewrite(createPlaintextV2AgentMessageCallRestoreRewrite(
         responseEffects.plaintextV2AgentMessageToolNames, responseEffects.plaintextV2AgentMessageAliasedToolNames,
       )) : undefined,
-    createResponsesFieldBackfillBlockRewrite(),
-    functionRepairSchemas.size > 0 ? createResponsesFunctionToolRepairBlockRewrite(functionRepairSchemas, translatorBudget) : undefined,
+    codexPermissions?.backfillResponseFields === false ? undefined : createResponsesFieldBackfillBlockRewrite(),
+    codexPermissions?.repairResponseToolCalls !== false && functionRepairSchemas.size > 0
+      ? createResponsesFunctionToolRepairBlockRewrite(functionRepairSchemas, translatorBudget) : undefined,
+    kimiDelivery.guardBlockRewrite,
     nativeExchange.undeclaredToolGuardActive || declaredWireToolNames.size > 0
       ? createUndeclaredToolCallGuardBlockRewrite(
         declaredWireToolNames, declaredNamelessClientCallTypes, providerExecutedCallTypes, declaredBareWireToolNames, recoverableBareCustomWireToolNames,
@@ -236,22 +247,40 @@ export function buildPassthroughSseRewriteChain(args: {
             rememberProxyErrorMessage(logCtx, message, { status: 502, type: "upstream_error", code: UNDECLARED_TOOL_CALL_ERROR_CODE });
           },
         },
+        nativeExchange.nestedExecRepairCoordinator ? () => nativeExchange.nestedExecRepairCoordinator!.reject() : undefined,
       ) : undefined,
     grokUpstreamEchoEnabled ? args.buildGrokEchoRewrite(rememberPassthroughResponse ? response => {
       if (requiredStreamGuard) requiredStreamGuard.rememberCompleted(response, rememberPassthroughResponseChecked);
       else rememberPassthroughResponseChecked(response);
     } : undefined) : undefined,
     requiredStreamGuard?.blockRewrite,
-    createTerminalErrorRedactionBlockRewrite(nativeExchange.request.headers, maskCredential),
-    rememberPlaintextBlock,
-    (!canonicalBufferedJson || !options.comboAttempt) && isLocalCodexImageClient(req.headers, options.admission?.kind, options.inboundWire)
-      ? createHostedImageDisplayRewrite() : undefined,
-    args.estimateUsage && !canonicalBufferedJson
-      ? payloadRewriteAsBlockRewrite(createEstimatedUsagePayloadRewrite(args.inputEstimate, route.modelId)) : undefined,
+    codexPermissions?.redactUpstreamErrors === false ? undefined : createTerminalErrorRedactionBlockRewrite(nativeExchange.request.headers, maskCredential),
+    nativeExchange.nestedExecRepairCoordinator ? createNestedExecClientOutcomeBlockRewrite(nativeExchange.nestedExecRepairCoordinator) : undefined,
   ].filter((rewrite): rewrite is NonNullable<typeof rewrite> => rewrite !== undefined);
+
+  const clientCacheRewrite = buildPassthroughClientCacheBlockRewrite({
+    canonicalBufferedJson, grokUpstreamEchoEnabled, hasKimiHandlers: kimiDelivery.active,
+    hasPlaintextV2AgentMessageTools: responseEffects.plaintextV2AgentMessageToolNames.size > 0,
+    hasReasoningSummaryRewrite: reasoningSummary.blockRewrite !== undefined,
+    hasRememberPassthroughResponse: Boolean(rememberPassthroughResponse),
+    codexPermissions, hasWireBlockRewrites: blockRewrites.length > 0,
+  }, () => createSseInspector({
+    allowResponseDone: codexPermissions?.synthesizeTerminalFailure === false,
+    onTerminal: nativeExchange.notePlaintextClientTerminal,
+    onCompletedResponse: rememberPassthroughResponseChecked,
+  }));
+  if (clientCacheRewrite) blockRewrites.push(clientCacheRewrite);
+  if (codexPermissions?.normalizeHostedImages !== false && (!canonicalBufferedJson || !options.comboAttempt)
+    && isLocalCodexImageClient(req.headers, options.admission?.kind, options.inboundWire)) {
+    blockRewrites.push(createHostedImageDisplayRewrite());
+  }
+  if (args.estimateUsage && !canonicalBufferedJson) {
+    blockRewrites.push(payloadRewriteAsBlockRewrite(createEstimatedUsagePayloadRewrite(args.inputEstimate, route.modelId)));
+  }
 
   return {
     clientBlockRewrite: blockRewrites.length > 0 ? composeSseBlockRewrites(...blockRewrites) : undefined,
+    hasClientCacheRewrite: Boolean(clientCacheRewrite),
     requiredStreamInspector: requiredStreamGuard,
     getTerminalReplayHttp: () => terminalReplayHttp,
     synthesizedCopyMask,

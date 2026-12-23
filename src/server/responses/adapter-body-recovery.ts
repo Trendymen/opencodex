@@ -161,10 +161,10 @@ export async function recoverAdapterAutoPaused(
     return { kind: "none", response: upstreamResponse };
   }
   const recovered = await recoverAutoPausedAccount({
-    requestKey: transportState, reserve: sendBudgetState.reserveCredentialHop,
+    requestKey: transportState, response: upstreamResponse, signal: upstream.signal, reserve: sendBudgetState.reserveCredentialHop,
     remaining: transientSendCapFor(transientRetryPolicyFor(route.provider)?.attempts, sendBudgetState.targetSendsUsed),
     mapRefreshError: createAutoPauseRefreshErrorMapper(upstreamResponse, upstream, env.cleanupUpstreamAbort, transportState.copilotRefusalResponse, () => (options.abortSignal ?? req.signal).aborted, clientCancelledResponse),
-    refresh: () => transportState.recoverAutoPausedSelection(parsed), refetch: () => env.rebuildAndRefetch("oauth-account-429"),
+    refresh: () => transportState.recoverAutoPausedSelection(parsed), refetch: failure => env.rebuildAndRefetch("oauth-account-429", undefined, failure),
     setPermit: permit => { sendBudgetState.pendingHopPermit = permit; },
   });
   if (!recovered) return { kind: "break", response: upstreamResponse };

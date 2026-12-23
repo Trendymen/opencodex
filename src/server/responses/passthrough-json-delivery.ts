@@ -6,9 +6,11 @@ import { createSentValueGuard } from "../../lib/outbound-credential-registry";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { carryReplayRefusal, hasExplicitClientReplayVeto, projectReplayRefusal, replayRefusalBodyVerdict } from "../../lib/upstream-retry";
 import { restoreRoutedCustomCallsInJson } from "../../responses/custom-tool-compat";
+import { repairFunctionCallsInJson } from "../../responses/function-call-compat";
 import { rewriteResponsesIncompleteReasonJson } from "../../responses/incomplete-reason";
 import { restoreMuseToolNamesInJson } from "../../responses/muse-tool-name-alias";
 import { restoreRoutedNamespaceCallsInJson } from "../../responses/namespace-tool-compat";
+import { repairNestedExecCallsInJson } from "../../responses/nested-exec-call-repair";
 import { PLAINTEXT_V2_AGENT_MESSAGE_RESTORE_OVERFLOW_MESSAGE, restorePlaintextV2AgentMessageCallsInJsonResult } from "../../responses/plaintext-v2-agent-messages";
 import { restoreRoutedToolSearchCallsInJson } from "../../responses/tool-search-compat";
 import { stripGrokUpstreamEnvelopeEchoFromResponsesJson } from "../grok-upstream-envelope-echo";
@@ -20,13 +22,18 @@ import { hasResponsesItemIdRepair, repairResponsesJsonItemIds } from "../respons
 import { responsesJsonToSseStream } from "../responses-json-events";
 import { rewriteResponsesModelJson } from "../responses-model-rewrite";
 import { scrubSelfNamedToolCallNamespaceInJson } from "../responses-self-named-namespace-scrub";
+import { hasResponsesSnapshotRepair, repairResponsesSnapshotJson } from "../responses-snapshot-repair";
 import { normalizeDefaultNamespaceInJson, UNDECLARED_TOOL_CALL_ERROR_CODE, undeclaredToolCallMessage, undeclaredToolCallNameInResponse } from "../responses-undeclared-tool-guard";
 import { UPSTREAM_JSON_BODY_READ_OPTIONS } from "./core-lifetime";
 import { ESTIMATED_USAGE_HEADER, estimatedUsageJson } from "./estimated-usage";
 import type { NativeTerminalReplayHttpEdits } from "./native-terminal-replay";
 import { markProjectedNativeTerminalResponse, rewriteNonRetryableFailurePayload } from "./non-replayable-error";
 import type { PassthroughDeliveryDeps } from "./passthrough-quota-outcomes";
+import { backfillResponsesFieldsJson } from "./responses-field-backfill";
 import { createSynthesizedCopyMask } from "./terminal-error-redaction";
+import { codexRawJsonSse } from "../../fork/codex-passthrough-response";
+import { usesVolcengineAgentPlanResponses } from "../../fork/glm-kimi-compat";
+import { rewriteResponsesMessagePhasesInJsonString } from "../../fork/responses-message-phase";
 
 function projectJsonSourceVeto(
   deps: PassthroughDeliveryDeps,
@@ -71,25 +78,38 @@ function projectJsonSourceVeto(
 }
 
 function restorePassthroughJsonBody(deps: PassthroughDeliveryDeps, text: string): { clientJson: string; overflowed: boolean } {
-  const { parsed } = deps.requestState;
-  const { responseEffects, nativeExchange } = deps;
-  const restoredNamespace = restoreRoutedNamespaceCallsInJson(
+  const { parsed, route } = deps.requestState;
+  const { responseEffects, nativeExchange, codexPermissions, reasoningSummary, inferResponsesMessagePhases } = deps;
+  const nestedUpstreamJson = codexPermissions?.repairResponseToolCalls !== false && nativeExchange.nestedExecRepairPlan
+    ? repairNestedExecCallsInJson(text, nativeExchange.nestedExecRepairPlan) : text;
+  const restoredNamespace = codexPermissions?.repairResponseToolCalls === false ? nestedUpstreamJson : restoreRoutedNamespaceCallsInJson(
     scrubSelfNamedToolCallNamespaceInJson(
-      restoreMuseToolNamesInJson(restoreImageGenCallsInJson(text, nativeExchange.imageGenCallAliases), responseEffects.routedMuseToolNameAliases),
+      restoreMuseToolNamesInJson(restoreImageGenCallsInJson(nestedUpstreamJson, nativeExchange.imageGenCallAliases), responseEffects.routedMuseToolNameAliases),
       nativeExchange.selfNamedNamespaceScrubAuthorization,
     ),
     responseEffects.routedNamespaceToolAliases,
   );
-  const restored = restoreRoutedCustomCallsInJson(
-    restoreRoutedNamespaceCallsInJson(restoredNamespace, nativeExchange.authorizedBareNamespaceToolAliases),
+  const restoredAuthorizedBareNamespace = codexPermissions?.repairResponseToolCalls === false ? restoredNamespace
+    : restoreRoutedNamespaceCallsInJson(restoredNamespace, nativeExchange.authorizedBareNamespaceToolAliases);
+  const restored = codexPermissions?.repairResponseToolCalls === false ? restoredAuthorizedBareNamespace : restoreRoutedCustomCallsInJson(
+    restoredAuthorizedBareNamespace,
     nativeExchange.routedCustomToolNames, nativeExchange.routedCustomToolRepairNames, nativeExchange.declaredWireToolNames,
   );
-  const normalizedJson = nativeExchange.normalizeFunctionCompletionJson(restoreRoutedToolSearchCallsInJson(restored, nativeExchange.routedToolSearchNames));
-  const plaintextRestore = restorePlaintextV2AgentMessageCallsInJsonResult(
-    normalizedJson, responseEffects.plaintextV2AgentMessageToolNames, responseEffects.plaintextV2AgentMessageAliasedToolNames,
-  );
+  const restoredToolSearch = codexPermissions?.repairResponseToolCalls === false ? restored
+    : restoreRoutedToolSearchCallsInJson(restored, nativeExchange.routedToolSearchNames);
+  const phaseRepaired = rewriteResponsesMessagePhasesInJsonString(restoredToolSearch, inferResponsesMessagePhases);
+  const summaryProjected = reasoningSummary.rewriteJson(phaseRepaired);
+  const normalizedJson = nativeExchange.normalizeFunctionCompletionJson(summaryProjected);
+  const plaintextRestore = codexPermissions?.repairResponseToolCalls === false
+    ? { value: normalizedJson, overflowed: false }
+    : restorePlaintextV2AgentMessageCallsInJsonResult(normalizedJson, responseEffects.plaintextV2AgentMessageToolNames, responseEffects.plaintextV2AgentMessageAliasedToolNames);
+  const snapshotRepaired = codexPermissions?.backfillResponseFields !== false && route.provider.responsesSnapshotRepair !== false
+    && (hasResponsesSnapshotRepair(route.provider.responsesSnapshotRepair) || usesVolcengineAgentPlanResponses(route.provider))
+    ? repairResponsesSnapshotJson(plaintextRestore.value, nativeExchange.outboundRequestBody) : plaintextRestore.value;
+  const fields = codexPermissions?.backfillResponseFields ? backfillResponsesFieldsJson(snapshotRepaired) : snapshotRepaired;
+  const repaired = codexPermissions?.repairResponseToolCalls === false ? fields : repairFunctionCallsInJson(fields, nativeExchange.functionRepairSchemas);
   const modelRewritten = parsed._responseModelId !== undefined && parsed._responseModelId !== parsed.modelId
-    ? rewriteResponsesModelJson(plaintextRestore.value, parsed._responseModelId) : plaintextRestore.value;
+    ? rewriteResponsesModelJson(repaired, parsed._responseModelId) : repaired;
   return { clientJson: rewriteResponsesIncompleteReasonJson(modelRewritten), overflowed: plaintextRestore.overflowed };
 }
 
@@ -112,14 +132,14 @@ function reframeOrSerializePassthroughJson(args: {
         throw new TypeError("bounded Responses JSON is not an object");
       }
       let candidate = parsedCompleted as Record<string, unknown>;
-      if (hasResponsesItemIdRepair(route.provider.responsesItemIdRepair)) {
+      if (deps.codexPermissions?.backfillResponseFields !== false && hasResponsesItemIdRepair(route.provider.responsesItemIdRepair)) {
         candidate = repairResponsesJsonItemIds(candidate, route.provider.responsesItemIdRepair!, translatorBudget);
       }
       completed = candidate;
     } catch { /* fall through to plain relay */ }
     if (completed) {
       let stream: ReadableStream<Uint8Array>;
-      try { stream = responsesJsonToSseStream(completed); }
+      try { stream = codexRawJsonSse(completed, deps.codexPermissions) ?? responsesJsonToSseStream(completed); }
       catch (error) {
         if (error instanceof RangeError) {
           return holdSourceVeto(formatErrorResponse(502, "upstream_error", "upstream JSON response exceeded the synthesized SSE item limit"));
@@ -129,11 +149,12 @@ function reframeOrSerializePassthroughJson(args: {
       const sseHeaders = new Headers(headers);
       sseHeaders.set("content-type", "text/event-stream");
       sseHeaders.set("cache-control", "no-store");
-      return new Response(stream, { status: upstreamResponse.status, statusText: upstreamResponse.statusText, headers: sseHeaders });
+      return new Response(deps.debugHelper.observeDownstreamSse(stream), { status: upstreamResponse.status, statusText: upstreamResponse.statusText, headers: sseHeaders });
     }
   }
   let outboundJson = clientJson;
   if (options.inboundTransport === "websocket" && route.staticPolicy.model.responsesUpstreamStreaming === false
+    && deps.codexPermissions?.backfillResponseFields !== false
     && hasResponsesItemIdRepair(route.provider.responsesItemIdRepair)) {
     try {
       outboundJson = JSON.stringify(repairResponsesJsonItemIds(
@@ -141,6 +162,7 @@ function reframeOrSerializePassthroughJson(args: {
       ));
     } catch { /* keep clientJson */ }
   }
+  deps.debugHelper.noteDownstreamJsonText(outboundJson);
   return new Response(outboundJson, { status: upstreamResponse.status, statusText: upstreamResponse.statusText, headers });
 }
 
@@ -159,9 +181,12 @@ export async function deliverPassthroughJsonResponse(args: {
   const { route } = deps.requestState;
   const { responseEffects, nativeExchange } = deps;
   const bounded = await readBoundedResponseBody(upstreamResponse, UPSTREAM_JSON_BODY_READ_OPTIONS);
-  if (bounded.oversized) return carryReplayRefusal(upstreamResponse, formatErrorResponse(502, "upstream_error", "upstream JSON response exceeded the safe body limit"));
-  if (bounded.truncated) return carryReplayRefusal(upstreamResponse, formatErrorResponse(502, "upstream_error", "upstream JSON response stalled before completing"));
-  const text = bounded.text;
+  if (bounded.oversized) { deps.debugHelper.noteInboundJsonText(); return carryReplayRefusal(upstreamResponse, formatErrorResponse(502, "upstream_error", "upstream JSON response exceeded the safe body limit")); }
+  if (bounded.truncated) { deps.debugHelper.noteInboundJsonText(); return carryReplayRefusal(upstreamResponse, formatErrorResponse(502, "upstream_error", "upstream JSON response stalled before completing")); }
+  const protectedJson = deps.privateDelivery.protectJsonResult(bounded.text);
+  if (!protectedJson.ok) return protectedJson.failed;
+  const text = protectedJson.text;
+  deps.debugHelper.noteInboundJsonText(text);
   inspectResponseLogJson(logCtx, text);
   const { refusalCode, explicitVeto } = replayRefusalBodyVerdict(text);
   if (refusalCode) return carryReplayRefusal(upstreamResponse, projectReplayRefusal(refusalCode, explicitVeto || hasExplicitClientReplayVeto(upstreamResponse)));
@@ -180,6 +205,9 @@ export async function deliverPassthroughJsonResponse(args: {
       return holdSourceVeto(markProxyError(formatErrorResponse(502, "upstream_error", "upstream translation buffer exceeded the safe limit", { code: "translation_buffer_limit", classified: true })));
     }
   }
+  const kimiJson = deps.kimiDelivery.applyJson(clientJson);
+  if (!kimiJson.ok) return kimiJson.response;
+  clientJson = kimiJson.json;
   if (nativeExchange.undeclaredToolGuardActive) {
     let undeclared: string | undefined;
     try {
@@ -201,9 +229,10 @@ export async function deliverPassthroughJsonResponse(args: {
   if (requiredFailure) return holdSourceVeto(requiredFailure);
   responseEffects.commitReasoningReplayServingRoute(nativeExchange.request.headers);
   try {
-    nativeExchange.rememberPassthroughResponseChecked(JSON.parse(grokUpstreamEchoEnabled ? clientJson : text) as { id?: unknown; output?: unknown; status?: unknown; model?: unknown });
+    const clientVisible = JSON.parse(clientJson) as { id?: unknown; output?: unknown; status?: unknown; model?: unknown };
+    nativeExchange.rememberPassthroughResponseChecked(clientVisible);
   } catch { /* non-JSON despite content-type; recording is best-effort */ }
-  if (isLocalCodexImageClient(req.headers, options.admission?.kind, options.inboundWire)) {
+  if (deps.codexPermissions?.normalizeHostedImages !== false && isLocalCodexImageClient(req.headers, options.admission?.kind, options.inboundWire)) {
     const imageDisplay = createHostedImageDisplayRewrite();
     try { clientJson = imageDisplay.json(clientJson); }
     catch (error) {
@@ -219,5 +248,8 @@ export async function deliverPassthroughJsonResponse(args: {
       logCtx.clientResponseUsage = "estimated";
     }
   }
+  nativeExchange.nestedExecRepairCoordinator?.markClientCommitted();
+  nativeExchange.nestedExecInspection?.dispose();
+  nativeExchange.nestedExecRepairCoordinator?.dispose();
   return reframeOrSerializePassthroughJson({ deps, upstreamResponse, headers, clientJson, holdSourceVeto });
 }

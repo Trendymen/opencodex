@@ -8,20 +8,22 @@ import { isCanonicalOpenAiForwardProvider, isOpenAiOperatedResponsesDestination 
 import { hasPassiveAccountQuota, recordPassiveAccountQuota } from "../../providers/quota";
 import { isXaiResponsesDestination } from "../../providers/xai-transport";
 import { restoreRoutedCustomCalls } from "../../responses/custom-tool-compat";
-import { collectFunctionCallRepairSchemas, repairFunctionCallsInJson } from "../../responses/function-call-compat";
+import { collectFunctionCallRepairSchemas } from "../../responses/function-call-compat";
 import { restoreMuseToolNames } from "../../responses/muse-tool-name-alias";
 import { restoreRoutedNamespaceCalls } from "../../responses/namespace-tool-compat";
 import { restorePlaintextV2AgentMessageCalls } from "../../responses/plaintext-v2-agent-messages";
 import { isBodyNonPersistable, rememberResponseState } from "../../responses/state";
 import { recordSessionInspectorAdapterRequest } from "../../session-inspector/request-log-hook";
 import { CODE_MODE_EXEC_TOOL_NAME } from "../../types";
+import { isDebugEnabled } from "../../lib/debug-settings";
 import { createTerminalStatusTracker } from "../relay";
 import { codexSafetyBufferingFilterOptions } from "../relay-passthrough-headers";
 import { recordAdapterReasoning, recordAttemptCredentialSource, sealRequestAttemptIdentity } from "../request-log";
 import { failedTerminalUsage } from "../request-log-payload";
 import { imageGenToolCallAliases } from "../responses-image-gen-repair";
+import { createNestedExecPassthroughRepair } from "../responses-nested-exec-call-repair";
 import { collectSelfNamedNamespaceScrubAuthorization } from "../responses-self-named-namespace-scrub";
-import { hasResponsesSnapshotRepair, repairResponsesSnapshotJson } from "../responses-snapshot-repair";
+import { hasResponsesSnapshotRepair } from "../responses-snapshot-repair";
 import { collectDeclaredBareCustomWireToolNames, collectDeclaredBareWireToolNames, collectDeclaredNamelessClientCallTypes, collectDeclaredWireToolNames, collectProviderExecutedCallTypes, currentTurnWireToolCatalogBody, hasExplicitEmptyToolCatalog, hasExplicitWireToolCatalog, normalizeDefaultNamespaceInResponse, type ProviderExecutedCallType, undeclaredToolCallName, undeclaredToolCallNameInResponse } from "../responses-undeclared-tool-guard";
 import { createAutoPauseRefreshErrorMapper } from "./account-auto-pause-recovery";
 import { authorizedBareNamespaceToolAliases as authorizedBareNamespaceAliases } from "./bare-namespace-aliases";
@@ -37,12 +39,17 @@ import { outboundToolScope } from "./outbound-request-body";
 import { passthroughBuildErrorResponse } from "./passthrough-build-error";
 import { parseOutboundRequestBody } from "./passthrough-completion";
 import { recoverAutoPausedAccount } from "./passthrough-key-rotation";
+import { terminalAllowsRecall } from "./passthrough-observations";
 import type { PassthroughAdapterHandoff, PassthroughCredentialReplay, PassthroughDispatchEnv, PassthroughRebuildFn, PassthroughRequestState, PassthroughTransportState } from "./passthrough-send-recovery";
 import type { PreparedResponsesRequest } from "./request-prepare";
 import { transientSendCapFor } from "./request-send-budget";
 import type { ResponsesTransport } from "./request-transport";
 import type { ResponsesEffects } from "./response-effects";
-import { backfillResponsesFieldsJson } from "./responses-field-backfill";
+import { normalizeCodexResponseSnapshotJson } from "../../fork/codex-passthrough-snapshot";
+import { resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
+import { createInboundResponsesDebugObserver } from "../../fork/inbound-response-debug";
+import { bindKimiLocalReplayRequest } from "../../fork/kimi-passthrough-response";
+import { createKimiPlaintextAgentGuard } from "../../fork/kimi-plaintext-agent-guard";
 
 type PassthroughToolRequestState = Pick<
   PreparedResponsesRequest,
@@ -59,8 +66,16 @@ type PassthroughToolEffects = Pick<
 interface ToolInspectionMutableState {
   outboundRequestScope: Record<string, unknown> | undefined; undeclaredToolGuardActive: boolean;
   inspectionSawUndeclaredTool: boolean; inspectedTerminal: ResponsesTerminalStatus | null;
+  plaintextClientTerminal: ResponsesTerminalStatus | null;
+  isEventStream: boolean; inboundDebugUsesRawTerminalRepairTap: boolean;
   inspectedCompletionSeen: boolean; firstTerminalAllowsRecall: boolean;
   recordComboSpend: ReturnType<typeof captureCurrentPhysicalSendUsage>;
+  nestedExecRepair: ReturnType<typeof createNestedExecPassthroughRepair> | undefined;
+  rememberReplay: (
+    accepted: unknown,
+    response: { status?: unknown },
+    rememberPassthroughResponse: ((response: { id?: unknown; output?: unknown; status?: unknown }) => void) | undefined,
+  ) => void;
 }
 
 interface ToolInspectionShared {
@@ -68,6 +83,9 @@ interface ToolInspectionShared {
   requestState: PassthroughToolRequestState;
   transportState: Pick<ResponsesTransport, "genericFailoverAccountId" | "passiveQuotaWriterGeneration">;
   responseEffects: PassthroughToolEffects;
+  codexPermissions: ReturnType<typeof resolveCodexPassthroughAttempt>;
+  opaqueAgentGuard: ReturnType<typeof createKimiPlaintextAgentGuard>;
+  inboundDebugObserver: ReturnType<typeof createInboundResponsesDebugObserver> | undefined;
   replayedInputPrefixLength: number; clientToolAuthorizationBody: unknown; clientExplicitWireToolCatalog: boolean;
   clientDeclaredWireToolNames: ReadonlySet<string>; clientDeclaredBareWireToolNames: ReadonlySet<string>;
   clientDeclaredNamelessCallTypes: ReadonlySet<string>; providerExecutedCallTypes: Set<ProviderExecutedCallType>;
@@ -182,22 +200,30 @@ function rememberCheckedResponse(
   shared: ToolInspectionShared,
   response: { id?: unknown; output?: unknown; status?: unknown; model?: unknown },
 ): void {
-  const { state, responseEffects } = shared;
+  const { state, responseEffects, codexPermissions, opaqueAgentGuard } = shared;
   const { logCtx } = shared.requestContext;
   const { parsed } = shared.requestState;
-  if (state.inspectionSawUndeclaredTool) return;
-  const restored = restoreRoutedCustomCalls(
+  if (state.inspectionSawUndeclaredTool || opaqueAgentGuard?.inspect(response) || opaqueAgentGuard?.cacheSafe() === false) return;
+  if (state.isEventStream && state.inspectedTerminal !== "completed" && state.plaintextClientTerminal !== "completed") return;
+  if (state.inspectedCompletionSeen) return;
+  const nestedDecision = state.nestedExecRepair?.inspection?.prepareResponseForCache(response);
+  if (nestedDecision?.action === "reject") { state.inspectionSawUndeclaredTool = true; return; }
+  const inspectedResponse = (nestedDecision?.value ?? response) as typeof response;
+  const restored = codexPermissions?.repairResponseToolCalls === false ? inspectedResponse : restoreRoutedCustomCalls(
     shared.restoreAuthorizedBareNamespaceToolCalls(
-      restoreRoutedNamespaceCalls(restoreMuseToolNames(response, responseEffects.routedMuseToolNameAliases).value, responseEffects.routedNamespaceToolAliases).value,
+      restoreRoutedNamespaceCalls(restoreMuseToolNames(inspectedResponse, responseEffects.routedMuseToolNameAliases).value, responseEffects.routedNamespaceToolAliases).value,
     ),
     shared.routedCustomToolNames, shared.routedCustomToolRepairNames, shared.declaredWireToolNames,
   ).value;
   const normalizedResponse = (shared.functionRepairSchemas.size > 0
     ? JSON.parse(shared.normalizeFunctionCompletionJson(JSON.stringify(restored)))
     : restored) as { id?: unknown; output?: unknown; status?: unknown };
-  const plaintextRestore = restorePlaintextV2AgentMessageCalls(normalizedResponse, responseEffects.plaintextV2AgentMessageToolNames, responseEffects.plaintextV2AgentMessageAliasedToolNames);
+  const plaintextRestore = codexPermissions?.repairResponseToolCalls === false
+    ? { value: normalizedResponse, overflowed: false }
+    : restorePlaintextV2AgentMessageCalls(normalizedResponse, responseEffects.plaintextV2AgentMessageToolNames, responseEffects.plaintextV2AgentMessageAliasedToolNames);
   if (plaintextRestore.overflowed) return;
   const restoredResponse = plaintextRestore.value as typeof normalizedResponse;
+  if (opaqueAgentGuard?.inspect(restoredResponse)) return;
   if (state.undeclaredToolGuardActive && undeclaredToolCallNameInResponse(
     restoredResponse, shared.declaredWireToolNames, shared.declaredNamelessClientCallTypes,
     shared.providerExecutedCallTypes, shared.declaredBareWireToolNames, shared.recoverableBareCustomWireToolNames,
@@ -207,35 +233,37 @@ function rememberCheckedResponse(
   const normalizedReplayResponse = (state.undeclaredToolGuardActive
     ? normalizeDefaultNamespaceInResponse(restoredResponse, shared.declaredWireToolNames, shared.declaredBareWireToolNames).value
     : restoredResponse) as typeof restoredResponse;
-  shared.rememberPassthroughResponse?.(normalizedReplayResponse);
-  if (state.inspectedTerminal !== "failed" && (response.status === "completed" || response.status === "incomplete")) {
-    rememberConfigurationUpdateEffortForLog(logCtx, response.id);
-  }
   const firstCompletion = !state.inspectedCompletionSeen;
   state.inspectedCompletionSeen = true;
-  if (firstCompletion && (state.inspectedTerminal === null || state.firstTerminalAllowsRecall) && typeof response.model === "string" && response.model.trim()) {
-    responseEffects.notifyResponseComplete({
-      status: response.status,
-      model: parsed._responseModelId !== undefined && parsed._responseModelId !== parsed.modelId ? parsed._responseModelId : response.model,
-    });
-  }
+  const publishAcceptedResponse = (accepted: unknown): void => {
+    state.rememberReplay(accepted, response, shared.rememberPassthroughResponse);
+    if (state.inspectedTerminal !== "failed" && (response.status === "completed" || response.status === "incomplete")) {
+      rememberConfigurationUpdateEffortForLog(logCtx, response.id);
+    }
+    if (firstCompletion && (state.inspectedTerminal === null || state.firstTerminalAllowsRecall) && typeof response.model === "string" && response.model.trim()) {
+      responseEffects.notifyResponseComplete({
+        status: response.status,
+        model: parsed._responseModelId !== undefined && parsed._responseModelId !== parsed.modelId ? parsed._responseModelId : response.model,
+      });
+    }
+  };
+  if (state.nestedExecRepair?.coordinator) state.nestedExecRepair.coordinator.stageCacheCandidate(normalizedReplayResponse, publishAcceptedResponse);
+  else publishAcceptedResponse(normalizedReplayResponse);
 }
 
 function noteInspectedResponsePayload(shared: ToolInspectionShared, payload: unknown): void {
   const { state, responseEffects, transportState } = shared;
   const { logCtx } = shared.requestContext;
   const { route } = shared.requestState;
+  if (!state.inboundDebugUsesRawTerminalRepairTap) shared.inboundDebugObserver?.notePayload(payload);
+  shared.opaqueAgentGuard?.inspect(payload);
   const terminal = shared.inspectedTerminalStatus(payload);
   const isFirstTerminal = state.inspectedTerminal === null && terminal !== null;
   if (isFirstTerminal) {
     state.inspectedTerminal = terminal;
     const failedUsage = state.recordComboSpend && terminal === "failed" ? failedTerminalUsage(payload) : undefined;
     if (failedUsage) state.recordComboSpend?.(failedUsage);
-    if (terminal === "completed" && payload && typeof payload === "object"
-      && "response" in payload && payload.response && typeof payload.response === "object"
-      && !Array.isArray(payload.response) && "model" in payload.response) {
-      state.firstTerminalAllowsRecall = typeof payload.response.model === "string" && payload.response.model.trim().length > 0;
-    }
+    state.firstTerminalAllowsRecall = terminalAllowsRecall(terminal, payload);
   }
   if (shared.passiveQuotaObserved && isMuseSubscriptionUsagePayload(payload)) {
     const quota = parseMuseSubscriptionUsage(payload);
@@ -244,12 +272,17 @@ function noteInspectedResponsePayload(shared: ToolInspectionShared, payload: unk
       recordPassiveAccountQuota(route.providerName, servingAccountId, quota, transportState.passiveQuotaWriterGeneration);
     }
   }
-  if (state.undeclaredToolGuardActive && !state.inspectionSawUndeclaredTool && undeclaredToolCallName(
-    shared.restoreAuthorizedBareNamespaceToolCalls(restoreMuseToolNames(payload, responseEffects.routedMuseToolNameAliases).value),
-    shared.declaredWireToolNames, shared.declaredNamelessClientCallTypes, shared.providerExecutedCallTypes,
-    shared.declaredBareWireToolNames, shared.recoverableBareCustomWireToolNames,
-  ) !== undefined) {
-    state.inspectionSawUndeclaredTool = true;
+  if (state.undeclaredToolGuardActive && !state.inspectionSawUndeclaredTool) {
+    const nestedDecision = state.nestedExecRepair?.inspection?.notePayload(payload);
+    if (nestedDecision?.action === "defer") return;
+    if (nestedDecision?.action === "reject") { state.inspectionSawUndeclaredTool = true; return; }
+    if (undeclaredToolCallName(
+      shared.restoreAuthorizedBareNamespaceToolCalls(restoreMuseToolNames(nestedDecision?.value ?? payload, responseEffects.routedMuseToolNameAliases).value),
+      shared.declaredWireToolNames, shared.declaredNamelessClientCallTypes, shared.providerExecutedCallTypes,
+      shared.declaredBareWireToolNames, shared.recoverableBareCustomWireToolNames,
+    ) !== undefined) {
+      state.inspectionSawUndeclaredTool = true;
+    }
   }
   rememberInspectedConfigurationUpdateEffort(logCtx, terminal, isFirstTerminal, state.inspectionSawUndeclaredTool, payload);
   if (responseEffects.plaintextV2AgentMessageToolNames.size === 0 && !shared.rememberPassthroughResponse
@@ -268,6 +301,9 @@ export function createPassthroughToolInspection(args: {
   const { requestContext, requestState, transportState, responseEffects } = args;
   const { config, logCtx, options } = requestContext;
   const { route, toolBridgeMaps, parsed, translatorBudget, responseStateOptions } = requestState;
+  const codexPermissions = resolveCodexPassthroughAttempt(options.codexPassthroughTurn, {
+    providerName: route.providerName, provider: route.provider, inboundWire: requestState.inboundWire,
+  });
   const codexSafetyBufferingOptions = isCanonicalOpenAiForwardProvider(route.provider) ? codexSafetyBufferingFilterOptions(config) : undefined;
   const imageGenCallAliases = route.provider.authMode === "forward"
     ? new Map<string, { namespace: string; name: string }>()
@@ -278,7 +314,7 @@ export function createPassthroughToolInspection(args: {
   const passthroughRecordEligible = parsed._compactionRequest !== true
     && (!parsed.previousResponseId || parsed._previousResponseInputExpanded === true);
   const rememberPassthroughResponse = passthroughRecordEligible
-    ? (response: { id?: unknown; output?: unknown; status?: unknown }) => rememberResponseState(parsed._rawBody, response, undefined, responseStateOptions(true))
+    ? (response: { id?: unknown; output?: unknown; status?: unknown }) => rememberResponseState(requestState.parsed._rawBody, response, undefined, responseStateOptions(true))
     : undefined;
   configureNativeControlReplay({ requestContext, requestState, passthroughRecordEligible });
   if (parsed.previousResponseId && !parsed._previousResponseInputExpanded) {
@@ -293,15 +329,19 @@ export function createPassthroughToolInspection(args: {
   const authorizedBareNamespaceToolAliases = authorizedBareNamespaceAliases(toolBridgeMaps.toolNsMap);
   const state: ToolInspectionMutableState = {
     outboundRequestScope: undefined, undeclaredToolGuardActive: false, inspectionSawUndeclaredTool: false,
-    inspectedTerminal: null, inspectedCompletionSeen: false, firstTerminalAllowsRecall: false, recordComboSpend: undefined,
+    inspectedTerminal: null, plaintextClientTerminal: null, isEventStream: false, inboundDebugUsesRawTerminalRepairTap: false,
+    inspectedCompletionSeen: false, firstTerminalAllowsRecall: false, recordComboSpend: undefined,
+    nestedExecRepair: undefined,
+    rememberReplay: (accepted, _res, fn) => fn?.(accepted as { id?: unknown; output?: unknown; status?: unknown }),
   };
   const functionRepairSchemas: ReturnType<typeof collectFunctionCallRepairSchemas> = new Map();
-  const normalizeFunctionCompletionJson = (text: string): string => {
-    const snapshot = hasResponsesSnapshotRepair(route.provider.responsesSnapshotRepair) ? repairResponsesSnapshotJson(text, state.outboundRequestScope) : text;
-    return repairFunctionCallsInJson(backfillResponsesFieldsJson(snapshot), functionRepairSchemas);
-  };
+  const normalizeFunctionCompletionJson = (text: string): string => normalizeCodexResponseSnapshotJson(
+    text, codexPermissions, functionRepairSchemas, hasResponsesSnapshotRepair(route.provider.responsesSnapshotRepair), state.outboundRequestScope,
+  );
+  const inboundDebugObserver = isDebugEnabled() ? createInboundResponsesDebugObserver({ stage: "upstream-inbound" }) : undefined;
   const shared: ToolInspectionShared = {
-    requestContext, requestState, transportState, responseEffects, replayedInputPrefixLength, clientToolAuthorizationBody,
+    requestContext, requestState, transportState, responseEffects, codexPermissions, opaqueAgentGuard: undefined, inboundDebugObserver,
+    replayedInputPrefixLength, clientToolAuthorizationBody,
     clientExplicitWireToolCatalog: hasExplicitWireToolCatalog(clientToolAuthorizationBody),
     clientDeclaredWireToolNames: collectDeclaredWireToolNames(clientToolAuthorizationBody),
     clientDeclaredBareWireToolNames: collectDeclaredBareWireToolNames(clientToolAuthorizationBody),
@@ -315,7 +355,7 @@ export function createPassthroughToolInspection(args: {
     authorizedBareNamespaceToolAliases, rememberPassthroughResponse,
     restoreAuthorizedBareNamespaceToolCalls: value => restoreRoutedNamespaceCalls(value, authorizedBareNamespaceToolAliases).value,
     normalizeFunctionCompletionJson,
-    inspectedTerminalStatus: createTerminalStatusTracker(),
+    inspectedTerminalStatus: createTerminalStatusTracker(codexPermissions?.synthesizeTerminalFailure === false),
     passiveQuotaObserved: hasPassiveAccountQuota(route.providerName) && route.provider.authMode === "oauth",
     state,
   };
@@ -324,11 +364,12 @@ export function createPassthroughToolInspection(args: {
     rememberCheckedResponse(shared, response);
   const noteInspectedPayload = (payload: unknown): void => noteInspectedResponsePayload(shared, payload);
   const recordPassthroughReasoning = (outbound: AdapterRequest): void => {
+    const currentParsed = requestState.parsed;
     bindConfigurationUpdateEffortScope(logCtx, buildPassthroughConfigurationUpdateEffortScope({
       openAiOperated: isOpenAiOperatedResponsesDestination(route.provider),
-      providerName: route.providerName, admissionPrincipalId: parsed._admissionPrincipalId,
+      providerName: route.providerName, admissionPrincipalId: currentParsed._admissionPrincipalId,
       admission: options.admission, inboundTransport: options.inboundTransport, replayScope: options.replayScope,
-      stateOptions: responseStateOptions(), ownThreadId: parsed._codexOwnThreadId, conversationId: logCtx.conversationId,
+      stateOptions: responseStateOptions(), ownThreadId: currentParsed._codexOwnThreadId, conversationId: logCtx.conversationId,
     }));
     attachInheritedConfigurationUpdateReasoning(logCtx, outbound);
     recordAdapterReasoning(logCtx, outbound);
@@ -337,11 +378,21 @@ export function createPassthroughToolInspection(args: {
     if (!isCanonicalOpenAiForwardProvider(route.provider)) {
       for (const [name, schema] of collectFunctionCallRepairSchemas(clientToolAuthorizationBody)) functionRepairSchemas.set(name, schema);
     }
+    shared.opaqueAgentGuard = createKimiPlaintextAgentGuard({
+      provider: route.provider, modelId: route.modelId, plaintextDecision: parsed._plaintextV2Decision,
+      schemas: functionRepairSchemas, aliases: () => [responseEffects.routedNamespaceToolAliases, authorizedBareNamespaceToolAliases],
+    });
     populateRoutedToolSets(request, requestState, routedCustomToolNames, routedCustomToolRepairNames, routedToolSearchNames);
     for (const name of clientDeclaredBareCustomWireToolNames) {
       if (routedCustomToolNames.has(name)) shared.recoverableBareCustomWireToolNames.add(name);
     }
     refreshUndeclaredToolGuard(request);
+    state.nestedExecRepair = createNestedExecPassthroughRepair({
+      clientToolAuthorizationBody,
+      execWasLowered: codexPermissions?.repairResponseToolCalls !== false && request.convertedRoutedCustomToolNames?.has("exec") === true,
+      clientDeclaredWireToolNames: shared.clientDeclaredWireToolNames,
+      translatorBudget,
+    });
   };
 
   return {
@@ -354,8 +405,14 @@ export function createPassthroughToolInspection(args: {
     recoverableBareCustomWireToolNames: shared.recoverableBareCustomWireToolNames,
     declaredNamelessClientCallTypes: shared.declaredNamelessClientCallTypes,
     authorizedBareNamespaceToolAliases, normalizeFunctionCompletionJson, clientToolAuthorizationBody,
+    inboundDebugObserver,
     refreshUndeclaredToolGuard, noteInspectedPayload, rememberPassthroughResponseChecked, recordPassthroughReasoning,
     bindInitialBuiltRequest,
+    getNestedExecRepair: () => state.nestedExecRepair,
+    setInboundDebugUsesRawTerminalRepairTap: (value: boolean) => { state.inboundDebugUsesRawTerminalRepairTap = value; },
+    setIsEventStream: (value: boolean) => { state.isEventStream = value; },
+    notePlaintextClientTerminal: (status: ResponsesTerminalStatus): void => { state.plaintextClientTerminal ??= status; },
+    setRememberReplay: (fn: ToolInspectionMutableState["rememberReplay"]) => { state.rememberReplay = fn; },
     setRecordComboSpend: (fn: ReturnType<typeof captureCurrentPhysicalSendUsage>) => { state.recordComboSpend = fn; },
     getOutboundRequestScope: () => state.outboundRequestScope,
     setOutboundRequestScope: (value: Record<string, unknown> | undefined) => { state.outboundRequestScope = outboundToolScope(value); },
@@ -365,14 +422,14 @@ export function createPassthroughToolInspection(args: {
 }
 
 export async function buildInitialPassthroughRequest(args: {
-  requestContext: Pick<ResponsesRequestContext, "logCtx">;
+  requestContext: Pick<ResponsesRequestContext, "logCtx" | "options">;
   admissionState: ResponsesAdmissionState;
   requestState: Pick<PassthroughRequestState, "parsed" | "route" | "selectedForwardHeaders" | "translatorBudget">;
   transportState: Pick<PassthroughTransportState, "adapter">;
 }): Promise<Awaited<ReturnType<ResponsesTransport["adapter"]["buildRequest"]>> | Response> {
   const { parsed, route, selectedForwardHeaders, translatorBudget } = args.requestState;
   try {
-    const built = await args.transportState.adapter.buildRequest(parsed, {
+    const built = await args.transportState.adapter.buildRequest(bindKimiLocalReplayRequest(parsed, args.requestContext.options, route), {
       headers: selectedForwardHeaders, providerName: route.providerName, translatorBudget,
     });
     recordSessionInspectorAdapterRequest(args.requestContext.logCtx, parsed, built, route.providerName, args.transportState.adapter.name);
@@ -425,11 +482,11 @@ export async function runPassthroughAutoPauseRecovery(
 ): Promise<{ kind: "break" | "continue"; response: Response } | { kind: "return"; response: Response | PassthroughAdapterHandoff }> {
   const { requestContext, requestState, transportState, sendBudgetState, upstream } = env;
   const recovered = await recoverAutoPausedAccount({
-    requestKey: transportState, reserve: sendBudgetState.reserveCredentialHop,
+    requestKey: transportState, response: upstreamResponse, signal: upstream.signal, reserve: sendBudgetState.reserveCredentialHop,
     remaining: transientSendCapFor(transientRetryPolicyFor(requestState.route.provider)?.attempts, sendBudgetState.targetSendsUsed),
     mapRefreshError: createAutoPauseRefreshErrorMapper(upstreamResponse, upstream, env.cleanupUpstreamAbort, transportState.copilotRefusalResponse, () => (requestContext.options.abortSignal ?? requestContext.req.signal).aborted, clientCancelledResponse),
     refresh: () => transportState.recoverAutoPausedSelection(requestState.parsed),
-    refetch: () => rebuildAndRefetch("oauth-account-429"),
+    refetch: failure => rebuildAndRefetch("oauth-account-429", failure, undefined, false, failure),
     setPermit: permit => { sendBudgetState.pendingHopPermit = permit; },
   });
   if (!recovered) return { kind: "break", response: upstreamResponse };

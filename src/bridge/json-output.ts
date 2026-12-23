@@ -1,5 +1,6 @@
 import type { TranslatorBudget } from "../lib/translator-budget";
 import { anthropicProgressItems } from "../responses/anthropic-progress";
+import { stripAnnotationDirectiveCodeSpans } from "../responses/annotation-directive";
 import { escapeMemoryCitationMentions, stripCitationMarkers } from "../responses/citation-markers";
 import { encodeCompactionSummary } from "../responses/compaction";
 import { encodeReasoningEnvelope, type ReasoningEnvelope } from "../responses/reasoning-envelope";
@@ -57,7 +58,7 @@ export class JsonOutput {
     const currentTextStr = joinChunks(this.currentText);
     if (!currentTextStr) return;
     const phase = this.currentTextPhase ?? inferredPhase;
-    const stripped = stripCitationMarkers(currentTextStr);
+    const stripped = stripAnnotationDirectiveCodeSpans(stripCitationMarkers(currentTextStr));
     const text = this.options.escapeMemoryCitationTags === false ? stripped : escapeMemoryCitationMentions(stripped);
     const sources = keepSources ? [] : this.pendingWebSources.splice(0);
     const sourceBytes = sources.reduce((sum, source) => sum + bytesOf(JSON.stringify(source)), 0);

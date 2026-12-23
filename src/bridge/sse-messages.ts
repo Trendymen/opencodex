@@ -1,3 +1,7 @@
+import {
+  createAnnotationDirectiveCodeSpanFilter,
+  stripAnnotationDirectiveCodeSpans,
+} from "../responses/annotation-directive";
 import { anthropicProgressItems } from "../responses/anthropic-progress";
 import {
   createCitationMarkerFilter, createMemoryCitationEscaper, passthroughMemoryCitationEscaper, stripCitationMarkers,
@@ -38,7 +42,8 @@ export class SseMessages {
   closeCurrentMessage(inferredPhase?: OcxMessagePhase, keepSources = false) {
     if (!this.state.currentMsg) return;
     const trailing = this.state.currentMsg.citationFilter.flush();
-    const escapedTrailing = trailing ? this.state.currentMsg.memoryCitationEscaper.push(trailing) : "";
+    const released = this.state.currentMsg.annotationFilter.push(trailing) + this.state.currentMsg.annotationFilter.flush();
+    const escapedTrailing = released ? this.state.currentMsg.memoryCitationEscaper.push(released) : "";
     const heldTail = this.state.currentMsg.memoryCitationEscaper.pending();
     const resolvedTail = heldTail ? this.state.escapeVisibleTags(heldTail) : "";
     this.state.currentMsg.heldBytes = this.state.ledger.replaceRetainedString(this.state.currentMsg.heldBytes, "", "live_transient");
@@ -49,7 +54,7 @@ export class SseMessages {
         content_index: 0, delta: finalDelta,
       });
     }
-    const messageText = this.state.escapeVisibleTags(stripCitationMarkers(joinChunks(this.state.currentMsg.text)));
+    const messageText = this.state.escapeVisibleTags(stripAnnotationDirectiveCodeSpans(stripCitationMarkers(joinChunks(this.state.currentMsg.text))));
     const phase = this.state.currentMsg.phase ?? inferredPhase;
     const annotations = keepSources ? [] : this.takeWebAnnotations();
     this.state.emit("response.output_text.done", {
@@ -123,6 +128,7 @@ export class SseMessages {
         citationFilter: createCitationMarkerFilter(),
         memoryCitationEscaper: this.state.escapeTags ? createMemoryCitationEscaper() : passthroughMemoryCitationEscaper,
         heldBytes: 0,
+        annotationFilter: createAnnotationDirectiveCodeSpanFilter(),
         ...(event.phase ? { phase: event.phase } : {}),
       };
     }
@@ -131,7 +137,7 @@ export class SseMessages {
       event.text,
       "retained_collectors",
     );
-    const visible = this.state.currentMsg.citationFilter.push(event.text);
+    const visible = this.state.currentMsg.annotationFilter.push(this.state.currentMsg.citationFilter.push(event.text));
     const emitted = visible ? this.state.currentMsg.memoryCitationEscaper.push(visible) : "";
     this.state.currentMsg.heldBytes = this.state.ledger.replaceRetainedString(
       this.state.currentMsg.heldBytes, this.state.currentMsg.memoryCitationEscaper.pending(), "live_transient");

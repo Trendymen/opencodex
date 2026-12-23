@@ -1,6 +1,8 @@
 
 
+import { isCanonicalOpenAiForwardProvider } from "../providers/openai-forward-destination";
 import { transientRetryOn5xxPolicyConfigError } from "../config/load-degrade";
+import { codexPassthroughCandidateError } from "../fork/codex-passthrough-contract";
 import { providerRelativeSendPathConfigError } from "../config/provider-relative-send-path";
 import { isConcreteCodexDaybreakModelId } from "../providers/model-discovery-limits";
 import { contextTierRecordConfigError, modelCapabilitiesConfigError, providerInputModalitiesConfigError } from "../config/provider-validation";
@@ -130,6 +132,8 @@ function validateCanonicalOpenAi(name: string, raw: Record<string, unknown>, opt
 
     delete canonicalCandidate.pinnedReasoningEffort;
     delete canonicalCandidate.modelPinnedReasoningEfforts;
+    delete canonicalCandidate.agentMessageFormat;
+    delete canonicalCandidate.codexPassthrough;
     delete canonicalCandidate.responsesSnapshotRepair;
 
     delete canonicalCandidate.projectResponsesLiteHostedSearchHistory;
@@ -195,6 +199,8 @@ function validateProviderTransport(name: string, raw: Record<string, unknown>, t
   }
   const headersError = providerHeadersConfigError(typed.headers);
   if (headersError) return `provider ${name} ${headersError}`;
+  const passthroughError = codexPassthroughCandidateError(raw.codexPassthrough);
+  if (passthroughError) return passthroughError;
   const forwardClientHeadersError = providerForwardClientHeadersConfigError(raw.forwardClientHeaders);
   if (forwardClientHeadersError) return `provider ${name} ${forwardClientHeadersError}`;
   const retryOn429Error = retryOn429PolicyConfigError(raw.retryOn429);
@@ -332,6 +338,16 @@ function validateProviderModelSettings(name: string, raw: Record<string, unknown
         + `${[...DECLARABLE_HOSTED_TOOL_TYPES].join(", ")}`;
     }
   }
+  const messagePhaseInferenceError = nonBlankStringArrayConfigError(
+    raw.inferResponsesMessagePhaseModels,
+    "inferResponsesMessagePhaseModels",
+  );
+  if (messagePhaseInferenceError) return `provider ${name} ${messagePhaseInferenceError}`;
+  if (raw.agentMessageFormat !== undefined
+    && raw.agentMessageFormat !== "preserve"
+    && raw.agentMessageFormat !== "user_message") {
+    return `provider ${name} agentMessageFormat must be preserve or user_message`;
+  }
   return null;
 }
 
@@ -349,10 +365,8 @@ function validateProviderAuthMode(name: string, typed: OcxProviderConfig): strin
   }
   if (typed.authMode === "forward") {
     const normalizedName = name.trim().toLowerCase();
-    const base = typed.baseUrl.replace(/\/+$/, "");
     const isBuiltInChatGptForward = normalizedName === "openai"
-      && typed.adapter === "openai-responses"
-      && base === "https://chatgpt.com/backend-api/codex";
+      && isCanonicalOpenAiForwardProvider(typed);
     if (isBuiltInChatGptForward) return null;
     return `provider ${name} uses reserved authMode "forward"; configure ChatGPT passthrough via the built-in provider`;
   }

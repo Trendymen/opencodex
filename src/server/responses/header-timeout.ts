@@ -7,7 +7,7 @@ import { wireElapsedMs } from "../../usage/attempt-wire";
 import { markAttemptWire } from "./attempt-wire-marks";
 import { EXECUTOR_PHYSICAL_SEND_RECEIPT, isPhysicalSendReceiptExecutor } from "../../lib/executor-physical-send-receipt";
 import { safeHostLabel } from "./upstream-host";
-import type { ProviderFetch } from "./provider-fetch";
+import { getProviderFetchPermissions, type ProviderFetch } from "./provider-fetch";
 
 export function disableResponsesRequestTimeout(req: Request, server: Pick<Server<WsData>, "timeout"> | undefined): boolean {
   if (!server) return false;
@@ -92,7 +92,8 @@ export async function fetchWithHeaderTimeout(
         && dispatchInit.signal.reason === ownDeadlineError
         && (error === ownDeadlineError || (error instanceof Error && error.cause === ownDeadlineError))) {
         console.warn(`[upstream-retry] no response headers within ${timeoutMs}ms (${safeHostLabel(url)}); request not replaced`);
-        return replayRefusalResponse({ code: "header_timeout", value: timeoutMs });
+        const permissions = getProviderFetchPermissions(executor) ?? getProviderFetchPermissions(fetchExecutor);
+        return replayRefusalResponse({ code: "header_timeout", value: timeoutMs }, permissions, "timeout");
       }
       throw error;
     }

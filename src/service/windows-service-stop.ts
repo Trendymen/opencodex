@@ -77,6 +77,7 @@ export interface WindowsPartBRequest {
   port: number;
   remainingMs: number;
   schedulerInstall?: boolean;
+  holdFloorMs?: number;
   /** The final enumeration; the guarded path wraps it to share the table it read. */
   snapshot?: (timeoutMs: number) => Promise<readonly WindowsStopProcessEntry[] | null>;
 }
@@ -295,8 +296,12 @@ export function windowsServiceStopPort(): number {
 /** Part B with the live dependencies (or the test hook). */
 export async function confirmWindowsServiceStop(request: WindowsPartBRequest): Promise<WindowsStopConfirmResult> {
   if (hooks?.partB) return hooks.partB(request);
-  return confirmWindowsStopFreed({ ...windowsStopConfirmLiveDeps(request.port, request.remainingMs,
-    request.snapshot ? { snapshot: request.snapshot } : {}), schedulerInstall: request.schedulerInstall });
+  return confirmWindowsStopFreed({
+    ...windowsStopConfirmLiveDeps(request.port, request.remainingMs,
+      request.snapshot ? { snapshot: request.snapshot } : {}),
+    schedulerInstall: request.schedulerInstall,
+    ...(request.holdFloorMs !== undefined ? { holdFloorMs: request.holdFloorMs } : {}),
+  });
 }
 
 export function describeWindowsPartB(result: WindowsStopConfirmResult): string {
