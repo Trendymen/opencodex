@@ -508,6 +508,8 @@ jobs:
           # No job pushes, and a self-hosted machine keeps its checkout, so no token may stay in .git/config.
           persist-credentials: false
           ref: ${{ needs.changes.outputs.checkout_ref }}
+          # Usually enough to reach the Fork baseline without a second fetch.
+          fetch-depth: 64
           # release-version-line.test.ts compares package.json with the newest release tag. Without tags its
           # list is empty and it passes on anything. Tags are enough, the history is not needed.
           fetch-tags: true
@@ -516,6 +518,7 @@ jobs:
         uses: ./.github/actions/setup-project-bun
         with:
           role: test-runner
+      - { name: Prepare verified Fork official base, env: { OCX_OFFICIAL_RELEASE_API_TOKEN: "${{ github.token }}" }, run: bun scripts/prepare-fork-official-base.ts }
       # Tests under tests/ import JSX modules from gui/src, and React is declared only in gui/package.json.
       - *install
       # Tests that fetch the dashboard read the bootstrap tags out of gui/dist/index.html.
@@ -582,7 +585,9 @@ jobs:
         if: github.event_name == 'pull_request'
         run: bun scripts/ci/windows-test-set.ts --left 'HEAD^1'
       - name: Test release evidence, history and docs deployment
-        run: node --test .github/scripts/release-dispatch-guard.test.cjs .github/scripts/release-evidence.test.cjs .github/scripts/release-history.test.cjs .github/scripts/release-resume.test.cjs .github/workflows/deploy-docs.test.cjs
+        run: |
+          node .github/scripts/fork-prepare-release-history.cjs
+          node --test .github/scripts/release-dispatch-guard.test.cjs .github/scripts/release-evidence.test.cjs .github/scripts/release-history.test.cjs .github/scripts/release-resume.test.cjs .github/workflows/deploy-docs.test.cjs
       - name: Check release helper syntax
         run: bun build scripts/release.ts --target=bun --outdir=.tmp/ci-release-script-check
       - &cli_help
@@ -648,6 +653,7 @@ jobs:
     steps:
       - *checkout_with_tags
       - *setup_test_bun
+      - { name: Prepare verified Fork official base, env: { OCX_OFFICIAL_RELEASE_API_TOKEN: "${{ github.token }}" }, run: bun scripts/prepare-fork-official-base.ts }
       # Without GNU timeout, which the bounded script needs, macOS and Windows install directly.
       - &install_unbounded
         name: Install dependencies
@@ -686,6 +692,7 @@ jobs:
     steps:
       - *checkout_with_tags
       - *setup_test_bun
+      - { name: Prepare verified Fork official base, env: { OCX_OFFICIAL_RELEASE_API_TOKEN: "${{ github.token }}" }, run: bun scripts/prepare-fork-official-base.ts }
       - *install_unbounded
       - *build_gui
       - *setup_gnu_tools
@@ -765,6 +772,7 @@ jobs:
           fi
       - *checkout_with_tags
       - *setup_test_bun
+      - { name: Prepare verified Fork official base, env: { OCX_OFFICIAL_RELEASE_API_TOKEN: "${{ github.token }}" }, run: bun scripts/prepare-fork-official-base.ts }
       - *install_unbounded
       - *build_gui
       # Six files and 480 seconds are measured: with 12 and 120, seven of 65 batches hit the limit (run
