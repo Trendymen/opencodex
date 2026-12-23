@@ -1299,7 +1299,7 @@ export async function prepareResponsesRequest(
           (body as { input?: unknown } | undefined)?.input,
           agentTaskRecovery,
           config,
-          { parentThreadId },
+          { parentThreadId, requestRecovery: options.requestTaskRecovery },
         );
       }
     } catch {
