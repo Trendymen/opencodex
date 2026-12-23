@@ -10,6 +10,7 @@ import { adapterResponseSpendObserver, bindAdapterResponseSpend } from "./reques
 import { anthropicRefusalCredentialChanged, rotateAnthropicAccountOnResponseForInstance } from "../../oauth/anthropic-account-refusal";
 import { classifyAnthropic429, hasExplicitAnthropicWindowRejection } from "../../oauth/anthropic-rate-limit-policy";
 import { responsesTimeoutProvider, type ResponsesRequestContext } from "./core-options";
+import { resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
 import type { PreparedResponsesRequest } from "./request-prepare";
 import type { ResponsesTransport } from "./request-transport";
 import type { ResponsesSidecarAuth } from "./request-sidecar-auth";
@@ -18,13 +19,11 @@ import type { AdapterExchange } from "./adapter-dispatch";
 import type { OcxParsedRequest, AdapterEvent, OcxUsage } from "../../types";
 import type { AttemptRecoveryKind } from "../../usage/log";
 import type { AdapterRequest } from "../../adapters/base";
-import {
-} from "../request-log";
 import { noteAttemptRecoveryWithheld } from "../request-log";
 import { withProviderRequestSlot } from "../../providers/request-pacing";
-import { providerFetch } from "./provider-fetch";
 import { fetchWithHeaderTimeout } from "./header-timeout";
 import { safeHostLabel } from "./upstream-host";
+import { codexPassthroughProviderFetch } from "../../fork/codex-passthrough-fetch";
 import { isLocalUpstream } from "../../lib/local-upstream";
 import {
   transientRetryPolicyFor,
@@ -296,7 +295,8 @@ export function createAdapterContinuations(
               },
               onRecoveryWithheld: noteAdapterRecoveryWithheld,
               stream: nextParsed.stream,
-              executor: providerFetch(route.provider, options.codexWsRuntimeIdentity, {
+              executor: codexPassthroughProviderFetch(route.provider, options.codexWsRuntimeIdentity, {
+                codexPassthroughPermissions: resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire: options.inboundWire ?? "responses" }),
                 pacingSlotAcquired: true,
                 pacingSlot,
                 dispatchOverride: oauthDispatch(builtContinuationRequest, nextParsed, "adapter", true),
@@ -335,7 +335,8 @@ export function createAdapterContinuations(
               upstream.signal,
               route.provider.authMode === "forward" ? connectMs : 0,
               nextParsed.stream,
-              providerFetch(route.provider, options.codexWsRuntimeIdentity, {
+              codexPassthroughProviderFetch(route.provider, options.codexWsRuntimeIdentity, {
+                codexPassthroughPermissions: resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire: options.inboundWire ?? "responses" }),
                 dispatchOverride: oauthDispatch(builtContinuationRequest, nextParsed, "adapter", true),
                 onPhysicalDispatch: () => {
                   if (deferredContinuation && !deferredContinuation.beforeDispatch()) throw new SendBudgetExhaustedError(errorDestinationLabel(builtContinuationRequest.url));

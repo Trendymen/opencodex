@@ -18,7 +18,7 @@ import {
   currentUsageLogRevision, persistedUsageLogIdentityMatches, usageLogIdentityKey,
   usageLogRevisionKey, type UsageLogRevision,
 } from "./log";
-import { USAGE_CODEX_CLIENT_LABELS } from "./source-filter";
+import { KEY_ATTRIBUTION_ADMISSION_KINDS, USAGE_CODEX_CLIENT_LABELS } from "./source-filter";
 
 export const CANDIDATE_PAGE_SIZE = 2_000;
 
@@ -42,7 +42,7 @@ function buildDevicePredicates(query: UsageFilterIndexQuery, rowClauses: string[
   if (device?.kind === "no-key") rowClauses.push("r.api_key_id IS NULL");
   else if (device?.kind === "key") { rowClauses.push("r.api_key_id = ?"); rowValues.push(device.id); }
   else if (device?.kind === "unconfigured") {
-    rowClauses.push("r.admission_kind = 'configured' AND r.api_key_id IS NOT NULL AND r.api_key_id <> ''");
+    rowClauses.push("r.api_key_id IS NOT NULL AND r.api_key_id <> ''");
     const ids = query.configuredApiKeyIds ?? [];
     if (ids.length > 0) {
       rowClauses.push(`r.api_key_id NOT IN (${ids.map(() => "?").join(", ")})`);
@@ -86,7 +86,9 @@ function candidateBranches(query: UsageFilterIndexQuery, snapshot: UsageFilterIn
   if (query.model !== null) { attrClauses.push("a.model = ?"); attrValues.push(query.model); }
   if (query.apiKeyId !== null) { rowClauses.push("r.api_key_id = ?"); rowValues.push(query.apiKeyId); }
   buildDevicePredicates(query, rowClauses, rowValues);
-  const clientAlternatives = buildClientAlternatives(query.sourceFilter?.client);
+  const client = query.sourceFilter?.client;
+  const device = query.sourceFilter?.device;
+  const clientAlternatives = buildClientAlternatives(client);
   if (query.window) {
     rowClauses.push("r.timestamp >= ? AND r.timestamp <= ?");
     rowValues.push(query.window.since, query.window.until);
@@ -97,7 +99,13 @@ function candidateBranches(query: UsageFilterIndexQuery, snapshot: UsageFilterIn
   }
   rowClauses.push("r.byte_offset < ?");
   rowValues.push(snapshot.indexedOffset);
-  const alternativeSql = clientAlternatives
+  const alternatives = device?.kind === "unconfigured"
+    ? clientAlternatives.flatMap(alt => KEY_ATTRIBUTION_ADMISSION_KINDS.map(kind => ({
+      clauses: [...alt.clauses, "r.admission_kind = ?"],
+      values: [...alt.values, kind],
+    })))
+    : clientAlternatives;
+  const alternativeSql = alternatives
     .map(alt => (alt.clauses.length > 0 ? `(${alt.clauses.join(" AND ")})` : ""))
     .filter(clause => clause !== "")
     .join(" OR ");
@@ -107,8 +115,8 @@ function candidateBranches(query: UsageFilterIndexQuery, snapshot: UsageFilterIn
   if (!usesAttributions) {
     const baseIndex = rowAccessIndexWithoutClient(query);
     const cursor = paged ? " AND r.byte_offset > ?" : "";
-    return clientAlternatives.map((alt, ordinal) => {
-      const index = alt.clauses.length > 0 ? "idx_usage_rows_client" : baseIndex;
+    return alternatives.map((alt, ordinal) => {
+      const index = client !== undefined && client !== "all" ? "idx_usage_rows_client" : baseIndex;
       const clauses = [...rowClauses, ...alt.clauses];
       return {
         label: `row[${ordinal}]${index ? ` ${index}` : " primary key"}`,
@@ -120,7 +128,7 @@ function candidateBranches(query: UsageFilterIndexQuery, snapshot: UsageFilterIn
   const attrIndex = query.provider !== null && query.model !== null
     ? "idx_usage_attr_provider"
     : query.provider !== null ? "idx_usage_attr_provider_offset" : "idx_usage_attr_model_offset";
-  const clientValues = clientAlternatives.flatMap(alt => alt.values);
+  const clientValues = alternatives.flatMap(alt => alt.values);
   return [
     {
       label: `attribution ${attrIndex}`,

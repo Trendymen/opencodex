@@ -98,7 +98,7 @@ async function readModelSettingsRequest(shared: ModelRouteShared): Promise<Respo
   const resultingLadder = ladder === undefined
     ? (Array.isArray(storedLadder) ? storedLadder : effectiveModelReasoningEfforts(config, provider, modelId))
     : (ladder ?? inheritedModelReasoningEfforts(config, provider, modelId));
-  const defaultEffort = readDefaultReasoningEffort(body.defaultReasoningEffort, resultingLadder);
+  const defaultEffort = readDefaultReasoningEffort(body.defaultReasoningEffort, resultingLadder, true);
   if (defaultEffort.error) return invalidModelSettings(defaultEffort.error);
   const chosen = new Set(providerConfig.userReasoningEffortModels ?? []);
   if (ladder && chosen.size >= MODEL_DISCOVERY_MAX_MODELS && !chosen.has(modelId)) {

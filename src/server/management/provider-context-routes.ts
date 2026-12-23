@@ -117,6 +117,7 @@ import { isPlainRecord } from "./request-input";
 
 import type { ManagementContext } from "./context";
 import { readManagementJsonBody, rethrowManagementBodyTooLarge, readManagementJsonObject } from "./body";
+import { commitProviderPatch } from "./provider-patch-transaction";
 
 
 
@@ -140,7 +141,6 @@ if (url.pathname === "/api/provider-context-caps" && req.method === "PUT") {
     // property access, with the route's consistent 400 response.
     if (!isPlainRecord(rawBody)) return jsonResponse({ error: "provider-context-caps body must be a plain object" }, 400);
     const body = rawBody as { provider?: unknown; enabled?: unknown; value?: unknown; setAll?: unknown };
-    const { saveConfigPreservingClaudeCode: save } = await import("../../config");
     const { clearModelCache } = await import("../../codex/model-cache");
     const respond = (catalogRefresh: Awaited<ReturnType<typeof convergeCodexCatalog>>) => jsonResponse({
       ok: true,
@@ -149,6 +149,9 @@ if (url.pathname === "/api/provider-context-caps" && req.method === "PUT") {
       caps: providerContextCaps(config), values: selectedProviderContextCaps(config),
       catalogRefresh,
     });
+    const persistCaps = (mutate: () => void) => {
+      commitProviderPatch(config, mutate, deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode);
+    };
 
     // Reject malformed and mixed payloads before branch selection: `provider` and `enabled`
     // must appear together with their expected types, and provider updates cannot be
@@ -185,8 +188,8 @@ if (url.pathname === "/api/provider-context-caps" && req.method === "PUT") {
       if (perProviderValue !== undefined && perProviderValue < 1) {
         return jsonResponse({ error: "value must be a positive number" }, 400);
       }
-      setProviderContextCap(config, provider, body.enabled, perProviderValue);
-      save(config);
+      const enabled = body.enabled;
+      persistCaps(() => setProviderContextCap(config, provider, enabled, perProviderValue));
       reconcileLiveStateStores();
       clearModelCache(provider);
       const catalogRefresh = await convergeCodexCatalog();
@@ -209,10 +212,12 @@ if (url.pathname === "/api/provider-context-caps" && req.method === "PUT") {
       if (body.setAll !== undefined && typeof body.setAll !== "boolean") {
         return jsonResponse({ error: "setAll must be a boolean" }, 400);
       }
-      const affected = Object.keys(providerContextCaps(config));
+      let affected: string[] = [];
       const applyToAll = body.setAll === true;
-      setGlobalContextCapValue(config, normalizedValue, applyToAll);
-      save(config);
+      persistCaps(() => {
+        affected = Object.keys(providerContextCaps(config));
+        setGlobalContextCapValue(config, normalizedValue, applyToAll);
+      });
       reconcileLiveStateStores();
       if (applyToAll) {
         for (const provider of affected) clearModelCache(provider);
@@ -226,10 +231,14 @@ if (url.pathname === "/api/provider-context-caps" && req.method === "PUT") {
       if (typeof body.setAll !== "boolean") {
         return jsonResponse({ error: "setAll must be a boolean" }, 400);
       }
-      const before = Object.keys(providerContextCaps(config));
-      const names = Object.keys(config.providers);
-      setAllProviderContextCaps(config, names, body.setAll);
-      save(config);
+      const enabled = body.setAll;
+      let before: string[] = [];
+      let names: string[] = [];
+      persistCaps(() => {
+        before = Object.keys(providerContextCaps(config));
+        names = Object.keys(config.providers);
+        setAllProviderContextCaps(config, names, enabled);
+      });
       reconcileLiveStateStores();
       for (const provider of new Set([...before, ...names])) clearModelCache(provider);
       const catalogRefresh = await convergeCodexCatalog();

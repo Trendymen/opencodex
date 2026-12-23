@@ -54,6 +54,8 @@ import { trackStreamLifetime } from "../lifecycle";
 import { awaitThoughtSignatureDurability } from "../../responses/thought-signature-replay";
 import { undeclaredToolCallMessage } from "../responses-undeclared-tool-guard";
 import { currentTurnToolBridgeMaps, emptyToolCatalogRefusal, guardEmptyToolCatalogEvents, guardEmptyToolCatalogStream } from "../../lib/empty-tool-catalog";
+import { createNestedExecAdapterEventRepair } from "../responses-nested-exec-call-repair";
+import { COMBO_PREFLIGHT_ABORTED, COMBO_PREFLIGHT_STALLED, preflightComboAdapterEvents } from "../../fork/combo-adapter-preflight";
 // LOCAL PATCH (runturn-websearch)
 import { planWebSearch } from "../../web-search";
 import { runTurnWebSearchInitialParsed, runTurnWebSearchIterationLimit, runTurnWebSearchLoop } from "../../web-search/run-turn-loop";
@@ -83,6 +85,7 @@ const RUNTURN_WS_ROUTE_STATE_KEYS = [
   "_providerContinuationOwner",
   "_providerContinuationCandidate",
   "_stripReasoningEncryptedContent",
+  "_reasoningReplayExplicitRejection",
   "_stripNativeCompactionEncryptedContent",
   "_nativeReasoningRetention",
   "_nativeReasoningRetainedAcrossRoute",
@@ -187,6 +190,12 @@ export async function executeResponsesRunTurn(
     notifyResponseComplete,
   } = responseEffects;
   const { routedCompaction } = sidecarState;
+  const { repairSource: repairAdapterEventSource, repairBatch: repairAdapterEventBatch } = createNestedExecAdapterEventRepair({
+    rawBody: parsed._rawBody,
+    replayPrefixLength: parsed._replayPrefixLen ?? 0,
+    isPassthrough: false,
+    translatorBudget,
+  });
 
   const releaseSearchProbeLease = (): void => {
     sidecarState.openAiSidecar?.releaseProbeLease?.();
@@ -869,13 +878,25 @@ export async function executeResponsesRunTurn(
         if (refusal) return refusal;
       }
       if (options.comboAttempt) {
-        const preflight = await preflightAdapterEvents(
-          eventSource, classifyUndeclaredFirstTool, {
-            honorReady: false,
-            bufferCompaction: routedCompaction,
-            maxReasoningHoldMs: DEFAULT_MAX_REASONING_HOLD_MS,
-          },
+        // The first-tool gate must inspect the repaired name. The delivery repair below also
+        // covers events produced by search iterations or an empty-completion retry.
+        eventSource = repairAdapterEventSource(eventSource);
+        const preflight = await preflightComboAdapterEvents(
+          eventSource,
+          classifyUndeclaredFirstTool,
+          options.abortSignal,
+          resolveStallTimeoutSec(wsPlan?.stallTimeoutSec ?? config.stallTimeoutSec) * 1_000,
+          () => { runTurnAbort.abort(); queue.close(); },
+          { bufferCompaction: routedCompaction, maxReasoningHoldMs: DEFAULT_MAX_REASONING_HOLD_MS },
         );
+        if (preflight === COMBO_PREFLIGHT_STALLED || preflight === COMBO_PREFLIGHT_ABORTED) {
+          const failure = preflight === COMBO_PREFLIGHT_STALLED
+            ? formatErrorResponse(504, "upstream_error", "upstream_stall_timeout: adapter preflight stalled")
+            : formatErrorResponse(499, "client_cancelled", "Client cancelled adapter preflight");
+          markResponseNonReplayable(failure);
+          releaseSearchProbeLease();
+          return failure;
+        }
         if (preflight.error || preflight.empty) {
           if (preflight.error?.usage) transportState.bindKeyUsageFromBridge(preflight.error.usage);
           runTurnAbort.abort();
@@ -938,7 +959,7 @@ export async function executeResponsesRunTurn(
           console.warn(emptyCompletionNotice(route.providerName, route.modelId));
         });
       const sseStream = bridgeToResponsesSSE(
-        attestLocalAgentFailures(guardEmptyToolCatalogStream(guardedSource, clientToolCatalog, translatorBudget), () => transportState.runTurnAdapter.name, logCtx), parsed._responseModelId ?? parsed.modelId, toolNsMap, freeformToolNames, toolSearchToolNames,
+        attestLocalAgentFailures(guardEmptyToolCatalogStream(repairAdapterEventSource(guardedSource), clientToolCatalog, translatorBudget), () => transportState.runTurnAdapter.name, logCtx), parsed._responseModelId ?? parsed.modelId, toolNsMap, freeformToolNames, toolSearchToolNames,
         () => {
           cancelResponseCompletion();
           // The SSE bridge also stops its producer after a successful terminal. Real request
@@ -1092,6 +1113,7 @@ export async function executeResponsesRunTurn(
         }
         events = searched;
       }
+      events = await repairAdapterEventBatch(events);
       events = guardEmptyToolCatalogEvents(events, clientToolCatalog, translatorBudget);
       for (const event of events) if (!options.comboAttempt) attestLocalAgentFailure(event, transportState.runTurnAdapter.name, logCtx);
       if (options.comboAttempt) {

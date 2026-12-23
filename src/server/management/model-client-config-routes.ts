@@ -36,6 +36,7 @@ import {
 
 
 import { encodedModelIdCollides, routedSlug, slugEquals, slugEquivalenceKey } from "../../providers/slug-codec";
+import { knownCustomModelProjection } from "../../config/custom-models";
 
 
 
@@ -335,7 +336,7 @@ async function handleModelRoute3(shared: ModelRouteShared): Promise<Response | n
   const { req, url, config, deps, convergeCodexCatalog, syncClaudeAgentDefsBestEffort } = ctx;
   const { persistConfig, convergeVisibleCatalogs } = shared;
 if (url.pathname === "/api/custom-models" && req.method === "GET") {
-    return jsonResponse(config.customModels ?? []);
+    return jsonResponse((config.customModels ?? []).map(knownCustomModelProjection));
   }
   return null;
 }

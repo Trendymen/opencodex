@@ -245,6 +245,9 @@ function inheritCapabilities(cm: CustomModel, base: CatalogModel, replaced?: Cat
       ...projectThoughtLevels({ efforts: replaced.reasoningEfforts ?? [], current: replaced.defaultReasoningEffort },
         cm.reasoningEfforts, cm.defaultReasoningEffort),
     } : {}),
+    ...(base.pricingStatus === undefined && replaced.pricingStatus !== undefined
+      ? { pricingStatus: replaced.pricingStatus }
+      : {}),
   } : base;
 }
 

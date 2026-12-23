@@ -7,6 +7,7 @@ import { advanceComboAfterFailure, comboFailureCooldownScope, comboFailureDecisi
 import { carryProxyErrorContext, hasProxyErrorMessage, isPausedTurn, isProxyQuotaExhaustion, markProxyError, rememberPausedTurn } from "../../lib/client-error-body";
 import { classifyUpstreamCondition } from "../../lib/upstream-condition";
 import { isReplayRefusalCode, settleOperatorReplacement, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../lib/upstream-retry";
+import { carryCodexPassthroughResponse, codexPassthroughResponsePermissions } from "../../fork/codex-passthrough-turn";
 import { poolAccountProviderLabel } from "../../providers/label";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
 import { isCanonicalOpenRouterTarget } from "../../providers/openrouter-routing";
@@ -57,10 +58,10 @@ export async function preflightAndCommitComboChild(args: {
     if (preflight.kind === "failed") {
       child.callbackGate.discard();
       terminalRecorder?.("failed", preflight.response.status);
-      response = preflight.response;
+      response = carryCodexPassthroughResponse(response, preflight.response);
       preflightModelRefusal = preflight.codexModelRefusal;
     } else {
-      response = preflight.response;
+      response = carryCodexPassthroughResponse(response, preflight.response);
       if (nativePassthrough) markNativePassthroughSseResponse(response);
       if (eagerRelay) markEagerRelaySseResponse(response);
     }
@@ -77,6 +78,7 @@ export async function preflightAndCommitComboChild(args: {
   if (!isNativePassthroughSseResponse(response) && !child.isHostedWebSearchStream()) child.settleServingSuccess();
   carryProxyErrorContext(child.childLog, logCtx);
   const servingWireModel = child.childLog.wireModel ?? child.childLog.model;
+  delete logCtx.upstreamHttpStatus;
   Object.assign(logCtx, child.childLog, {
     client: logCtx.client, requestedModel: responseModel, requestedAlias: logCtx.requestedAlias, model: responseModel,
     provider: "combo", comboId, comboTarget: pick.target, comboWriterGeneration: pick.writerGeneration,
@@ -108,7 +110,7 @@ async function resolvePostExhaustionComboPick(args: {
   visionDescriptionRefused: boolean;
 }): Promise<{ kind: "next"; pick: ComboPick | null } | { kind: "return"; response: Response }> {
   const { admitted, exhaustion, child, attemptedTargets, carriedReprobe, failureNow, visionDescriptionRefused } = args;
-  const { combo, options, visionRejectedTargets, useImageDegradation, recoveryEligible, onlyReplayIncompatibleTargetsRemain, unreadableEncryptedAgentTask, recoverUnreadableEncryptedTask, pickWithWait, adoptFailedChildLog, mutable } = admitted;
+  const { combo, options, visionRejectedTargets, useImageDegradation, recoveryAttemptEligible, onlyReplayIncompatibleTargetsRemain, unreadableEncryptedAgentTask, recoverUnreadableEncryptedTask, pickWithWait, adoptFailedChildLog, mutable } = admitted;
   if (options.abortSignal?.aborted) return { kind: "return", response: clientCancelledResponse() };
   if (mutable.blockedByConsent) { adoptFailedChildLog(child.childLog); return { kind: "return", response: comboMeteredConsentRefused() }; }
   if (onlyReplayIncompatibleTargetsRemain(attemptedTargets)) {
@@ -118,7 +120,7 @@ async function resolvePostExhaustionComboPick(args: {
   }
   if (unreadableEncryptedAgentTask && !mutable.comboPayloadReadable) {
     const recoveredTarget = await pickWithWait({
-      exclude: attemptedTargets, eligible: recoveryEligible,
+      exclude: attemptedTargets, eligible: recoveryAttemptEligible,
       cooldownReprobeTargets: carriedReprobe ? Object.entries(carriedReprobe) : undefined, now: failureNow,
     });
     if (recoveredTarget && await recoverUnreadableEncryptedTask()) return { kind: "next", pick: recoveredTarget };
@@ -186,13 +188,16 @@ function recordFailureAndComputeNextPick(args: {
   const failureProviderName = targetResolvedProvider.namespaced ? targetResolvedProvider.providerName : pick.target.provider;
   const poolAccountLabel = poolAccountProviderLabel(child.childLog.provider, failureProviderName)
     ?? (child.childLog.accountLogLabel === "main" ? `${failureProviderName}-main` : undefined);
+  const failedAccountRoute = child.childRoute.route ?? child.accountRoute;
+  const actualPoolAccountLabel = poolAccountProviderLabel(child.childLog.provider, failedAccountRoute.providerName)
+    ?? (child.childLog.accountLogLabel === "main" ? `${failedAccountRoute.providerName}-main` : undefined);
   const failedAccount = failure.response.status === 400 || failure.response.status === 402
     ? creditRefusedAnthropicAccountLabel(config, failureProviderName, pick.target.model, poolAccountLabel, failure.classificationText, failure.upstreamCode, failure.response)
-    : cooledPoolAccountLabel(config, failureProviderName, pick.target.model, poolAccountLabel)
+    : cooledPoolAccountLabel(config, failedAccountRoute.providerName, failedAccountRoute.modelId, actualPoolAccountLabel)
     ?? (failure.response.status === 429 && failureCooldownScope === "target"
       ? cooledGenericOAuthAccountLabel(config, failureProviderName, pick.target.model, child.childLog.accountLogLabel, failure.retryAfter, confirmedComboExhaustion(failure, { openRouterBudgetAllowed: isCanonicalOpenRouterTarget(failedRoute.provider.baseUrl) }))
       : undefined);
-  if (combo.quotaOnlyFallback && !comboAccountExhaustionCanAdvance(config, failedRoute, failure.response, child.childLog.accountLogLabel, failureNow, resolvedAuth, budgetRefusal)) {
+  if (combo.quotaOnlyFallback && !comboAccountExhaustionCanAdvance(config, failedAccountRoute, failure.response, child.childLog.accountLogLabel, failureNow, resolvedAuth, budgetRefusal)) {
     adoptFailedChildLog(child.childLog);
     return { stopped: exhaustion.lastFailure!, nextPick: null, failedTargetCooled: false };
   }
@@ -284,7 +289,7 @@ export async function advanceComboAfterChildFailure(args: {
   resolvedAuth?: CodexAuthContext;
 }): Promise<{ kind: "next"; pick: ComboPick | null } | { kind: "return"; response: Response }> {
   const { admitted, exhaustion, pick, reprobeReservation, targetResolvedProvider, targetRoute, child, response, consumedChildFailure, preflightModelRefusal, resolvedAuth } = args;
-  const { req, rawBody, combo, config, options, admittedBindings, comboSendScope, jevFallback, admittedJevFallback, recoveryEligible, targetEligible, unreadableEncryptedAgentTask, recoverUnreadableEncryptedTask, pickWithWait, toolLoopPin, adoptFailedChildLog, clientOverflowResponse, mutable } = admitted;
+  const { req, rawBody, combo, config, options, admittedBindings, comboSendScope, jevFallback, admittedJevFallback, recoveryAttemptEligible, targetEligible, unreadableEncryptedAgentTask, recoverUnreadableEncryptedTask, pickWithWait, toolLoopPin, adoptFailedChildLog, clientOverflowResponse, mutable } = admitted;
   child.callbackGate.discard();
   if (response.status === 499) { child.retainCancelledAttempt(); return { kind: "return", response: clientCancelledResponse() }; }
   let failure: ConsumedComboFailure;
@@ -303,7 +308,7 @@ export async function advanceComboAfterChildFailure(args: {
   });
   const spentReplacement = !failure.nonReplayable && comboSendScope?.ambiguousResendSpent === true;
   if (spentReplacement) {
-    const settled = await settleOperatorReplacement(failure.response, req.signal);
+    const settled = await settleOperatorReplacement(failure.response, req.signal, codexPassthroughResponsePermissions(failure.response));
     if (settled !== failure.response) { adoptFailedChildLog(child.childLog); return { kind: "return", response: settled }; }
   }
   const evaluateFailureDecision = () => {
@@ -340,7 +345,7 @@ export async function advanceComboAfterChildFailure(args: {
       const recoveredTarget = await pickWithWait({
         exclude: pick.attempted,
         eligible: target => {
-          if (!recoveryEligible(target)) return false;
+          if (!recoveryAttemptEligible(target)) return false;
           try { const route = routeAdmittedComboTarget(config, admittedBindings, target); return route.codexAccountMode === undefined && !isCanonicalOpenAiForwardProvider(route.provider); }
           catch { return false; }
         },

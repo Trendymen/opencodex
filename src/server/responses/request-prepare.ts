@@ -18,6 +18,7 @@ import { slugsEquivalent } from "../../providers/slug-codec";
 import { parseRequest } from "../../responses/parser";
 import type { ConnectionReplayScope } from "../../responses/state/connection-scope";
 import { markBodyNonPersistable, previousResponseProviderState } from "../../responses/state";
+import { bindTurnTerminationScope } from "../../responses/turn-termination";
 import type { RouteResult } from "../../router";
 import type { OcxConfig, OcxParsedRequest } from "../../types";
 import type { PersistedUsageAttempt } from "../../usage/log";
@@ -33,17 +34,19 @@ import { blueAccountSelection, prepareDaybreakSelection } from "./codex-daybreak
 import { buildToolBridgeMaps } from "./collaboration";
 import { resolveResponsesCodexAuth } from "./core-auth";
 import { preAuthUpstreamHostCircuitKey, upstreamHostCircuitOpenResponse } from "./core-codex-account";
-import { clientCancelledResponse } from "./core-errors";
+import { clientCancelledResponse, unreadableEncryptedAgentTaskResponse } from "./core-errors";
 import { canPassThroughEncryptedV2AgentTask, resolveSubagentFallbackModelEligibility } from "./core-normalize";
 import type { HandleResponsesOptions, ResponsesAdmissionState, ResponsesDispatchers, ResponsesRequestContext } from "./core-options";
-import { hasUnreadableEncryptedAgentTask } from "./encrypted-payload";
+import { commandCodeDecisionRouteRefusal } from "./command-code-decision-refusal";
 import { acpResumeOwner, httpAcpClientScope, httpAcpResumeOwner } from "./replay-owner";
-import { annotateParsedRequestConversationAndLog, finalizeResolvedCodexAuth, normalizeAndValidatePreparedRoute } from "./request-prepare-auth";
+import { annotateParsedRequestConversationAndLog, applyPreparedRouteNormalization, finalizeResolvedCodexAuth, validatePreparedRoutePostCanonical } from "./request-prepare-auth";
 import { leaveDirectLaneIfRerouted, restoreDirectRequestConversation } from "./request-prepare-direct-lane";
 import { createInboundRouteResolver, decodeAndApplyIngressOverrides, mapRouteResolutionError, type SubagentFallback } from "./request-prepare-routing";
-import { computeCodexPreviewOwnership, enforcePostRecoveryEncryptedAndContinuationGuards, expandAndSanitizeRequestHistory, recordSubagentFallbackLog, runEncryptedAgentTaskRecovery } from "./request-prepare-subagent";
+import { computeCodexPreviewOwnership, enforcePostRecoveryContinuationGuards, enforcePostRecoveryEncryptedGuards, expandAndSanitizeRequestHistory, recordSubagentFallbackLog, runEncryptedAgentTaskRecovery } from "./request-prepare-subagent";
 import { refreshConversationProvider } from "./shadow-follow-conversation";
 import { disabledRouteResponse } from "./vibe-acp-preflight";
+import { finalizeCanonicalCodexTurnPreparation } from "../../fork/codex-passthrough-request";
+import { hasUnreadableOrStrictEncryptedAgentTask } from "../../fork/passthrough-agent-task-recovery";
 
 function applySyntheticRowOverrides(parsed: OcxParsedRequest, config: OcxConfig): void {
   const { fastRow, effortRow } = parseSyntheticRowId(parsed.modelId, config);
@@ -67,6 +70,7 @@ function parseAndAnnotateResponsesRequest(args: {
   let parsed: OcxParsedRequest;
   let toolBridgeMaps: ReturnType<typeof buildToolBridgeMaps>;
   let clientToolCatalogRestriction: ClientToolCatalogRestriction | undefined;
+  let toolBridgeRetainedBytes = 0;
   try {
     parsed = parseRequest(body);
     if (options.directRequest) parsed = options.directRequest.decode(parsed);
@@ -104,7 +108,9 @@ function parseAndAnnotateResponsesRequest(args: {
     rebindCacheDiagnosticBody(parsed._rawBody, logCtx.cacheDiagnosticDraft);
     applySyntheticRowOverrides(parsed, config);
     if (options.comboReplaySnapshot?.recoveredPlaintext) markBodyNonPersistable(parsed._rawBody);
+    const beforeToolMaps = options.translatorBudget.snapshot().currentBytes;
     toolBridgeMaps = buildToolBridgeMaps(parsed, options.translatorBudget);
+    toolBridgeRetainedBytes = options.translatorBudget.snapshot().currentBytes - beforeToolMaps;
     if (previousResponseInputExpanded) parsed._previousResponseInputExpanded = true;
     const providerContinuationCandidate = options.comboReplaySnapshot ? options.comboReplaySnapshot.providerContinuation : previousResponseProviderState(parsed.previousResponseId);
     if (providerContinuationCandidate) parsed._providerContinuationCandidate = providerContinuationCandidate;
@@ -127,7 +133,7 @@ function parseAndAnnotateResponsesRequest(args: {
   parsed._plaintextV2Decision = strictReplay;
   options.onRequestBodyRead?.();
   const resolvedConversationId = annotateParsedRequestConversationAndLog(req, config, logCtx, options, parsed);
-  return { parsed, toolBridgeMaps, clientToolCatalogRestriction, resolvedConversationId };
+  return { parsed, toolBridgeMaps, toolBridgeRetainedBytes, clientToolCatalogRestriction, resolvedConversationId };
 }
 
 function createResponseStateOptions(
@@ -161,10 +167,11 @@ async function runInitialSubagentFallback(args: {
   const shouldEvaluateSubagent = threadSpawn && !options.comboAttempt && (route.codexAccountId === undefined || initialSubagentFallbackChain !== null);
   const previewSelectionAdmission = shouldEvaluateSubagent ? codexAccountSelectionForTurn(options.turnAdmissionLease)?.() : undefined;
   const previewOwnership = computeCodexPreviewOwnership({
-    req, route, options, credentialDomainWasRewritten, config, mainProfileDraining: previewSelectionAdmission?.mainProfileDraining === true,
+    req, route, options, inboundWire, credentialDomainWasRewritten, config, mainProfileDraining: previewSelectionAdmission?.mainProfileDraining === true,
   });
   const nativeMainReadsForbidden = previewOwnership.nativeMainReadsForbidden;
   const previewSelectionOptions = {
+    ...previewOwnership.softQuotaOptions,
     nativeMainSelectionOnly: previewOwnership.nativeMainSelectionOnly,
     requestOwnedMainCredential: previewOwnership.requestScopedMainCredential,
     isMainAccountTokenLive: previewOwnership.isMainAccountTokenLive,
@@ -238,6 +245,7 @@ function runPostRecoverySubagentFallback(args: {
   requestContext: Pick<ResponsesRequestContext, "options" | "config" | "req" | "logCtx">;
   parsed: OcxParsedRequest;
   route: RouteResult;
+  inboundWire: NonNullable<HandleResponsesOptions["inboundWire"]>;
   inboundSelector: ClientFacingModelLabel;
   threadSpawn: boolean;
   credentialDomainWasRewritten: boolean;
@@ -245,7 +253,7 @@ function runPostRecoverySubagentFallback(args: {
   resolver: ReturnType<typeof createInboundRouteResolver>;
   subagentFallbackModelEligibleAccountIdsForModel?: SubagentModelEligibleAccountIds;
 }) {
-  const { requestContext, parsed, inboundSelector, threadSpawn, shadowConversation, resolver, subagentFallbackModelEligibleAccountIdsForModel } = args;
+  const { requestContext, parsed, inboundWire, inboundSelector, threadSpawn, shadowConversation, resolver, subagentFallbackModelEligibleAccountIdsForModel } = args;
   const { options, config, req, logCtx } = requestContext;
   const { captureInboundRoutePolicy, routeSelector } = resolver;
   let route = args.route;
@@ -254,10 +262,11 @@ function runPostRecoverySubagentFallback(args: {
   let fallback: SubagentFallback | null;
   try {
     const recOwn = computeCodexPreviewOwnership({
-      req, route, options, credentialDomainWasRewritten, config, mainProfileDraining: recoverySelectionAdmission?.mainProfileDraining === true,
+      req, route, options, inboundWire, credentialDomainWasRewritten, config, mainProfileDraining: recoverySelectionAdmission?.mainProfileDraining === true,
     });
     const recoveryNativeMainBlocked = recOwn.nativeMainBlocked;
     const recoverySelectionOptions = {
+      ...recOwn.softQuotaOptions,
       nativeMainSelectionOnly: recOwn.nativeMainSelectionOnly,
       requestOwnedMainCredential: recOwn.requestScopedMainCredential,
       isMainAccountTokenLive: recOwn.isMainAccountTokenLive,
@@ -310,7 +319,7 @@ function runPostRecoverySubagentFallback(args: {
 async function maybeRecoverEncryptedTaskAndFallback(args: {
   requestContext: Pick<ResponsesRequestContext, "options" | "config" | "req" | "logCtx">;
   body: unknown; inboundWire: NonNullable<HandleResponsesOptions["inboundWire"]>; inboundSelector: ClientFacingModelLabel;
-  threadSpawn: boolean; hasUnexpandedPreviousResponse: boolean; resolvedConversationId?: string;
+  parentThreadId: string | null; threadSpawn: boolean; hasUnexpandedPreviousResponse: boolean; resolvedConversationId?: string;
   policyScope: NonNullable<HandleResponsesOptions["policyRequestScope"]>;
   agentTaskRecovery: ReturnType<typeof agentTaskRecoveryConfig>;
   shadowConversation: Parameters<typeof refreshConversationProvider>[0];
@@ -324,7 +333,7 @@ async function maybeRecoverEncryptedTaskAndFallback(args: {
   recoveryFailureReason?: AgentTaskRecoveryFailureReason; recoveryAttempts?: PersistedUsageAttempt[];
   credentialDomainWasRewritten: boolean; subagentFallbackSelected: boolean; subagentQuotaFailureModel: string;
 }> {
-  const { requestContext, body, inboundWire, inboundSelector, threadSpawn, hasUnexpandedPreviousResponse, resolvedConversationId, policyScope, agentTaskRecovery, shadowConversation, resolver } = args;
+  const { requestContext, body, inboundWire, inboundSelector, parentThreadId, threadSpawn, hasUnexpandedPreviousResponse, resolvedConversationId, policyScope, agentTaskRecovery, shadowConversation, resolver } = args;
   const { options, config, req, logCtx } = requestContext;
   let { route, unreadableEncryptedAgentTask, credentialDomainWasRewritten, subagentFallbackSelected, subagentQuotaFailureModel } = args;
   if (inboundWire !== "responses" || !agentTaskRecovery || isCanonicalOpenAiForwardProvider(route.provider)
@@ -333,7 +342,7 @@ async function maybeRecoverEncryptedTaskAndFallback(args: {
   }
   const recovered = await runEncryptedAgentTaskRecovery({
     req, body, route, config, options, logCtx, policyScope, agentTaskRecovery,
-    parentThreadId: req.headers.get("x-codex-parent-thread-id")?.trim() ?? null, hasUnexpandedPreviousResponse, parsed: args.parsed, resolvedConversationId,
+    parentThreadId, hasUnexpandedPreviousResponse, parsed: args.parsed, resolvedConversationId,
   });
   if (recovered instanceof Response) return recovered;
   unreadableEncryptedAgentTask = recovered.unreadableEncryptedAgentTask;
@@ -342,7 +351,7 @@ async function maybeRecoverEncryptedTaskAndFallback(args: {
   if (recovered.recovered && !unreadableEncryptedAgentTask) {
     try {
       const postFallback = runPostRecoverySubagentFallback({
-        requestContext, parsed, route, inboundSelector, threadSpawn, credentialDomainWasRewritten, shadowConversation, resolver,
+        requestContext, parsed, route, inboundWire, inboundSelector, threadSpawn, credentialDomainWasRewritten, shadowConversation, resolver,
         subagentFallbackModelEligibleAccountIdsForModel: args.subagentFallbackModelEligibleAccountIdsForModel,
       });
       if (postFallback instanceof Response) return postFallback;
@@ -380,23 +389,25 @@ export async function prepareResponsesRequest(
     });
   };
   if (comboId) return dispatchCombo(comboId);
-  let unreadableEncryptedAgentTask = hasUnreadableEncryptedAgentTask((ingress.body as { input?: unknown } | undefined)?.input);
+  let unreadableEncryptedAgentTask = hasUnreadableOrStrictEncryptedAgentTask(ingress.body, agentTaskRecovery !== null);
   const expanded = expandAndSanitizeRequestHistory({ req, config, logCtx, options, body: ingress.body, concreteSelection, inboundWire, replayPrincipal, memoryModelApplies, shadowCallMatches });
   if (expanded instanceof Response) return expanded;
+  let body = expanded.body;
   const annotated = parseAndAnnotateResponsesRequest({ requestContext, inboundWire, ...expanded, replayPrincipal, promotedSessionId });
   if (annotated instanceof Response) return annotated;
-  let { parsed } = annotated;
-  const { toolBridgeMaps, clientToolCatalogRestriction, resolvedConversationId } = annotated;
+  let { parsed, toolBridgeMaps } = annotated;
+  const { toolBridgeRetainedBytes, clientToolCatalogRestriction, resolvedConversationId } = annotated;
+  const adoptParsedRequest = (next: OcxParsedRequest): void => { parsed = next; bindTurnTerminationScope(parsed, resolvedConversationId); };
   const responseStateOptions = createResponseStateOptions(expanded, () => parsed);
 
   const admissionScope = options.admissionScope ?? resolveAdmissionModelScope(config, options.admission);
   const admittedKeyId = options.admission?.kind === "configured" ? options.admission.keyId : undefined;
   const admittedKeyListed = (current: OcxConfig): boolean => admittedKeyId !== undefined && (current.apiKeys ?? []).some(key => key.id === admittedKeyId);
   const keyListedAtAdmission = admittedKeyListed(advisorPlanRootConfig(config));
-  const resolver = createInboundRouteResolver({ req, config, logCtx, options, body: expanded.body, getParsed: () => parsed, inboundWire, concreteSelection, policyScope, admissionScope, inboundSelector });
+  const resolver = createInboundRouteResolver({ req, config, logCtx, options, body, getParsed: () => parsed, inboundWire, concreteSelection, policyScope, admissionScope, inboundSelector });
   const initialRoute = resolver.resolveInitialRoute({ memoryModelApplies, memoryModelPhase, memoryModelTarget, preserveShadowModel, shadowTargetModel, shadowConversation });
   if (initialRoute instanceof Response) return initialRoute;
-  const hasUnexpandedPreviousResponse = Boolean(parsed.previousResponseId) && parsed._previousResponseInputExpanded !== true;
+  let hasUnexpandedPreviousResponse = Boolean(parsed.previousResponseId) && parsed._previousResponseInputExpanded !== true;
   const initialFallback = await runInitialSubagentFallback({
     requestContext, parsed, route: initialRoute.route, inboundWire, inboundSelector, threadSpawn, hasUnexpandedPreviousResponse,
     unreadableEncryptedAgentTask, credentialDomainWasRewritten: initialRoute.credentialDomainWasRewritten, shadowConversation, resolver,
@@ -404,25 +415,56 @@ export async function prepareResponsesRequest(
   if (initialFallback instanceof Response) return initialFallback;
   let { route, credentialDomainWasRewritten, subagentFallbackSelected, subagentQuotaFailureModel } = initialFallback;
   const switchedOff = disabledRouteResponse(route, logCtx); if (switchedOff) return switchedOff;
+  if (!options.abortSignal?.aborted) {
+    const decisionRefusal = commandCodeDecisionRouteRefusal(route.provider, route.modelId, logCtx);
+    if (decisionRefusal) return decisionRefusal;
+  }
+  const parentThreadId = req.headers.get("x-codex-parent-thread-id")?.trim() ?? null;
 
   const recoveredTask = await maybeRecoverEncryptedTaskAndFallback({
-    requestContext, body: expanded.body, inboundWire, inboundSelector, threadSpawn, hasUnexpandedPreviousResponse,
+    requestContext, body, inboundWire, inboundSelector, parentThreadId, threadSpawn, hasUnexpandedPreviousResponse,
     resolvedConversationId, policyScope, agentTaskRecovery, shadowConversation, resolver,
     subagentFallbackModelEligibleAccountIdsForModel: initialFallback.subagentFallbackModelEligibleAccountIdsForModel,
-    parsed, setParsed: next => { parsed = next; }, route, unreadableEncryptedAgentTask,
+    parsed, setParsed: adoptParsedRequest, route, unreadableEncryptedAgentTask,
     credentialDomainWasRewritten, subagentFallbackSelected, subagentQuotaFailureModel,
   });
   if (recoveredTask instanceof Response) return recoveredTask;
   ({ route, unreadableEncryptedAgentTask, credentialDomainWasRewritten, subagentFallbackSelected, subagentQuotaFailureModel } = recoveredTask);
   const { recoveryFailureReason, recoveryAttempts } = recoveredTask;
   if (options.abortSignal?.aborted) return clientCancelledResponse();
-  const guardRefusal = enforcePostRecoveryEncryptedAndContinuationGuards({
-    body: expanded.body, parsed, route, inboundWire, options, logCtx, unreadableEncryptedAgentTask, recoveryFailureReason, recoveryAttempts, hasUnexpandedPreviousResponse,
+  const encryptedGuard = enforcePostRecoveryEncryptedGuards({
+    body, parsed, route, inboundWire, options, unreadableEncryptedAgentTask, recoveryFailureReason,
   });
-  if (guardRefusal) return guardRefusal; // includes previous_response_not_found refusal
-
+  if (encryptedGuard instanceof Response) return encryptedGuard;
+  const { officialApiComboAgentTask } = encryptedGuard;
   const clientRequestedStream = parsed.stream;
-  const validated = await normalizeAndValidatePreparedRoute({
+  const normalized = await applyPreparedRouteNormalization({ parsed, route, config, req, logCtx, options, inboundWire, policyScope });
+  if (normalized instanceof Response) return normalized;
+  const canonicalPrep = await finalizeCanonicalCodexTurnPreparation({
+    turn: options.codexPassthroughTurn, req, config, route, logCtx, inboundWire, translatorBudget: options.translatorBudget,
+    replayThreadId: expanded.replayThreadId, replayOwnerKey: expanded.replayOwnerKey,
+    skillsScopeKey: expanded.skillsSnapshotScopeKey ?? undefined,
+    previousParsed: parsed, modelOverride: parsed._wireModelOverride ?? route.modelId,
+    deferredGuidanceReasoning: normalized.deferredGuidanceReasoning, abortSignal: options.abortSignal,
+    deferredReplayFailure: expanded.deferredReplayFailure, strictReplay: expanded.strictReplay,
+    recoveryAttempts, linkTurn: options.linkTurn, linkExpansionBody: expanded.linkExpansionBody,
+    hasComboReplaySnapshot: options.comboReplaySnapshot !== undefined, hasUnexpandedPreviousResponse,
+    onPermissions: permissions => { admissionState.codexPassthroughPermissions = permissions; },
+    onCancelled: clientCancelledResponse,
+    onRecoveredInputUnavailable: () => unreadableEncryptedAgentTaskResponse("input_changed"),
+    adoptParsedRequest(next) {
+      adoptParsedRequest(next); body = next._rawBody;
+      options.translatorBudget.releaseRetained(toolBridgeRetainedBytes, { kind: "retained_collectors" });
+      toolBridgeMaps = buildToolBridgeMaps(next, options.translatorBudget);
+      rebindCacheDiagnosticBody(body, logCtx.cacheDiagnosticDraft);
+    },
+  });
+  if (!canonicalPrep.ok) return canonicalPrep.response;
+  const { codexPermissions, commitCanonicalEffects } = canonicalPrep;
+  hasUnexpandedPreviousResponse = canonicalPrep.hasUnexpandedPreviousResponse;
+  const continuationRefusal = enforcePostRecoveryContinuationGuards({ parsed, route, inboundWire, logCtx, recoveryAttempts, hasUnexpandedPreviousResponse });
+  if (continuationRefusal) return continuationRefusal;
+  const validated = validatePreparedRoutePostCanonical({
     parsed, route, config, req, logCtx, options, inboundWire, inboundSelector, policyScope, admissionScope, clientRequestedStream, translatorBudget: options.translatorBudget,
   });
   if (validated instanceof Response) return validated;
@@ -453,9 +495,12 @@ export async function prepareResponsesRequest(
     keyListedAtAdmission, admittedKeyListed, comboRouteAdmissions: resolver.comboRouteAdmissions, toolLoopPinnedRoutes: resolver.toolLoopPinnedRoutes,
     headers: finalAuth.headers, callerAuthHeaders: finalAuth.callerAuthHeaders,
     substituteMainCredential: finalAuth.substituteMainCredential, nativeBlue, aliasBlue,
-    inboundWire, turnMembership: expanded.turnMembership, commitSkillsSnapshot: expanded.commitSkillsSnapshot,
-    clientToolCatalogRestriction, replayPrincipal, toolBridgeMaps, responseStateOptions,
-    subagentQuotaFailureModel, subagentFallbackSelected, clientRequestedStream,
+    inboundWire, officialApiComboAgentTask, turnMembership: expanded.turnMembership,
+    commitSkillsSnapshot: expanded.commitSkillsSnapshot, codexPermissions, commitCanonicalEffects,
+    clientToolCatalogRestriction, replayPrincipal,
+    getParsed: () => parsed, adoptParsedRequest,
+    getToolBridgeMaps: () => toolBridgeMaps, setToolBridgeMaps: value => { toolBridgeMaps = value; },
+    responseStateOptions, subagentQuotaFailureModel, subagentFallbackSelected, parentThreadId, threadSpawn, clientRequestedStream,
   });
 }
 

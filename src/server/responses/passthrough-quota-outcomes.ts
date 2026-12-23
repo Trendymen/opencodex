@@ -11,7 +11,13 @@ import { wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
 import { isXaiGrokOAuth } from "../../providers/xai-privacy-mode";
 import type { OcxProviderConfig } from "../../types";
-import { sanitizePassthroughHeaders } from "../relay-passthrough-headers";
+import { relayWithAbort } from "../relay";
+import { codexLocalFailure, decideCodexLocalError } from "../../fork/codex-passthrough-local-errors";
+import type { CodexPassthroughPermissions } from "../../fork/codex-passthrough-contract";
+import type { createCodexPassthroughPrivateDelivery } from "../../fork/codex-passthrough-secrets";
+import type { createPassthroughResponsesDebugHelper } from "../../fork/inbound-response-debug";
+import type { createKimiDeliveryHandlers } from "../../fork/kimi-passthrough-response";
+import type { createPassthroughReasoningSummary } from "../../fork/passthrough-reasoning-summary";
 import { codexDenialOutcomeMeta, codexForwardTerminalOutcomeRecorder, codexQuotaOutcomeMeta, isFixedCodexAccount, shouldDeferCodexResetDerivedCooldown, shouldRetryCodexPoolAccountQuota, usesCodexForwardPoolAuth } from "./core-codex-account";
 import { consumeComboFailure } from "./core-combo-failure";
 import type { ResponsesAdmissionState, ResponsesRequestContext } from "./core-options";
@@ -25,7 +31,7 @@ import { isCodexWsPreludeProjection, isCodexWsQuotaObservedResponse, isCodexWsUp
 
 export type PassthroughDeliveryRequestState = Pick<
   PreparedResponsesRequest,
-  "parsed" | "route" | "subagentQuotaFailureModel" | "subagentFallbackAccountId" | "clientRequestedStream" | "translatorBudget" | "inboundWire"
+  "parsed" | "route" | "subagentQuotaFailureModel" | "subagentFallbackAccountId" | "clientRequestedStream" | "translatorBudget" | "substituteMainCredential" | "inboundWire"
 >;
 
 export type PassthroughDeliveryEffects = Pick<
@@ -43,6 +49,8 @@ export type PassthroughDeliveryExchange = Pick<
   | "providerExecutedCallTypes" | "declaredBareWireToolNames" | "recoverableBareCustomWireToolNames"
   | "rememberPassthroughResponse" | "noteInspectedPayload" | "normalizeFunctionCompletionJson"
   | "localUpstream" | "pool401OutcomeSettled" | "terminalOutcomeRecorded"
+  | "nestedExecRepairPlan" | "nestedExecRepairCoordinator" | "nestedExecInspection" | "inboundDebugObserver"
+  | "inboundDebugUsesRawTerminalRepairTap" | "isEventStream" | "notePlaintextClientTerminal"
 >;
 
 export type PassthroughDeliveryDeps = {
@@ -55,6 +63,12 @@ export type PassthroughDeliveryDeps = {
   nativeExchange: Omit<PassthroughDeliveryExchange, "request"> & {
     request: Pick<PassthroughDeliveryExchange["request"], "headers">;
   };
+  codexPermissions: CodexPassthroughPermissions | undefined;
+  privateDelivery: ReturnType<typeof createCodexPassthroughPrivateDelivery>;
+  debugHelper: ReturnType<typeof createPassthroughResponsesDebugHelper>;
+  kimiDelivery: ReturnType<typeof createKimiDeliveryHandlers>;
+  reasoningSummary: ReturnType<typeof createPassthroughReasoningSummary>;
+  inferResponsesMessagePhases: boolean;
 };
 
 export function providerKnownModels(provider: OcxProviderConfig): string[] {
@@ -166,17 +180,28 @@ export async function deliverPassthroughNonReplayableOrRedirect(args: {
   requestContext: Pick<ResponsesRequestContext, "logCtx" | "options">;
   requestState: Pick<PassthroughDeliveryRequestState, "route">;
   upstream: AbortController;
-  passthroughHeaderOptions: Parameters<typeof sanitizePassthroughHeaders>[1];
+  headers: Headers;
+  passthroughCt: string | null;
+  codexPermissions: CodexPassthroughPermissions | undefined;
+  privateDelivery: ReturnType<typeof createCodexPassthroughPrivateDelivery>;
 }): Promise<Response | undefined> {
   const { logCtx, options } = args.requestContext;
   const { route } = args.requestState;
-  const { upstreamResponse, upstream } = args;
+  const { upstreamResponse, upstream, headers, passthroughCt, codexPermissions, privateDelivery } = args;
   const terminalReplacement = isTerminalResetReplacement(upstreamResponse);
   const grokOAuth = isXaiGrokOAuth(route.providerName, route.provider);
-  if (terminalReplacement || (isNonReplayableResponse(upstreamResponse) && !isReplayRefusalResponse(upstreamResponse) && !wasPermanentAccountRefusal(upstreamResponse))) {
+  const localFailure = codexLocalFailure(upstreamResponse);
+  const comboPrivate = privateDelivery.comboArgs(passthroughCt, headers);
+  if (!upstreamResponse.ok && localFailure && decideCodexLocalError(codexPermissions, localFailure).kind === "gateway") {
+    return await privateDelivery.buildProtectedResponse(upstreamResponse, headers, () => relayWithAbort(upstreamResponse.body, upstream));
+  }
+  if ((terminalReplacement || (isNonReplayableResponse(upstreamResponse) && !isReplayRefusalResponse(upstreamResponse) && !wasPermanentAccountRefusal(upstreamResponse))) && codexPermissions?.redactUpstreamErrors !== false) {
     if (options.comboAttempt) {
       const comboCause: Pick<typeof logCtx, "causeHint"> = {};
-      const failure = await consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, grokOAuth);
+      const failureResult = await privateDelivery.runProtected(() =>
+        consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, grokOAuth, comboPrivate?.protect, comboPrivate?.headers, comboPrivate?.deadlines));
+      if (!failureResult.ok) return failureResult.failed;
+      const failure = failureResult.value;
       if (comboCause.causeHint) logCtx.causeHint = comboCause.causeHint;
       const response = await sanitizeNonReplayableUpstreamError(failure.response, upstream.signal, {
         terminalReplacement, grokOAuthLogCtx: grokOAuth ? logCtx : undefined,
@@ -189,10 +214,7 @@ export async function deliverPassthroughNonReplayableOrRedirect(args: {
     });
   }
   if (upstreamResponse.status >= 300 && upstreamResponse.status < 400) {
-    return new Response(upstreamResponse.body, {
-      status: upstreamResponse.status, statusText: upstreamResponse.statusText,
-      headers: sanitizePassthroughHeaders(upstreamResponse.headers, args.passthroughHeaderOptions),
-    });
+    return await privateDelivery.buildProtectedResponse(upstreamResponse, headers, () => upstreamResponse.body);
   }
   return undefined;
 }

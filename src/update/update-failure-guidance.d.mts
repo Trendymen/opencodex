@@ -11,6 +11,7 @@ export function npmUpdateFailureGuidance(failure: {
   rolledBack?: boolean;
   code?: string;
   snapshotDir?: string;
+  recoveryUnsafe?: boolean;
   pkgName: string;
   version?: string;
   tag?: string;

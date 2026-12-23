@@ -1,4 +1,5 @@
 import { normalizeProxyAddress, parseDashboardTrustedProxy } from "../config/dashboard-trusted-proxy";
+import { carryCodexPassthroughResponse } from "../fork/codex-passthrough-turn";
 import type { LeaseAdmissionKey } from "../lib/link-lease-keys";
 import type { OcxConfig } from "../types";
 
@@ -298,16 +299,17 @@ export function managementCorsHeaders(req?: Request, config?: OcxConfig): Record
   return headers;
 }
 
-export function withCors(response: Response, req: Request, config: RequestPolicyView): Response {
+export function withCors(response: Response, req: Request, config: RequestPolicyView, enabled = true): Response {
+  if (!enabled) return response;
   const headers = new Headers(response.headers);
   for (const [name, value] of Object.entries(corsHeaders(req, config))) {
     headers.set(name, value);
   }
-  return new Response(response.body, {
+  return carryCodexPassthroughResponse(response, new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
     headers,
-  });
+  }));
 }
 
 export function withManagementCors(response: Response, req: Request, config: OcxConfig): Response {

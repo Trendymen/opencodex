@@ -18,8 +18,8 @@ import { contextPrincipalIdOf } from "../auth-cors";
 import { isThreadSpawnRequest } from "../effort-policy";
 import { parseSyntheticRowId } from "../fast-row";
 import { providerCapabilityRefusal } from "../provider-capability-refusal";
-import { readIngressJsonBody } from "../internal-json-request";
-import { resolveInboundBodyLimitBytes } from "../request-decompress";
+import { admitParsedJsonRequestBody, readJsonRequestBody, resolveInboundBodyLimitBytes, takeParsedRequestBody } from "../request-decompress";
+import { captureAttachedCodexSource, codexSourceDecodeOptions } from "../../fork/codex-passthrough-request";
 import { observeCacheDiagnosticInbound, type RequestLogContext } from "../request-log";
 import { promotePromptCacheKeySession, sessionLaneIdFromRequest } from "../request-log-conversation";
 import { redactHostedImageDisplayPaths } from "../responses-hosted-image-display";
@@ -87,7 +87,14 @@ async function readIngressBodyAndProvenance(
   const { options, config, req, logCtx } = requestContext;
   let body: unknown;
   try {
-    body = await readIngressJsonBody(req, options.translatorBudget, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes));
+    const limit = resolveInboundBodyLimitBytes(config.maxInboundBodyBytes);
+    const attached = takeParsedRequestBody(req);
+    if (attached) {
+      body = admitParsedJsonRequestBody(attached.body, limit, options.translatorBudget);
+      if (!captureAttachedCodexSource(options.codexPassthroughTurn, body, options.translatorBudget, req, options.abortSignal)) return clientCancelledResponse();
+    } else {
+      body = await readJsonRequestBody(req, options.translatorBudget, limit, codexSourceDecodeOptions(options.codexPassthroughTurn, options.translatorBudget, req));
+    }
   } catch (err) {
     if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
     return decodeRequestErrorResponse(err, "responses");

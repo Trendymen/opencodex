@@ -4,10 +4,17 @@ import {
   isValidProviderName,
   modelDisplayNamesConfigError,
   normalizeAutoReviewModelOverrides,
+  saveConfigPreservingClaudeCode,
   validateConfigCandidate,
   withConfigMutationLockSync,
 } from "../../config";
+import { ConfigWritePublishedError } from "../../config/persist-unlocked";
 import { carryModelCapabilityProbes, mergeModelCapabilities, providerEmptyToolOutputConfigError } from "../../config/provider-validation";
+import {
+  carryProviderForkPostFields,
+  normalizeProviderForkPostFields,
+  sampleProviderForkPostFields,
+} from "../../fork/provider-management-fields";
 import { providerDestinationResolvedError } from "../../lib/destination-policy";
 import { reconcileLiveStateStores } from "../../lib/state-store-registrations";
 import { enrichProviderFromCatalog } from "../../oauth/key-providers";
@@ -38,7 +45,7 @@ import { applyProviderPinFields } from "./provider-pin-fields";
 import { providerAliasOverlayOwnershipError, providerTransportValidationCandidate, restorePersistedAliasOverlays } from "./provider-routes-support";
 import { isPlainRecord, stripRegistryOnlyStaticHeaders } from "./request-input";
 
-function validateProviderInput(config: OcxConfig, name: string, rawProvider: Record<string, unknown>) {
+function validateProviderInput(config: OcxConfig, name: string, rawProvider: Record<string, unknown>, isReplay = false) {
   const credentialResponse = providerGcpCredentialInputResponse(rawProvider);
   if (credentialResponse) return credentialResponse;
   // Reject canonical-row clears before normalization hides their ownership.
@@ -47,7 +54,7 @@ function validateProviderInput(config: OcxConfig, name: string, rawProvider: Rec
   }
   const existing = config.providers[name];
   const aliasOwnershipError = providerAliasOverlayOwnershipError(rawProvider, existing);
-  if (aliasOwnershipError) return jsonResponse({ error: aliasOwnershipError }, 400);
+  if (aliasOwnershipError) return jsonResponse({ error: aliasOwnershipError }, isReplay ? 409 : 400);
   const transportCandidate = providerTransportValidationCandidate(rawProvider);
   const transport = transportCandidate as unknown as OcxProviderConfig;
   preserveAnthropicInstanceMarker(name, transport, existing);
@@ -69,6 +76,7 @@ function validateProviderInput(config: OcxConfig, name: string, rawProvider: Rec
   if (catalogCapabilityError) return jsonResponse({ error: catalogCapabilityError }, 400);
   const prov = stripCodexRuntimeProviderFields(transport);
   if (prov && prov.upstreamHttpVersion === null) delete prov.upstreamHttpVersion;
+  normalizeProviderForkPostFields(prov);
   if (!name || !prov?.adapter || !prov?.baseUrl) {
     return jsonResponse({ error: "name, provider.adapter and provider.baseUrl are required" }, 400);
   }
@@ -207,33 +215,42 @@ function restoreProviderMetadata(
   if (pinError) return jsonResponse({ error: pinError }, 400);
 }
 
-interface ProviderUpsert {
-  name: string;
-  prov: OcxProviderConfig;
-  rawProvider: Record<string, unknown>;
-  setDefault: boolean;
-  submittedModelContextTiers: boolean;
-  overwriteSample: ReturnType<typeof sampleProviderOverwrite>;
-}
-
 function persistProvider(
   config: OcxConfig,
-  input: ProviderUpsert,
+  name: string,
+  rawProvider: Record<string, unknown>,
+  setDefault: unknown,
   save: (config: OcxConfig) => void,
-): { error: string } | { removedCredentials: string[] } {
-  const { name, prov, rawProvider, setDefault, submittedModelContextTiers, overwriteSample } = input;
-  const latest = config.providers[name];
-  // Stage new-registration discovery state in a draft until validation passes.
-  const registrationDraft = !latest ? {
-    ...config,
-    ...(config.modelDiscovery === undefined ? {} : { modelDiscovery: structuredClone(config.modelDiscovery) }),
-  } : undefined;
-  initializeProviderModelSelection(name, prov, latest, registrationDraft ?? config);
-  const candidate = stripRegistryOnlyStaticHeaders(name, prov);
+): Response | { removedCredentials: string[]; savedProvider: OcxProviderConfig } {
   return withConfigMutationLockSync(() => {
-    const live = config.providers[name];
+    const replayed = validateProviderInput(config, name, rawProvider, true);
+    if (replayed instanceof Response) return replayed;
+    const { existing: live, prov: replayProv } = replayed;
+    if (setDefault !== undefined && typeof setDefault !== "boolean") {
+      return jsonResponse({ error: "setDefault must be a boolean" }, 400);
+    }
+    if (setDefault === true && replayProv.disabled) {
+      return jsonResponse({ error: "cannot set a disabled provider as default", code: "default_provider_disabled" }, 400);
+    }
+    const submitted = new Set(Object.keys(replayProv));
+    const submittedModelContextTiers = submitted.has("modelContextTiers");
+    const forkPostSample = sampleProviderForkPostFields(replayProv);
+    const overwriteSample = sampleProviderOverwrite(replayProv);
+    enrichProviderFromCatalog(name, replayProv);
+    carryProviderSettings(replayProv, rawProvider, live, overwriteSample);
+    carryEditorFields(replayProv, submitted, live, live, overwriteSample);
+    carryProviderForkPostFields(replayProv, live, forkPostSample);
+    const metadataError = restoreProviderMetadata(name, replayProv, rawProvider, live, overwriteSample);
+    if (metadataError) return metadataError;
+    // Stage new-registration discovery state in a draft until validation passes.
+    const registrationDraft = !live ? {
+      ...config,
+      ...(config.modelDiscovery === undefined ? {} : { modelDiscovery: structuredClone(config.modelDiscovery) }),
+    } : undefined;
+    initializeProviderModelSelection(name, replayProv, live, registrationDraft ?? config);
+    const candidate = stripRegistryOnlyStaticHeaders(name, replayProv);
     const markerError = anthropicInstancePublicationError(name, candidate, live);
-    if (markerError) return { error: markerError };
+    if (markerError) return jsonResponse({ error: markerError }, 409);
     const liveTiers = live?.modelContextTiers;
     if (submittedModelContextTiers && liveTiers) {
       candidate.modelContextTiers = Object.assign(Object.create(null), liveTiers, candidate.modelContextTiers ?? {});
@@ -245,31 +262,36 @@ function persistProvider(
     preserveOmittedLiveProviderFields(candidate, rawProvider, live);
     const preset = getProviderRegistryEntry(name);
     const ladderError = carryUserReasoningLadders(candidate, rawProvider,
-      providerOverwriteKeepsDestination(prov, live, overwriteSample) ? live : undefined,
+      providerOverwriteKeepsDestination(replayProv, live, overwriteSample) ? live : undefined,
       preset && providerConfigSeed(preset).modelReasoningEfforts);
-    if (ladderError) return { error: ladderError };
+    if (ladderError) return jsonResponse({ error: ladderError }, 400);
     const draft = {
       ...(registrationDraft ?? config),
       providers: { ...config.providers, [name]: candidate },
-      ...(setDefault ? { defaultProvider: name } : {}),
+      ...(setDefault === true ? { defaultProvider: name } : {}),
     };
     const validation = validateConfigCandidate(draft);
-    if (!validation.ok) return { error: validation.error };
+    if (!validation.ok) return jsonResponse({ error: validation.error }, 400);
 
     let removedCredentials: string[] = [];
-    commitProviderPatch(config, () => {
-      if (registrationDraft) {
-        for (const key of ["modelDiscovery", "disabledModels"] as const) {
-          if (Object.hasOwn(registrationDraft, key)) Object.defineProperty(config, key, {
-            value: registrationDraft[key], writable: true, enumerable: true, configurable: true,
-          });
+    try {
+      commitProviderPatch(config, () => {
+        if (registrationDraft) {
+          for (const key of ["modelDiscovery", "disabledModels"] as const) {
+            if (Object.hasOwn(registrationDraft, key)) Object.defineProperty(config, key, {
+              value: registrationDraft[key], writable: true, enumerable: true, configurable: true,
+            });
+          }
         }
-      }
-      removedCredentials = snapshotProviderGcpCredentialMarkers(name, config.providers[name]);
-      config.providers[name] = candidate;
-      if (setDefault) config.defaultProvider = name;
-    }, save);
-    return { removedCredentials };
+        removedCredentials = snapshotProviderGcpCredentialMarkers(name, config.providers[name]);
+        config.providers[name] = candidate;
+        if (setDefault === true) config.defaultProvider = name;
+      }, save);
+    } catch (error) {
+      if (error instanceof ConfigWritePublishedError) clearPassiveKeyLimits(name);
+      throw error;
+    }
+    return { removedCredentials, savedProvider: candidate };
   });
 }
 
@@ -287,43 +309,29 @@ export async function upsertProvider(ctx: ManagementContext): Promise<Response> 
   const rawProvider = body.provider;
   const parsed = validateProviderInput(config, name, rawProvider);
   if (parsed instanceof Response) return parsed;
-  const { existing, prov } = parsed;
-
-  // Canonical openai still runs the resolver: only Clash fake-IP (198.18.0.0/15)
-  // answers are ignored; loopback/RFC1918/metadata/mixed sets still fail.
-  const allowBenchmarkAddresses = name === "openai" && isCanonicalOpenAiForwardProvider(prov);
-  const resolvedError = await providerDestinationResolvedError(name, prov, { allowBenchmarkAddresses });
-  if (resolvedError) return jsonResponse({ error: resolvedError }, 400);
+  const { prov } = parsed;
   if (body.setDefault !== undefined && typeof body.setDefault !== "boolean") {
     return jsonResponse({ error: "setDefault must be a boolean" }, 400);
   }
   if (body.setDefault === true && prov.disabled) {
     return jsonResponse({ error: "cannot set a disabled provider as default", code: "default_provider_disabled" }, 400);
   }
-  // Registry enrichment fills omitted fields, so sample ownership before applying defaults.
-  const submitted = new Set(Object.keys(prov));
-  const overwriteSample = sampleProviderOverwrite(prov);
-  enrichProviderFromCatalog(name, prov);
-  const { saveConfigPreservingClaudeCode: save } = await import("../../config");
 
-  // A PATCH can update the live row while DNS and imports are pending.
-  const live = config.providers[name];
-  carryProviderSettings(prov, rawProvider, live, overwriteSample);
-  carryEditorFields(prov, submitted, existing, live, overwriteSample);
-  const metadataError = restoreProviderMetadata(name, prov, rawProvider, live, overwriteSample);
-  if (metadataError) return metadataError;
-  const result = persistProvider(config, {
-    name, prov, rawProvider, overwriteSample,
-    setDefault: body.setDefault === true,
-    submittedModelContextTiers: submitted.has("modelContextTiers"),
-  }, deps.saveConfigPreservingClaudeCode ?? save);
-  if ("error" in result) return jsonResponse({ error: result.error }, 400);
+  // Canonical openai still runs the resolver: only Clash fake-IP (198.18.0.0/15)
+  // answers are ignored; loopback/RFC1918/metadata/mixed sets still fail.
+  const allowBenchmarkAddresses = name === "openai" && isCanonicalOpenAiForwardProvider(prov);
+  const resolvedError = await providerDestinationResolvedError(name, prov, { allowBenchmarkAddresses });
+  if (resolvedError) return jsonResponse({ error: resolvedError }, 400);
+
+  const result = persistProvider(config, name, rawProvider, body.setDefault, deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode);
+  if (result instanceof Response) return result;
+  const savedProv = result.savedProvider;
   clearPassiveKeyLimits(name);
   cleanupRemovedGcpCredentials(result.removedCredentials);
   reconcileLiveStateStores();
-  if (prov.apiKey && prov.apiKeyPool) {
+  if (savedProv.apiKey && savedProv.apiKeyPool) {
     const { addProviderApiKey } = await import("../../providers/api-keys");
-    addProviderApiKey(config, name, prov.apiKey);
+    addProviderApiKey(config, name, savedProv.apiKey);
   }
   const { clearModelCache } = await import("../../codex/model-cache");
   clearModelCache(name);

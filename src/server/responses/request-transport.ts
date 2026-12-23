@@ -49,7 +49,7 @@ const OAUTH_401_REPLAY_PROVIDERS = new Set([
 
 type PrepareTransportRequestState = Pick<
   PreparedResponsesRequest,
-  | "route" | "parsed" | "inboundWire" | "selectedForwardHeaders" | "substituteMainCredential"
+  | "route" | "parsed" | "inboundWire" | "officialApiComboAgentTask" | "selectedForwardHeaders" | "substituteMainCredential"
   | "translatorBudget" | "completedToolBlocks" | "inboundSelector" | "admissionScope"
 >;
 

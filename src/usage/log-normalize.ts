@@ -76,6 +76,7 @@ import {
 import type { UpstreamCondition } from "../lib/upstream-condition";
 import {
   errorDetailFor,
+  isUpstreamHttpStatus,
   normalizeLogErrorCode,
 } from "./error-detail";
 import type {
@@ -198,6 +199,7 @@ export function usageAttemptCount(entry: Pick<PersistedUsageEntry, "attempts" | 
 export interface PersistedUsageAttempt extends InferenceProviderFields {
   /** Set when the ledger row had no room for every attempt. The usage then has no price of its own. */
   merged?: FoldedUsageAttempts;
+  upstreamHttpStatus?: number;
   ordinal: number;
   provider: string;
   /** Absent on historic attempts and routes whose subscription attribution is unknown. */
@@ -320,6 +322,7 @@ export interface PersistedUsageEntry extends LinkRequestLogCarrier, DaybreakProg
   requestKind?: "alpha_search" | "advisor";
   /** Existing Claude classifier decision; absent on unattributed traffic and older rows. */
   classifierStage?: ClaudeClassifierStage;
+  upstreamHttpStatus?: number;
   requestedAlias?: string;
   requestId: string;
   /** Best-effort classified client; absent only for records predating attribution. */
@@ -332,8 +335,7 @@ export interface PersistedUsageEntry extends LinkRequestLogCarrier, DaybreakProg
   provider: string;
   model: string;
   surface?: "claude" | "claude-desktop" | "grok";
-  /** Matched configured key id; absent for environment/loopback admissions and
-   *  for every row written before attribution existed. */
+  /** Matched configured key id. May be present on a loopback row with Relay attribution. */
   apiKeyId?: string;
   admissionKind?: "configured" | "environment" | "loopback";
   /** Provider the request was routed to, unlike `provider` only for a Codex account namespace (`openai-<namespace>`
@@ -782,6 +784,7 @@ function normalizeUsageAttempt(raw: unknown): PersistedUsageAttempt | null {
       : {}),
     adapter: attempt.adapter,
     status: attempt.status,
+    ...(isUpstreamHttpStatus(attempt.upstreamHttpStatus) ? { upstreamHttpStatus: attempt.upstreamHttpStatus } : {}),
     durationMs: attempt.durationMs,
     // Absent by default; only the literal `true` marker survives the round trip.
     ...(attempt.streamAborted === true ? { streamAborted: true } : {}),
@@ -1101,6 +1104,7 @@ export function normalizeUsageEntry(entry: PersistedUsageEntry): PersistedUsageE
     ...(tierOutcome ? { tierOutcome } : {}),
     ...inferenceProviderField(entry),
     status: entry.status,
+    ...(isUpstreamHttpStatus(entry.upstreamHttpStatus) ? { upstreamHttpStatus: entry.upstreamHttpStatus } : {}),
     durationMs: entry.durationMs,
     ...(isNonNegativeFiniteNumber(entry.firstOutputMs)
       ? { firstOutputMs: entry.firstOutputMs }

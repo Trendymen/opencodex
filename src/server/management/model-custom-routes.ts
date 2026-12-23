@@ -36,6 +36,7 @@ import {
 
 import { encodedModelIdCollides, routedSlug, slugEquals, slugEquivalenceKey } from "../../providers/slug-codec";
 import { knownModelIdsForProvider } from "../../router";
+import { customModelsCandidateError, knownCustomModelProjection } from "../../config/custom-models";
 
 
 
@@ -85,6 +86,18 @@ import { dispatchManagementRoute } from "./route-dispatcher";
 import type { ModelRouteShared } from "./model-route-support";
 import { arrivalState, modelIdList, readDefaultReasoningEffort, readInputModalities, readReasoningEfforts, summarizeExportedModels, MODEL_ID_LIST_ERROR, DeclaredInputModality } from "./model-route-support";
 
+const CUSTOM_MODEL_TOOL_MODES = new Set(["code_mode_only", "shell"]);
+
+function readPostedCustomModelToolMode(
+  body: Record<string, unknown>,
+): { value?: "code_mode_only" | "shell"; error?: string } {
+  if (!Object.hasOwn(body, "codexToolMode")) return {};
+  if (typeof body.codexToolMode !== "string" || !CUSTOM_MODEL_TOOL_MODES.has(body.codexToolMode)) {
+    return { error: "codexToolMode must be code_mode_only or shell" };
+  }
+  return { value: body.codexToolMode as "code_mode_only" | "shell" };
+}
+
 async function handleModelRoute0(shared: ModelRouteShared): Promise<Response | null> {
   const ctx = shared.ctx;
   const { req, url, config, deps, convergeCodexCatalog, syncClaudeAgentDefsBestEffort } = ctx;
@@ -94,14 +107,30 @@ if (url.pathname === "/api/custom-models" && req.method === "POST") {
     try { parsedBody = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
     if (!isPlainRecord(parsedBody)) return jsonResponse({ error: "invalid JSON body" }, 400);
     const body = parsedBody;
-    const provider = typeof body.provider === "string" ? body.provider.trim() : "";
-    const modelId = typeof body.modelId === "string" ? body.modelId.trim() : "";
-    if (!provider || !modelId) return jsonResponse({ error: "provider and modelId are required" }, 400);
+    if (typeof body.provider !== "string" || body.provider.length === 0 || body.provider !== body.provider.trim()
+      || typeof body.modelId !== "string" || body.modelId.length === 0 || body.modelId !== body.modelId.trim()) {
+      return jsonResponse({ error: "provider and modelId must be non-empty trimmed strings" }, 400);
+    }
+    const provider = body.provider;
+    const modelId = body.modelId;
     if (!isValidProviderName(provider)) return jsonResponse({ error: "invalid provider name" }, 400);
     if (!hasOwnProvider(config.providers, provider)) return jsonResponse({ error: "provider not configured" }, 404);
-    const displayName = typeof body.displayName === "string" && body.displayName.trim() ? body.displayName.trim() : undefined;
-    if (displayName?.includes("/")) return jsonResponse({ error: "displayName must not contain /" }, 400);
-    const contextWindow = typeof body.contextWindow === "number" && body.contextWindow > 0 ? Math.floor(body.contextWindow) : undefined;
+    let displayName: string | undefined;
+    if (Object.hasOwn(body, "displayName")) {
+      if (typeof body.displayName !== "string" || body.displayName.length === 0
+        || body.displayName !== body.displayName.trim() || body.displayName.includes("/")) {
+        return jsonResponse({ error: "displayName must be a non-empty trimmed string without /" }, 400);
+      }
+      displayName = body.displayName;
+    }
+    let contextWindow: number | undefined;
+    if (Object.hasOwn(body, "contextWindow")) {
+      if (typeof body.contextWindow !== "number" || !Number.isFinite(body.contextWindow)
+        || !Number.isInteger(body.contextWindow) || body.contextWindow <= 0) {
+        return jsonResponse({ error: "contextWindow must be a positive integer" }, 400);
+      }
+      contextWindow = body.contextWindow;
+    }
     const modalities = readInputModalities(body.inputModalities);
     if (modalities.error) return jsonResponse({ error: modalities.error }, 400);
     const inputModalities = modalities.values;
@@ -109,6 +138,8 @@ if (url.pathname === "/api/custom-models" && req.method === "POST") {
     if (reasoning.error) return jsonResponse({ error: reasoning.error }, 400);
     const defaultEffort = readDefaultReasoningEffort(body.defaultReasoningEffort, reasoning.values);
     if (defaultEffort.error) return jsonResponse({ error: defaultEffort.error }, 400);
+    const toolMode = readPostedCustomModelToolMode(body);
+    if (toolMode.error) return jsonResponse({ error: toolMode.error }, 400);
     const existing = config.customModels ?? [];
     const newSlug = routedSlug(provider, modelId);
     if (existing.some(cm => routedSlug(cm.provider, cm.modelId) === newSlug)) {
@@ -127,13 +158,16 @@ if (url.pathname === "/api/custom-models" && req.method === "POST") {
       ...(inputModalities && inputModalities.length > 0 ? { inputModalities } : {}),
       ...(reasoning.values !== undefined ? { reasoningEfforts: reasoning.values } : {}),
       ...(defaultEffort.value ? { defaultReasoningEffort: defaultEffort.value } : {}),
+      ...(toolMode.value ? { codexToolMode: toolMode.value } : {}),
       addedAt: new Date().toISOString(),
     };
+    const entryError = customModelsCandidateError([entry]);
+    if (entryError) return jsonResponse({ error: entryError }, 400);
     config.customModels = [...existing, entry];
     persistConfig(config);
     const catalogRefresh = await convergeCodexCatalog();
     const notices = newReasoningLevelNotices(config, provider, modelId, reasoning.values);
-    return jsonResponse({ ...entry, ...(notices.length ? { notices } : {}), catalogRefresh }, 201);
+    return jsonResponse({ ...knownCustomModelProjection(entry), ...(notices.length ? { notices } : {}), catalogRefresh }, 201);
   }
   return null;
 }
@@ -154,16 +188,31 @@ if (customPutMatch && req.method === "PUT") {
     const idx = list.findIndex(cm => cm.id === id);
     if (idx === -1) return jsonResponse({ error: "not found" }, 404);
     const cm = { ...list[idx] };
-    if (typeof body.modelId === "string" && body.modelId.trim()) {
-      cm.modelId = body.modelId.trim();
+    if (Object.hasOwn(body, "modelId")) {
+      if (typeof body.modelId !== "string" || body.modelId.length === 0 || body.modelId !== body.modelId.trim()) {
+        return jsonResponse({ error: "modelId must be a non-empty trimmed string" }, 400);
+      }
+      cm.modelId = body.modelId;
     }
-    if (body.displayName !== undefined) {
-      const dn = typeof body.displayName === "string" ? body.displayName.trim() : "";
-      if (dn.includes("/")) return jsonResponse({ error: "displayName must not contain /" }, 400);
-      cm.displayName = dn || undefined;
+    if (Object.hasOwn(body, "displayName")) {
+      if (body.displayName === "") {
+        cm.displayName = undefined;
+      } else if (typeof body.displayName !== "string" || body.displayName !== body.displayName.trim()
+        || body.displayName.includes("/")) {
+        return jsonResponse({ error: "displayName must be a trimmed string without /, or empty to clear" }, 400);
+      } else {
+        cm.displayName = body.displayName;
+      }
     }
-    if (body.contextWindow !== undefined) {
-      cm.contextWindow = typeof body.contextWindow === "number" && body.contextWindow > 0 ? Math.floor(body.contextWindow) : undefined;
+    if (Object.hasOwn(body, "contextWindow")) {
+      if (body.contextWindow === null) {
+        cm.contextWindow = undefined;
+      } else if (typeof body.contextWindow !== "number" || !Number.isFinite(body.contextWindow)
+        || !Number.isInteger(body.contextWindow) || body.contextWindow <= 0) {
+        return jsonResponse({ error: "contextWindow must be a positive integer, or null to clear" }, 400);
+      } else {
+        cm.contextWindow = body.contextWindow;
+      }
     }
     if (body.inputModalities !== undefined) {
       const edited = readInputModalities(body.inputModalities);
@@ -183,9 +232,18 @@ if (customPutMatch && req.method === "PUT") {
       }
     }
     if (body.defaultReasoningEffort !== undefined) {
-      const edited = readDefaultReasoningEffort(body.defaultReasoningEffort, cm.reasoningEfforts);
+      const edited = readDefaultReasoningEffort(body.defaultReasoningEffort, cm.reasoningEfforts, true);
       if (edited.error) return jsonResponse({ error: edited.error }, 400);
       cm.defaultReasoningEffort = edited.value;
+    }
+    if (Object.hasOwn(body, "codexToolMode")) {
+      if (body.codexToolMode === null) {
+        delete cm.codexToolMode;
+      } else if (typeof body.codexToolMode === "string" && CUSTOM_MODEL_TOOL_MODES.has(body.codexToolMode)) {
+        cm.codexToolMode = body.codexToolMode as "code_mode_only" | "shell";
+      } else {
+        return jsonResponse({ error: "codexToolMode must be code_mode_only, shell, or null" }, 400);
+      }
     }
     // Mirror of the POST invariant: a default only survives as a member of the final ladder.
     // Without this, a ladder shrink/clear on a row that was created with a default leaves a
@@ -197,22 +255,27 @@ if (customPutMatch && req.method === "PUT") {
         cm.defaultReasoningEffort = undefined;
       }
     }
-    const updatedSlug = routedSlug(cm.provider, cm.modelId);
-    if (list.some((other, i) => i !== idx && routedSlug(other.provider, other.modelId) === updatedSlug)) {
-      return jsonResponse({ error: "duplicate model" }, 409);
-    }
-    const known = knownModelIdsForProvider(cm.provider, config.providers[cm.provider], {
-      customModels: list.filter((_, i) => i !== idx),
-    });
-    if (encodedModelIdCollides(cm.modelId, known)) {
-      return jsonResponse({ error: "ambiguous model id" }, 409);
+    const rowError = customModelsCandidateError([cm]);
+    if (rowError) return jsonResponse({ error: rowError }, 400);
+    const identityChanged = cm.modelId !== list[idx]!.modelId;
+    if (identityChanged) {
+      const updatedSlug = routedSlug(cm.provider, cm.modelId);
+      if (list.some((other, i) => i !== idx && routedSlug(other.provider, other.modelId) === updatedSlug)) {
+        return jsonResponse({ error: "duplicate model" }, 409);
+      }
+      const known = knownModelIdsForProvider(cm.provider, config.providers[cm.provider], {
+        customModels: list.filter((_, i) => i !== idx),
+      });
+      if (encodedModelIdCollides(cm.modelId, known)) {
+        return jsonResponse({ error: "ambiguous model id" }, 409);
+      }
     }
     list[idx] = cm;
     config.customModels = list;
     persistConfig(config);
     const catalogRefresh = await convergeCodexCatalog();
     const notices = body.reasoningEfforts === undefined ? [] : newReasoningLevelNotices(config, cm.provider, cm.modelId, cm.reasoningEfforts);
-    return jsonResponse({ ...cm, ...(notices.length ? { notices } : {}), catalogRefresh });
+    return jsonResponse({ ...knownCustomModelProjection(cm), ...(notices.length ? { notices } : {}), catalogRefresh });
   }
   return null;
 }
