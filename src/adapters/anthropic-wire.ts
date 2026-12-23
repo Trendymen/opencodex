@@ -26,6 +26,7 @@ import {
 import { parseDataUrl } from "./image";
 import { createAnthropicInputSchemaNormalizer } from "./anthropic-input-schema";
 import { identifyRoutedModel } from "./identity";
+import { appendRoutedProgressContract, hasRoutedProgressContract, neutralizeRoutedChannelInstructions } from "../fork/routed-progress-contract";
 import { redactSecretString } from "../lib/redact";
 import {
   CLAUDE_CODE_HEADERS,
@@ -842,8 +843,9 @@ export function messagesToAnthropicFormat(
       callIds.reserve((message as OcxToolResultMessage).toolCallId);
     }
   }
+  const declaredTools = anthropicDeclaredTools(parsed);
   const toolCatalogNudge = buildNonOpenAIToolCatalogNudgeForTools(
-    anthropicDeclaredTools(parsed),
+    declaredTools,
     undefined,
     tool => toolNames.toWire(namespacedToolName(tool.namespace, tool.name)),
   );
@@ -884,6 +886,14 @@ export function messagesToAnthropicFormat(
     ? [...proxySystemPrompt.map(({ suffix }) => suffix.trimStart()), ...toolGuidance]
       .map(text => identifyRoutedModel(text, parsed.modelId)).filter(Boolean)
     : normalized;
+  if (toolCatalogNudge && declaredTools.some(tool => tool.advisor !== true)) {
+    for (let i = 0; i < callerSystem.length; i++) callerSystem[i] = neutralizeRoutedChannelInstructions(callerSystem[i]);
+    for (let i = 0; i < system.length; i++) system[i] = neutralizeRoutedChannelInstructions(system[i]);
+    if (![...callerSystem, ...system].some(hasRoutedProgressContract)) {
+      const last = system.length - 1;
+      system[last] = appendRoutedProgressContract(system[last]);
+    }
+  }
   const messages: unknown[] = [];
 
   for (let i = 0; i < parsed.context.messages.length; i++) {

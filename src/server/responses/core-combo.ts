@@ -2,6 +2,7 @@ import { advisorPlanRootConfig } from "./advisor-plan-slot";
 import { admitsHostedAdvisor, scopedAnthropicServerTools } from "../messages-native-scope";
 import { selectResponseReplayOwner } from "./replay-owner";
 import { isPlaintextV2AgentMessagesEnabled } from "../../config/multi-agent-surface";
+import { createOfficialApiComboFallbackPolicy, filterComboRecoveryEligible } from "../../fork/official-openai-combo-agent-task";
 import { comboLogLabel, comboTargetLogLabel } from "../../combos/resolve";
 import { targetSpeedTiersForCombo } from "../../combos/speed";
 import { clientFacingModelLabel, clientFacingModelText } from "../../lib/error-destination";
@@ -30,13 +31,11 @@ import { admissionMayUseMeteredComboTargets, admissionModelDeniedResponse, Admis
 import { recordAttemptRequestedEffort } from "../request-log";
 import { bindLinkTurnChild, failLinkTurnExpansion, markLinkTurnMissing, observeLinkTurnExpansion } from "../link-turn";
 import { isRequestExecutionBudget } from "../../lib/request-execution-budget";
-import { deriveSendBudgetScope } from "./combo-send-budget-scope";
+import { deriveSendBudgetScope, comboExecutionBudgetPolicy, comboTargetSendBudget } from "./combo-send-budget-scope";
 // The wrapper this PR extracted used to export `deriveSendBudgetScope` from this module;
 // the re-export keeps every existing named import of it working while internal calls
 // read the extracted implementation (#9163 review: preserve public exports).
-export { deriveSendBudgetScope } from "./combo-send-budget-scope";
-import { comboExecutionBudgetPolicy, comboTargetSendBudget } from "./combo-send-budget-scope";
-export { COMBO_TARGET_BASE_SENDS, comboExecutionBudgetPolicy, comboTargetSendBudget } from "./combo-send-budget-scope";
+export { COMBO_TARGET_BASE_SENDS, comboExecutionBudgetPolicy, comboTargetSendBudget, deriveSendBudgetScope } from "./combo-send-budget-scope";
 import type { OcxComboDefaultEffort, OcxConfig, OcxUsage } from "../../types";
 import type { RequestLogContext } from "../request-log";
 import type { HandleResponsesOptions, ResponsesDispatchers, ConsumedComboFailure } from "./core-options";
@@ -166,7 +165,9 @@ import {
   streamingIncompleteResponse,
 } from "./context-overflow";
 import { mandatoryResponsesReasoningReplayUnavailable } from "./core-replay";
-import { carryReplayRefusalToClient, isReplayRefusalCode, settleOperatorReplacement, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../lib/upstream-retry";
+import { carryReplayRefusalToClient, isReplayRefusalCode, isReplayRefusalResponse, settleOperatorReplacement, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../lib/upstream-retry";
+import { carryCodexPassthroughResponse, codexPassthroughResponsePermissions, codexPassthroughRequestSource } from "../../fork/codex-passthrough-turn";
+import { bindCodexRequestHistory, linkCodexRequestReplay } from "../../fork/codex-passthrough-source";
 import { createComboProtocolLanes, dispatchNativeComboChild } from "./core-combo-native";
 import { createJevModelInvoker } from "./jev-model-invoke";
 import { comboRequestedEffortLabel } from "./combo-requested-effort";
@@ -253,6 +254,7 @@ export async function executeComboResponses(
   const strictReplay = options.plaintextV2Decision ?? isPlaintextV2AgentMessagesEnabled(config);
   const { replayOwnerKey, replayConnectionScope } = selectResponseReplayOwner(strictReplay, replayPrincipal.clientPrincipalId, inboundOwnThreadId, options);
   const body = expandPreviousResponseInput(rawBody, strictReplay ? inboundOwnThreadId : inboundClientThreadId, replayOwnerKey);
+  bindCodexRequestHistory(codexPassthroughRequestSource(options.codexPassthroughTurn), body);
   const replayFailure = previousResponseReplayFailure(body);
   if (replayFailure?.reason === "scope_mismatch") {
     console.warn("[opencodex] refusing continuation because the client task scope does not match replay state");
@@ -329,6 +331,7 @@ export async function executeComboResponses(
     }
   };
   const adoptFailedChildLog = (childLog: RequestLogContext): void => {
+    delete logCtx.upstreamHttpStatus;
     adoptComboFailureLog(logCtx, childLog, comboId, responseModel);
     if (requestedModel !== responseModel) {
       projectLocalModelRefusalLog(logCtx, clientModelLabel);
@@ -337,15 +340,20 @@ export async function executeComboResponses(
     }
   };
 
-  const unreadableEncryptedAgentTask = hasUnreadableEncryptedAgentTask(
-    (body as { input?: unknown } | undefined)?.input,
-  );
+  const taskInput = (body as { input?: unknown } | undefined)?.input;
+  const unreadableTask = hasUnreadableEncryptedAgentTask(taskInput);
+  const officialApiFallback = createOfficialApiComboFallbackPolicy({
+    config, liveConfig, comboId, comboStrategy: combo.strategy, targets: combo.targets,
+    inboundWire: options.inboundWire ?? "responses", taskInput, unreadableTask,
+  });
+  const unreadableEncryptedAgentTask = unreadableTask || officialApiFallback.strictFallbackDecryptNeeded;
   const canDecryptUnreadableAgentTask = (target: (typeof combo.targets)[number]): boolean => {
     const provider = resolveComboTargetProvider(config, target).provider;
     if (!provider || provider.disabled === true) return false;
     try {
       const route = routeAdmittedComboTarget(config, admittedBindings, target);
-      return isCanonicalOpenAiForwardProvider(route.provider);
+      return isCanonicalOpenAiForwardProvider(route.provider)
+        || officialApiFallback.canFallbackDecrypt(target, route);
     } catch {
       return false;
     }
@@ -479,6 +487,7 @@ export async function executeComboResponses(
   const recovery = agentTaskRecoveryConfig(config);
   const encryptedTaskRecoveryAdmitted = (options.inboundWire ?? "responses") === "responses"
     && isThreadSpawnRequest(req.headers) && !!recovery && !options.comboAttempt;
+  const recoveryAttemptEligible = filterComboRecoveryEligible(config, encryptedTaskRecoveryAdmitted, recoveryEligible);
   const recoverUnreadableEncryptedTask = async (): Promise<boolean> => {
     if (encryptedTaskRecoveryAttempted) return false;
     encryptedTaskRecoveryAttempted = true;
@@ -605,7 +614,7 @@ export async function executeComboResponses(
 
   if (unreadableEncryptedAgentTask && !pick) {
     pick = await pickWithWait({
-      eligible: recoveryEligible,
+      eligible: recoveryAttemptEligible,
       allowCooldownReprobe: encryptedTaskRecoveryAdmitted,
       now: initialNow,
     });
@@ -623,7 +632,7 @@ export async function executeComboResponses(
       return options.abortSignal?.aborted
         ? clientCancelledResponse()
         : comboUnavailable(comboId, undefined,
-          comboExclusion(config, comboId, recoveryEligible));
+          comboExclusion(config, comboId, recoveryAttemptEligible));
     }
     if (!(await recoverUnreadableEncryptedTask())) {
       return options.abortSignal?.aborted
@@ -1031,6 +1040,7 @@ export async function executeComboResponses(
       toolLoopTurnEffort = undefined;
       continue;
     }
+    let accountRoute = targetRoute;
     if (preservedModel !== undefined && targetRoute.modelId !== preservedModel) {
       if (lastFailedChildLog) adoptFailedChildLog(lastFailedChildLog);
       return comboModelChangeRefused();
@@ -1184,6 +1194,7 @@ export async function executeComboResponses(
       body: JSON.stringify(childBody),
     });
     linkRequestSessionLane(req, childRequest);
+    linkCodexRequestReplay(codexPassthroughRequestSource(options.codexPassthroughTurn), childRequest, childInput);
     let resolvedAuth: CodexAuthContext | undefined;
     let terminalRecorder: ((status: ResponsesTerminalStatus, httpStatusOverride?: number) => void) | undefined;
     const started = Date.now();
@@ -1298,6 +1309,10 @@ export async function executeComboResponses(
           logCtx.usageWireParsed = childLog.usageWireParsed;
         }
         if (isPausedTurn(childLog)) rememberPausedTurn(logCtx);
+        if (childLog.errorCode !== undefined) logCtx.errorCode = childLog.errorCode;
+        if (childLog.causeHint !== undefined) logCtx.causeHint = childLog.causeHint;
+        if (childLog.terminalSource !== undefined) logCtx.terminalSource = childLog.terminalSource;
+        if (childLog.upstreamHttpStatus !== undefined) logCtx.upstreamHttpStatus = childLog.upstreamHttpStatus;
         // A committed stream that ends failed is a target failure too; incomplete is an answer.
         if (status === "failed") jevPin?.forget();
         else settleServingSuccess();
@@ -1322,6 +1337,10 @@ export async function executeComboResponses(
         pick.target, targetRoute, targetSendBudget, turnEffort, jevEffortApplies, comboSpeedTiers,
       );
       nativeChildDispatched = nativeChild !== undefined;
+      if (!nativeChild) {
+        const selector = `${pick.target.provider}/${pick.target.model}`, { fastRow, effortRow } = parseSyntheticRowId(selector, config), baseId = fastRow?.baseId ?? effortRow?.baseId;
+        try { if (baseId) accountRoute = routeConcreteModel(config, baseId); } catch { /* The child handles an unresolved route. */ }
+      }
       // The child still waits on preparation and provider pacing, so its physical send checks the
       // key's live scope and paid consent again. The live Combo rule, target and destination row count as
       // well as the admitted ones, so a target marked paid, a quota-only rule turned on or a destination that
@@ -1391,6 +1410,7 @@ export async function executeComboResponses(
           : {}),
         comboSpeedTiers,
         comboChildRoute: childRoute,
+        officialApiAgentTaskFallbackIsCurrent: officialApiFallback.officialApiAgentTaskFallbackIsCurrent(admittedTarget),
         comboVisionSidecar,
         ...(omittingImages ? { comboOmitImages: true }
           : capability.requiresVisionPlan(admittedTarget) ? { comboRequiresVisionPlan: true } : {}),
@@ -1475,10 +1495,10 @@ export async function executeComboResponses(
       if (preflight.kind === "failed") {
         callbackGate.discard();
         terminalRecorder?.("failed", preflight.response.status);
-        response = preflight.response;
+        response = carryCodexPassthroughResponse(response, preflight.response);
         preflightModelRefusal = preflight.codexModelRefusal;
       } else {
-        response = preflight.response;
+        response = carryCodexPassthroughResponse(response, preflight.response);
         if (nativePassthrough) markNativePassthroughSseResponse(response);
         if (eagerRelay) markEagerRelaySseResponse(response);
       }
@@ -1504,6 +1524,7 @@ export async function executeComboResponses(
       if (!isNativePassthroughSseResponse(response) && !hostedWebSearchStream) settleServingSuccess();
       carryProxyErrorContext(childLog, logCtx);
       const servingWireModel = childLog.wireModel ?? childLog.model;
+      delete logCtx.upstreamHttpStatus;
       Object.assign(logCtx, childLog, {
         client: logCtx.client,
         requestedModel: responseModel,
@@ -1619,7 +1640,7 @@ export async function executeComboResponses(
     // client would resend becomes the refusal, and anything else reaches the client as it is.
     const spentReplacement = !failure.nonReplayable && comboSendScope?.ambiguousResendSpent === true;
     if (spentReplacement) {
-      const settled = await settleOperatorReplacement(failure.response, req.signal);
+      const settled = await settleOperatorReplacement(failure.response, req.signal, codexPassthroughResponsePermissions(failure.response));
       if (settled !== failure.response) {
         adoptFailedChildLog(childLog);
         return settled;
@@ -1646,8 +1667,7 @@ export async function executeComboResponses(
         openRouterOpaque400: failure.openRouterOpaque400,
         unofferedToolCallRefusal: failure.unofferedToolCallRefusal,
         undeclaredToolCallRefusal: failure.undeclaredToolCallRefusal,
-        providerModerationRefusal: failure.providerModerationRefusal,
-        providerIntakeRefusal: failure.providerIntakeRefusal,
+        providerModerationRefusal: failure.providerModerationRefusal, providerIntakeRefusal: failure.providerIntakeRefusal,
         // The adapter the failed leg actually resolved: a configured `kiro` provider can route a
         // model through another wire via `modelAdapters`, and an unresolved leg grants no hop.
         failedAdapter: childLog.providerAdapter,
@@ -1664,7 +1684,7 @@ export async function executeComboResponses(
         const recoveredTarget = await pickWithWait({
           exclude: pick.attempted,
           eligible: target => {
-            if (!recoveryEligible(target)) return false;
+            if (!recoveryAttemptEligible(target)) return false;
             try {
               const route = routeAdmittedComboTarget(config, admittedBindings, target);
               return route.codexAccountMode === undefined
@@ -1743,19 +1763,22 @@ export async function executeComboResponses(
     const failureProviderName = targetResolvedProvider.namespaced ? targetResolvedProvider.providerName : pick.target.provider;
     const poolAccountLabel = poolAccountProviderLabel(childLog.provider, failureProviderName)
       ?? (childLog.accountLogLabel === "main" ? `${failureProviderName}-main` : undefined);
+    const failedAccountRoute = childRoute.route ?? accountRoute;
+    const actualPoolAccountLabel = poolAccountProviderLabel(childLog.provider, failedAccountRoute.providerName)
+      ?? (childLog.accountLogLabel === "main" ? `${failedAccountRoute.providerName}-main` : undefined);
     // On 400 and 402 only a credit-balance refusal names an account, and the helper checks the body.
     const failedAccount = failure.response.status === 400 || failure.response.status === 402
       ? creditRefusedAnthropicAccountLabel(
         config, failureProviderName, pick.target.model, poolAccountLabel, failure.classificationText, failure.upstreamCode,
         failure.response,
       )
-      : cooledPoolAccountLabel(config, failureProviderName, pick.target.model, poolAccountLabel)
+      : cooledPoolAccountLabel(config, failedAccountRoute.providerName, failedAccountRoute.modelId, actualPoolAccountLabel)
       ?? (failure.response.status === 429 && failureCooldownScope === "target"
       ? cooledGenericOAuthAccountLabel(config, failureProviderName, pick.target.model, childLog.accountLogLabel, failure.retryAfter,
         confirmedComboExhaustion(failure, { openRouterBudgetAllowed: isCanonicalOpenRouterTarget(failedRoute.provider.baseUrl) }))
       : undefined);
     if (combo.quotaOnlyFallback
-      && !comboAccountExhaustionCanAdvance(config, childRoute.route ?? targetRoute, failure.response, childLog.accountLogLabel, failureNow, resolvedAuth, budgetRefusal)) {
+      && !comboAccountExhaustionCanAdvance(config, failedAccountRoute, failure.response, childLog.accountLogLabel, failureNow, resolvedAuth, budgetRefusal)) {
       adoptFailedChildLog(childLog);
       return lastFailure;
     }
@@ -1842,7 +1865,7 @@ export async function executeComboResponses(
       if (unreadableEncryptedAgentTask && !comboPayloadReadable) {
         const recoveredTarget = await pickWithWait({
           exclude: attemptedTargets,
-          eligible: recoveryEligible,
+          eligible: recoveryAttemptEligible,
           cooldownReprobeTargets: carriedReprobe ? Object.entries(carriedReprobe) : undefined,
           now: failureNow,
         });

@@ -55,6 +55,7 @@ const egressWebsocketDowngradeWarned = new Set<string>();
 /** A provider name is configuration-controlled, so the notice set is bounded like any cache. */
 const EGRESS_DOWNGRADE_NOTICE_LIMIT = 64;
 const pacingWebsocketDowngradeWarned = new Set<string>();
+const providerFetchPermissions = new WeakMap<object, import("../../fork/codex-passthrough-contract").CodexPassthroughPermissions>();
 /**
  * Marks an init whose provider egress route an outer physical-send boundary already decided.
  *
@@ -357,6 +358,7 @@ export interface ProviderFetchOptions {
    */
   onRecoveryPhysicalDispatch?: (body: BodyInit | null | undefined) => void;
   accountAutoPause?: (name: string, provider: OcxProviderConfig, headers: Headers) => AccountAutoPauseObserver | undefined;
+  codexPassthroughPermissions?: import("../../fork/codex-passthrough-contract").CodexPassthroughPermissions;
   /**
    * Keep this send on HTTP even where the WebSocket upstream would normally be selected.
    *
@@ -377,6 +379,7 @@ export interface ProviderFetchOptions {
   onCodexWsQuota?: CodexWsQuotaObserver;
   /** Synchronous admission at actual credential dispatch, after pacing/backoff. */
   beforeDispatch?: PhysicalHeaderGuard;
+  onHttpBeforeDispatchFailure?: (error: unknown) => void;
   /** One-shot receipt after final local HTTP admission, immediately before executor entry. */
   onPhysicalDispatch?: (body?: BodyInit | null) => void;
   /** Observation only. HTTP executor entry or an accepted WS create, including successors and recovery. */
@@ -411,6 +414,7 @@ export function providerFetch(
   options: ProviderFetchOptions = {},
 ): ProviderFetch {
   const providerName = options.providerName ?? "<unnamed provider>";
+  const permissions = options.codexPassthroughPermissions;
   const customExecutor = (provider as OcxProviderConfig & { fetch?: typeof globalThis.fetch }).fetch;
   // The route is applied at the physical send (see `sendWithConnectionPolicy`). This binding is
   // only what that boundary needs to decide it.
@@ -498,7 +502,8 @@ export function providerFetch(
       // wins regardless of what any caller or hook put in the header.
       const original = init;
       init = slimOutboundCodexHistory(input, init);
-      options.beforeDispatch?.(new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)));
+      try { options.beforeDispatch?.(new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))); }
+      catch (error) { options.onHttpBeforeDispatchFailure?.(error); throw error; }
       // No proxy option is attached here: a `dispatchOverride` may rebuild this request against
       // a different destination, so the route is decided at the physical send instead.
       const sharedReceipt = (init as Record<symbol, ((body: BodyInit | null | undefined) => void) | undefined> | undefined)?.[WS_FALLBACK_RECEIPT];
@@ -541,7 +546,8 @@ export function providerFetch(
       && shouldUseCodexWsUpstream(input, init, runtime, upstreamWebsocket)) {
       const keyedPacing = provider.requestPacing?.enabled
         && (provider.requestPacing.keys || provider.requestPacing.keySelection === "round-robin");
-      if (keyedPacing || (options.providerName && requestPacingMaxConcurrentRequests(provider, options.modelId) > 0)) {
+      if (keyedPacing || (permissions?.localErrorPolicies.requestPacingAdmission !== false
+        && options.providerName && requestPacingMaxConcurrentRequests(provider, options.modelId) > 0)) {
         if (!pacingWebsocketDowngradeWarned.has(providerName)
           && pacingWebsocketDowngradeWarned.size < EGRESS_DOWNGRADE_NOTICE_LIMIT) {
           pacingWebsocketDowngradeWarned.add(providerName);
@@ -583,9 +589,15 @@ export function providerFetch(
         if (!slimmed || slimmed === wsInit) return wsInit;
         return { ...slimmed, ...httpObservation(wsInit, slimmed) };
       };
+      const beforeWsDispatch: PhysicalHeaderGuard | undefined = options.account
+        ? Object.assign((headers: Headers): void => {
+          options.account?.();
+          options.beforeDispatch?.(headers);
+        }, options.beforeDispatch?.finalCredentials ? { finalCredentials: options.beforeDispatch.finalCredentials } : {})
+        : options.beforeDispatch;
       const wsSend = codexWsExecutor((url: Parameters<typeof globalThis.fetch>[0], wsInit?: RequestInit) => codexWsUpstreamFetch(String(url),
         { ...finalWsInit(url, wsInit ?? init), [TURN_STATE_BINDING_INIT]: turnStateBinding(providerName, sendHeaders(wsInit ?? init)) } as RequestInit,
-        fallback, runtime, options.onCodexWsQuota, options.beforeDispatch, options.nativeControl,
+        fallback, runtime, options.onCodexWsQuota, beforeWsDispatch, options.nativeControl,
         async () => { (await waitForPacing(init.signal ?? undefined))?.release(); }, notifyOnce, options.preOutputRefusalHold,
         options.onContinuationDispatch, explicitWsProxy, options.codexWsCaller,
         async (send, estimatedInputTokens) => recoverPhysicalSend ? recoverPhysicalSend(async dispatch => {
@@ -593,7 +605,7 @@ export function providerFetch(
           // is claimed first, then the replay guard records the full frame that left (#8453).
           recoveryDispatch = body => { dispatch(); options.onRecoveryPhysicalDispatch?.(body); };
           try { await send(); } finally { recoveryDispatch = undefined; }
-        }, estimatedInputTokens) : false, options.providerName, observe && ((serviceTier, model) => observe({ serviceTier, model }))),
+        }, estimatedInputTokens) : false, options.providerName, observe && ((serviceTier, model) => observe({ serviceTier, model })), permissions, options.account),
         { provider, http: markEgressTransparentExecutor(fallback) });
       // A WS frame is a physical send like any other, so it runs the same override: that is where a
       // key-auth send is committed to its attempt row and the send budget is rebound to the
@@ -620,6 +632,7 @@ export function providerFetch(
   };
   let pacingSlotAcquired = options.pacingSlotAcquired === true;
   const waitForPacing = async (signal?: AbortSignal): Promise<ProviderRequestSlot | undefined> => {
+    if (permissions?.localErrorPolicies.requestPacingAdmission === false) return undefined;
     if (pacingSlotAcquired) {
       pacingSlotAcquired = false;
       if (!options.pacingSlot && requestPacingMaxConcurrentRequests(provider, options.modelId) > 0) {
@@ -687,7 +700,12 @@ export function providerFetch(
     registerAdapterSupportExecutor(paceAware as ProviderFetch, getSupport);
     registerAdapterSupportExecutor(paceAware.unpacedFetch, () => getSupport().unpacedFetch ?? getSupport());
   }
-  return markPhysicalSendReceiptExecutor(paceAware as ProviderFetch);
+  const result = markPhysicalSendReceiptExecutor(paceAware as ProviderFetch);
+  if (permissions) {
+    providerFetchPermissions.set(result, permissions);
+    if (result.unpacedFetch) providerFetchPermissions.set(result.unpacedFetch, permissions);
+  }
+  return result;
 }
 
 
@@ -744,6 +762,11 @@ export function storedPoolReplayDispatchNotifier(
       return executor.fetchWithPacingSlot!(slot, input, init);
     } } : {}),
   }) as ProviderFetch;
+  const carriedPermissions = providerFetchPermissions.get(executor);
+  if (carriedPermissions) {
+    providerFetchPermissions.set(notifying, carriedPermissions);
+    if (unpaced) providerFetchPermissions.set(unpaced, carriedPermissions);
+  }
   return inheritAdapterSupportExecutor(notifying, executor);
 }
 
@@ -825,7 +848,8 @@ export async function fetchWithHeaderTimeout(
         && dispatchInit.signal.reason === ownDeadlineError
         && (error === ownDeadlineError || (error instanceof Error && error.cause === ownDeadlineError))) {
         console.warn(`[upstream-retry] no response headers within ${timeoutMs}ms (${safeHostLabel(url)}); request not replaced`);
-        return replayRefusalResponse({ code: "header_timeout", value: timeoutMs });
+        const permissions = providerFetchPermissions.get(executor) ?? providerFetchPermissions.get(fetchExecutor);
+        return replayRefusalResponse({ code: "header_timeout", value: timeoutMs }, permissions, "timeout");
       }
       throw error;
     }

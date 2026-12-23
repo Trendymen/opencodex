@@ -66,6 +66,7 @@ import {
 import { PNPM_READ_CWD, withPnpmCommandCwd, pnpmReadEnvironment } from "../src/update/pnpm-read-policy.mjs";
 import { checkRegistryPackageIntegrity } from "../src/update/registry-integrity.mjs";
 import { hasPendingTeardownIn } from "../src/config/pending-teardown-names.mjs";
+import { forkUpdateDecision } from "../src/fork/version-policy.mjs";
 import {
   npmCachePreflightFailureMessage,
   resolveNpmCachePath,
@@ -365,9 +366,20 @@ async function runPackageManagerSelfUpdate(manager, child) {
     const shadow = detectWindowsPathShadowing({ env: process.env, currentPath: process.argv[1] });
     if (shadow.shadowed && shadow.warning) console.warn(`opencodex: WARNING — ${shadow.warning}`);
   }
-  if (latest && latest === current) {
+  const forkDecision = typeof current === "string" && current.includes("-ben.")
+    ? forkUpdateDecision(latest || null, current, tag)
+    : latest && latest === current ? "same" : "proceed";
+  if (forkDecision === "same") {
     console.log(`Already on the latest ${tag} version (v${latest}).`);
     process.exit(0);
+  }
+  if (forkDecision === "unresolved") {
+    console.error("opencodex: could not resolve the registry version for this fork build; aborting before stopping the proxy.");
+    process.exit(1);
+  }
+  if (forkDecision === "older" && !child?.allowDowngrade) {
+    console.error(`opencodex: registry target v${latest} is older than this fork build; refusing to downgrade this fork build.`);
+    process.exit(1);
   }
 
   const integrity = checkRegistryPackageIntegrity(PKG, latest || null, args => {
