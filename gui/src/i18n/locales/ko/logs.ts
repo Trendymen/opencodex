@@ -1,6 +1,12 @@
 import type { logs as source } from "../en/logs";
 
 export const logs: Record<keyof typeof source, string> = {
+  "logs.detail.attempt.recovery.agentTaskRecovery": "암호화된 에이전트 작업 복구",
+  "debug.providerText": "응답/추론 텍스트 (저장됨)",
+  "logs.col.upstreamHttpStatus": "상위 HTTP 상태",
+  "logs.col.localReason": "로컬 원인",
+  "logs.detail.localFailure": "로컬 응답 전달 실패",
+  "logs.detail.localFailureDesc": "OCX가 응답을 안전하게 전달할 수 없었습니다. 상위 HTTP 상태는 별도로 표시합니다.",
   "logs.modelTooltip.quotaPacing": "할당량 조절: 요청 {requested}, 전송 {sent}, 이유: {reason}",
   // logs
   "logs.title": "요청 로그",

@@ -110,6 +110,7 @@ export interface LogAttempt extends LogFailureAttribution {
   accountLogLabel?: string;
   inferenceProvider?: string;
   status: number;
+  upstreamHttpStatus?: number;
   durationMs: number;
   sendCount: number;
   recoveryKinds: AttemptRecoveryKind[];
@@ -153,6 +154,7 @@ export interface LogEntry extends LogFailureAttribution {
   daybreakProgramReason?: "not_requested" | "standard_requested" | "no_eligible_account" | "not_dispatched" | "not_forwarded";
   modelSupportsServiceTier?: boolean;
   status: number;
+  upstreamHttpStatus?: number;
   durationMs: number;
   errorCode?: string;
   upstreamCondition?: string;
