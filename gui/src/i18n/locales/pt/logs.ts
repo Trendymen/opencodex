@@ -1,6 +1,12 @@
 import type { logs as source } from "../en/logs";
 
 export const logs: Record<keyof typeof source, string> = {
+  "logs.detail.attempt.recovery.agentTaskRecovery": "Recuperação de tarefa de agente criptografada",
+  "debug.providerText": "Texto de resposta/raciocínio (persistido)",
+  "logs.col.upstreamHttpStatus": "Status HTTP do upstream",
+  "logs.col.localReason": "Motivo local",
+  "logs.detail.localFailure": "Falha local na entrega da resposta",
+  "logs.detail.localFailureDesc": "OCX não pôde entregar a resposta com segurança. O status HTTP do upstream é exibido separadamente.",
   "logs.modelTooltip.quotaPacing": "Ajuste por cota: solicitado {requested}; enviado {sent}; motivo: {reason}",
   "logs.title": "Logs de requisições",
   "logs.tabLogs": "Logs",

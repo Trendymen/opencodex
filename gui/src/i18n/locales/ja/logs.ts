@@ -1,6 +1,12 @@
 import type { logs as source } from "../en/logs";
 
 export const logs: Record<keyof typeof source, string> = {
+  "logs.detail.attempt.recovery.agentTaskRecovery": "暗号化されたエージェントタスクの回復",
+  "debug.providerText": "応答／推論テキスト（永続化）",
+  "logs.col.upstreamHttpStatus": "上流 HTTP ステータス",
+  "logs.col.localReason": "ローカルの理由",
+  "logs.detail.localFailure": "ローカルでの応答配信失敗",
+  "logs.detail.localFailureDesc": "OCX は応答を安全に配信できませんでした。上流 HTTP ステータスは別に表示します。",
   "logs.modelTooltip.quotaPacing": "クォータ調整：要求 {requested}、送信 {sent}、理由：{reason}",
   // logs
   "logs.title": "リクエストログ",

@@ -16,6 +16,7 @@ import {
 import type { ModelOption, ProviderOption, QuotaComboPreset } from "./combo-workspace-types";
 import { JEV_SESSION_PIN_TTL_MIN_MS, JEV_SESSION_PIN_TTL_MAX_MS } from "../../../src/combos/jev-session-pin-config";
 import { comboProviderBilling } from "../../../src/combos/suggestion-channel";
+import { isCanonicalOpenAiForwardProvider } from "../../../src/providers/openai-tiers-destination";
 
 export function comboTargetBilling(provider: ProviderOption) {
   return provider.comboBilling ?? comboProviderBilling(provider);
@@ -67,10 +68,7 @@ function isChatGptForwardOption(p: ProviderOption | undefined): boolean {
   if (!p) return false;
   const id = p.name.toLowerCase();
   if (id !== "openai" && id !== "chatgpt") return false;
-  if ((p.authMode ?? "").toLowerCase() !== "forward") return false;
-  if ((p.adapter ?? "").toLowerCase() !== "openai-responses") return false;
-  const base = (p.baseUrl ?? "").replace(/\/+$/, "");
-  return !base || base.includes("chatgpt.com/backend-api/codex");
+  return isCanonicalOpenAiForwardProvider(p);
 }
 
 export function modelsForProvider(

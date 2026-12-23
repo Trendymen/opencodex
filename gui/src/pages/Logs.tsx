@@ -62,6 +62,7 @@ export type { LogEntry };
 
 const RECOVERY_KIND_KEYS = {
   "transient-5xx": "logs.detail.attempt.recovery.transient5xx",
+  "agent-task-recovery": "logs.detail.attempt.recovery.agentTaskRecovery",
   "connection-reset": "logs.detail.attempt.recovery.connectionReset",
   "offline-resend": "logs.detail.attempt.recovery.offlineResend",
   "oauth-401": "logs.detail.attempt.recovery.oauth401",
@@ -389,6 +390,12 @@ function LogDetailDialog({
     detail.tierOutcome?.jevQuotaPacing &&
       "grid-cols-[fit-content(40%)_minmax(0,1fr)] [overflow-wrap:anywhere] [&_button]:max-w-full [&_button]:whitespace-normal",
   );
+  const localDeliveryFailure = detail.failureCause === "local-refusal" && [
+    "private-sse-read-timeout", "private-body-timeout", "private-invalid-json", "private-invalid-utf8",
+    "private-oversized", "private-budget", "private-header-name", "private-body-unreadable",
+  ].includes(detail.errorCode ?? "");
+  const summaryLabel = localDeliveryFailure && detailInfo ? t("logs.detail.localFailure") : summary.label;
+  const summaryDescription = localDeliveryFailure && detailInfo ? t("logs.detail.localFailureDesc") : summary.description;
 
   return (
     <dialog ref={dialogRef} className="modal-overlay" aria-labelledby="log-detail-title" onCancel={e => { e.preventDefault(); onClose(); }}>
@@ -397,13 +404,13 @@ function LogDetailDialog({
         <div className="modal-head">
           <h3 id="log-detail-title" className="flex min-w-0 flex-wrap items-center gap-2.5">
             <StatusPill status={detail.status} outcome={classifyRequestOutcome(detail)} label={t(outcomeKey(detail))} announce={false} className="h-6 text-[13px]" />
-            {summary.label && <span className="logs-detail-info m-0">{summary.label}</span>}
+            {summaryLabel && <span className="logs-detail-info m-0">{summaryLabel}</span>}
           </h3>
           <button type="button" className="btn btn-ghost btn-sm" onClick={onClose} aria-label={t("common.cancel")}><IconX /></button>
         </div>
         {isInterruptedWebSocketDelivery(detail)
           ? <p className="modal-desc">{t("logs.detail.streamInterrupted1006")}</p>
-          : summary.description && <p className="modal-desc">{summary.description}</p>}
+          : summaryDescription && <p className="modal-desc">{summaryDescription}</p>}
 
         <section className="log-detail-section" aria-labelledby="log-detail-basic">
           <h4 id="log-detail-basic" className="log-detail-section-title">{t("logs.detail.section.basic")}</h4>
@@ -430,6 +437,7 @@ function LogDetailDialog({
             {detail.errorCode && (<><span className="muted">{t("logs.col.error")}</span><span className="mono">{detail.errorCode}</span></>)}
             {upstreamConditionLabel(detail.upstreamCondition, t) && (<><span className="muted">{t("logs.col.upstreamReason")}</span><span>{upstreamConditionLabel(detail.upstreamCondition, t)}</span></>)}
             {failureDetailLabel(detail.failureDetail, t) && (<><span className="muted">{t("logs.col.failureDetail")}</span><span>{failureDetailLabel(detail.failureDetail, t)}</span></>)}
+            {detail.upstreamHttpStatus !== undefined && (<><span className="muted">{t("logs.col.upstreamHttpStatus")}</span><span className="mono">{detail.upstreamHttpStatus}</span></>)}
           </div>
         </section>
 
