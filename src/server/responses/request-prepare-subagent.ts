@@ -252,7 +252,13 @@ export async function runEncryptedAgentTaskRecovery(args: {
       recovered = result.recovered;
       recoveryFailureReason = result.recovered ? undefined : result.reason;
       if (!result.recovered && result.reason === "recovery_timeout") {
-        recoveryNoticeInjected = replaceTimedOutEncryptedAgentTaskWithNotice(req, (body as { input?: unknown } | undefined)?.input, agentTaskRecovery, config, { parentThreadId });
+        recoveryNoticeInjected = replaceTimedOutEncryptedAgentTaskWithNotice(
+          req,
+          (body as { input?: unknown } | undefined)?.input,
+          agentTaskRecovery,
+          config,
+          { parentThreadId, requestRecovery: options.requestTaskRecovery },
+        );
       }
     } catch {
       recovered = false;
