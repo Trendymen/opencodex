@@ -806,9 +806,9 @@ export function replaceTimedOutEncryptedAgentTaskWithNotice(
   input: unknown,
   options: AgentTaskRecoveryOptions,
   config: OcxConfig,
-  context: { parentThreadId?: string | null } = {},
+  context: Pick<AgentTaskRecoveryContext, "parentThreadId" | "requestRecovery"> = {},
 ): boolean {
-  const admitted = admittedRecovery(req, input, config, context.parentThreadId);
+  const admitted = admittedCandidateRecovery(req, input, config, context);
   if (!admitted.admitted || !isStrictChildMessageForParent(input, admitted.recovery.envelope)) return false;
   const { cacheKey, envelope } = admitted.recovery;
   if (!injectUserMessage(input, envelope, deferredTimeoutNotice(envelope.sender))) return false;
