@@ -166,7 +166,7 @@ export function codexPoolAccountEgressRoute(config: OcxConfig, authCtx: CodexAut
 export function codexPoolAccountRoute(config: OcxConfig, authCtx: CodexAuthContext) {
   const accountId = codexLogAccountId(authCtx);
   if (!accountId) return undefined;
-  return codexAccountEgressRoute(config, accountId) ?? {
+  return codexPoolAccountEgressRoute(config, authCtx) ?? {
     id: accountId,
     scope: `codexAccounts.${accountId}.egress`,
   };
@@ -1132,7 +1132,7 @@ export async function retryCodexPoolOnAlternateAccount(
             stream,
             codexPassthroughProviderFetch(retryProvider, options.codexWsRuntimeIdentity, {
               codexPassthroughPermissions,
-              account: () => codexPoolAccountEgressRoute(config, retryAuthCtx),
+              account: () => codexPoolAccountRoute(config, retryAuthCtx),
               codexWsCooldown: options.codexWsCooldown,
               httpOnly,
               providerName: route.providerName,
