@@ -739,6 +739,10 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
         replayError = "upstreamWebsocket must be a boolean";
         return;
       }
+      if (replayRawProvider.upstreamWebsocketCooldown !== undefined && typeof replayRawProvider.upstreamWebsocketCooldown !== "boolean") {
+        replayError = "upstreamWebsocketCooldown must be a boolean";
+        return;
+      }
       const replayCatalogCapabilityError = providerCatalogCapabilityConfigError(name, replayTransportCandidate);
       if (replayCatalogCapabilityError) {
         replayError = replayCatalogCapabilityError;
