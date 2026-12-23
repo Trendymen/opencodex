@@ -24,6 +24,7 @@ import { applyThinkingDisplayPatchFields } from "./provider-thinking-display-pat
 import { applyOpenRouterRoutingPatchFields } from "./provider-openrouter-routing-patch";
 import { XAI_RESPONSES_OPT_IN_MODELS, XAI_RESPONSES_DEFAULT_VERSION } from "../../providers/xai-responses-opt-in";
 import { isPlainRecord } from "./shared";
+import { applyProviderForkPatchFields } from "../../fork/provider-management-fields";
 
 type ProviderPatchApplication =
   | { error: string }
@@ -464,6 +465,8 @@ export function applyProviderPatchFields(
   const compat = applyProviderCompatPatchFields(rawBody, next, name);
   if ("error" in compat) return { error: compat.error };
   if (compat.touched) touched = true;
+  const forkPatchError = applyProviderForkPatchFields(next, rawBody, () => { touched = true; });
+  if (forkPatchError) return forkPatchError;
 
   // headers is the one object-valued field in the mask. PATCH semantics merge it
   // shallowly into the existing block so a single fingerprint header can be added
@@ -507,7 +510,7 @@ export function applyProviderPatchFields(
   // routing eligibility, not the provider shape. Re-enabling `openai` is different — a
   // malformed disabled row must not come back online unchanged, so canonicalize/reject
   // against the same built-in gate used by mode PATCH and POST.
-  const editorTouched = keys.some(key => key !== "disabled");
+  const editorTouched = keys.some(key => key !== "disabled" && key !== "codexPassthrough");
   const enablingOpenAi = name === "openai"
     && Object.hasOwn(rawBody, "disabled")
     && rawBody.disabled === false

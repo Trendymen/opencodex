@@ -81,9 +81,11 @@ import {
   isApiAuthRequired,
   jsonResponse,
   admissionFields,
+  markForkModelApiRecoveryRequest,
   resolveApiAuth,
   resolveResponsesApiAuth,
   isContextPrincipalCurrent,
+  resolveFilteredLoopbackBearer,
   type RequestPolicyView,
   withCors,
   withManagementCors,
@@ -109,6 +111,7 @@ import { runTurnStateCallerScope } from "../turn-state-handles";
 import { runWithRequestPeer } from "../../lib/request-peer-scope";
 /** The socket recorded a local peer at its upgrade; any other socket has no local snapshot. */
 const LOCAL_PEER = Object.freeze({ local: true });
+const PRIMARY_LOOPBACK_PEER = Object.freeze({ local: true, primaryLoopback: true });
 import { admitHttpWorkflowTurn, workflowDecisionRefusalResponse } from "../workflow-refusal";
 
 /**
@@ -392,7 +395,8 @@ export function createWebsocketHandler(
         const payload: Record<string, unknown> = { ...frame };
         delete payload.type;
         // The frame runs with its own caller slot, which admission fills for turn-state handle binding.
-        void runWithRequestPeer(ws.data.peerLocal === true ? LOCAL_PEER : undefined, () => runTurnStateCallerScope(async () => {
+        const localPeer = ws.data.peerPrimaryLoopback === true ? PRIMARY_LOOPBACK_PEER : LOCAL_PEER;
+        void runWithRequestPeer(ws.data.peerLocal === true ? localPeer : undefined, () => runTurnStateCallerScope(async () => {
           const start = Date.now();
           const requestId = nextRequestLogId(start);
           // Resolved once at the handshake — a frame has no request headers left
@@ -405,6 +409,8 @@ export function createWebsocketHandler(
             provider: "unknown",
             ...(requestMetricsRecorder ? { requestMetricsRecorder } : {}),
             ...(wsAdmission ? admissionFields(wsAdmission) : {}),
+            ...(ws.data.usageApiKeyId && isContextPrincipalCurrent(ws.data.usageApiKeyPrincipalId, ctx.config)
+              ? { apiKeyId: ws.data.usageApiKeyId } : {}),
             client: ws.data.client ?? "unknown",
             inboundProtocol: "responses",
           };
@@ -435,6 +441,7 @@ export function createWebsocketHandler(
               ...(linkSocket ? {} : { body: JSON.stringify(turnBody) }),
             });
             markInternalRequestBody(req);
+            if (ws.data.forkModelRecoveryPrincipal !== undefined) markForkModelApiRecoveryRequest(req, ws.data.forkModelRecoveryPrincipal);
             if (linkSocket) attachParsedRequestBody(req, turnBody);
             requestBuilt = true;
             const charge = requestContainerBudget.tryCharge(containers);
@@ -463,8 +470,14 @@ export function createWebsocketHandler(
             ws.data.nativeControlTurn = nativeControl && turnAdmissionLease;
             let terminalRecorder: ((status: ResponsesTerminalStatus, httpStatusOverride?: number) => void) | undefined;
             const retainedPrincipal = ws.data.replayPrincipal;
-            const replayPrincipal = retainedPrincipal && (isContextPrincipalCurrent(retainedPrincipal.clientPrincipalId, config)
-              ? retainedPrincipal : { clientPrincipalId: undefined });
+            const filteredBearer = ws.data.filteredBearer;
+            const replayPrincipal = filteredBearer || retainedPrincipal ? {
+              get clientPrincipalId() {
+                if (filteredBearer) return resolveFilteredLoopbackBearer(filteredBearer, ctx.config);
+                const principal = retainedPrincipal?.clientPrincipalId;
+                return isContextPrincipalCurrent(principal, ctx.config) ? principal : undefined;
+              },
+            } : undefined;
             // The connection scope is a live-socket capability, not a retained credential:
             // once closed or expired it stops backfilling the replay owner entirely.
             const retainedScope = ws.data.replayScope;
@@ -501,17 +514,20 @@ export function createWebsocketHandler(
             recordSyntheticReplayRefusal(logCtx, response);
             // Remote Link holds release only for a turn every admission accepted (link-websocket.ts).
             if (response.ok) ws.data.responsesActivity?.notifyAccepted(frame.input);
-            const observeLog = nativeControl?.relayActive
+            const observeNativeLog = nativeControl?.relayActive
               ? createNativeSteeringLogObserver(logCtx, () => recordFirstOutput(logCtx, start))
-              : (payload: string) => inspectResponseLogSsePayload(logCtx, payload);
+              : undefined;
             const providerExecuted = responseToolOwnership(response);
             await sendResponseToWebSocket(ws, response, isCurrent, {
               onFirstFrameSent: () => settlement.commit(response),
               // A native-control body is the upstream itself, with no relay tail behind it.
               untilEof: nativeControl?.relayActive === true, rawUpstream: nativeControl?.relayActive === true,
-              onSsePayload: payload => {
-                ws.data.responsesActivity?.observePayload(payload, providerExecuted);
-                observeLog(payload);
+              onSsePayload: (payload, logPayload, observation) => {
+                if (!observation?.suppressActivity) ws.data.responsesActivity?.observePayload(payload, providerExecuted);
+                if (logPayload !== null) {
+                  if (observeNativeLog) observeNativeLog(logPayload ?? payload, observation?.rawTransition);
+                  else inspectResponseLogSsePayload(logCtx, logPayload ?? payload);
+                }
               },
               onTerminal: status => {
                 terminalRecorder?.(status, logCtx.terminalHttpStatus);
