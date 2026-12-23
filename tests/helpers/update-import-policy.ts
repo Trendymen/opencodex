@@ -11,6 +11,7 @@ import { mergeStaticImports } from "./update-review-table";
 const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
   "bin/ocx.mjs": [
     'import { bunProbeFlags, probeOptions, statusProbeOptions } from "../src/update/bun-probe-policy.mjs";',
+    'import { forkUpdateDecision } from "../src/fork/version-policy.mjs";',
     // Pre-mutation mutex admission and session/argument verification.
     'import { acquireSyncGuard, inspectUpdateSyncMutex, staleUpdateMarkerHint } from "../src/update/sync-update-mutex.mjs";',
     'import { isOrchestratedUpdateArgv, parseOrchestratedUpdateArgs, parseOrchestratedChildArgs } from "../src/update/orchestrated-arguments.mjs";',
@@ -165,6 +166,7 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
   "src/update/index.ts": [
     // Read-only: refuses while an earlier update has not finished putting the state back.
     "import { startAuthorizer } from \"./npm-state-snapshot.mjs\";",
+    'import { forkUpdateDecision } from "../fork/version-policy.mjs";',
     // Child identity/session setup precedes mutation; installer supervisors authorize their spawns.
     'import { createLegacyUpdateSession, createOrchestratedChildSession, decodeOrchestratedExpect } from "./orchestrated-session.mjs";',
     'import { protectOrchestratedWorkerSignals } from "./orchestrated-child.mjs";',
@@ -332,6 +334,7 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     "import { rm } from \"node:fs/promises\";"
   ],
   "src/update/notify.ts": [
+    'import { forkBaseVersion } from "../fork/version-policy.mjs";',
     "import { probeSpawn } from \"./mutation-guard.mjs\";",
     "import { existsSync, readFileSync } from \"node:fs\";",
     "import { join } from \"node:path\";",
