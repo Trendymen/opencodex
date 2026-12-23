@@ -547,7 +547,7 @@ async function handleCodexToggle(ctx: NativeDecisionContext): Promise<Response> 
       const runtime = (ctx.deps.readRuntimePort ?? readRuntimePort)(process.pid);
       const port = runtime?.port ?? ctx.config.port;
       const { syncModelsToCodex } = await import("../../codex/sync");
-      const applied = await syncModelsToCodex(port, undefined, undefined, undefined, { explicitConnect: true });
+      const applied = await (ctx.deps.syncModelsToCodex ?? syncModelsToCodex)(port, undefined, undefined, undefined, { explicitConnect: true });
       if (applied.status === "skipped") {
         return jsonResponse({
           ok: true, clientId: "codex", connections: "/api/connections", changed: durable && persisted.status === "committed",

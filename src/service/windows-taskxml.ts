@@ -73,6 +73,41 @@ function taskXmlRunLevelAcceptable(principal: string): boolean {
   return value === "leastprivilege" || value === "highestavailable";
 }
 
+/** Sentinel wrapping the Fork exact-marker restore hardening inside :restore_backup. */
+export const FORK_WINDOWS_RESTORE_BEGIN = "rem OCX-FORK-RESTORE-BEGIN";
+export const FORK_WINDOWS_RESTORE_END = "rem OCX-FORK-RESTORE-END";
+/**
+ * Exact emitted lines between the sentinels (order matters). The hardening runs first:
+ * a valid pending-transaction marker restores strictly (reparse points refused),
+ * anything else falls through to the official dir-scan block below. The service
+ * manager probe strips exactly this span (and only if byte-identical) before
+ * recognizing generator output, so official old/new wrappers keep matching.
+ */
+export const FORK_WINDOWS_RESTORE_GUARDED_SPAN: readonly string[] = [
+  FORK_WINDOWS_RESTORE_BEGIN,
+  "rem .ocx-backup-* recovery is allowed only through the exact pending transaction marker",
+  'set "OCX_TRANSACTION=%OCX_PKG_DIR%\\..\\.ocx-transaction.json"',
+  'if not exist "%OCX_TRANSACTION%" goto :fork_official_fallback',
+  'set "OCX_RECOVERY=%OCX_PKG_DIR%\\..\\.ocx-recovery.json"',
+  'if exist "%OCX_RECOVERY%" (',
+  '  >>"%OCX_SERVICE_LOG%" echo [%DATE% %TIME%] automatic restore refused: recovery marker may record a restored package failed verification or another unsafe rollback',
+  '  goto :fork_official_fallback',
+  ')',
+  'set "OCX_BACKUP="',
+  'for /f "usebackq delims=" %%B in (`"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -Command "$ErrorActionPreference=\'Stop\'; $m=Get-Content -Raw -LiteralPath $env:OCX_TRANSACTION ^| ConvertFrom-Json; $b=[IO.Path]::GetFullPath([string]$m.backup); $scope=[IO.Path]::GetFullPath([IO.Path]::Combine($env:OCX_PKG_DIR,\'..\')); $root=[IO.Directory]::GetParent($b); $item=Get-Item -LiteralPath $b -Force; $rootItem=Get-Item -LiteralPath $root.FullName -Force; if($root -and $root.Parent -and $root.Parent.FullName -ieq $scope -and $root.Name -match \'^\\.ocx-backup-[0-9A-Za-z-]+$\' -and [IO.Path]::GetFileName($b) -eq \'opencodex\' -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)){[Console]::Out.Write($b)}" 2^>nul`) do set "OCX_BACKUP=%%B"',
+  'if not defined OCX_BACKUP goto :fork_official_fallback',
+  'if not exist "%OCX_BACKUP%\\package.json" goto :fork_official_fallback',
+  'if exist "%OCX_PKG_DIR%" rmdir /s /q "%OCX_PKG_DIR%" 2>nul',
+  'move "%OCX_BACKUP%" "%OCX_PKG_DIR%" >nul 2>&1',
+  'if exist "%OCX_PKG_DIR%\\package.json" (',
+  '  del /f /q "%OCX_TRANSACTION%" >nul 2>&1',
+  '  >>"%OCX_SERVICE_LOG%" echo [%DATE% %TIME%] restored previous install from pending transaction',
+  '  goto :eof',
+  ')',
+  ':fork_official_fallback',
+  FORK_WINDOWS_RESTORE_END,
+];
+
 // #1942/#1849: a power loss between the two renames of an update leaves no package folder. This wrapper lives outside
 // the package tree, so it can put the previous version back when the launcher itself is gone.
 const packageRestoreLines = [
@@ -103,6 +138,7 @@ const packageRestoreLines = [
   'if exist "%OCX_PKG_DIR%\\..\\.ocx-restore" goto restore_kept',
   // Without that file a journal says that no swap was interrupted. Older backups are from before it.
   'if exist "%OPENCODEX_HOME%\\update\\journal.json" goto no_backup',
+  ...FORK_WINDOWS_RESTORE_GUARDED_SPAN,
   'for /f "delims=" %%B in (\'dir /b /ad /o-n "%OCX_PKG_DIR%\\..\\.ocx-backup-*" 2^>nul\') do (',
   '  if exist "%OCX_PKG_DIR%\\..\\%%B\\opencodex\\package.json" (',
   '    move "%OCX_PKG_DIR%\\..\\%%B\\opencodex" "%OCX_PKG_DIR%" >nul 2>&1',

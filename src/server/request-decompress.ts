@@ -448,11 +448,24 @@ async function settleParsedReservation(req: Request, wireBytes: number, measured
  * it. Callers that need both (for example request disconnect plus a deadline) must
  * merge them into one AbortSignal before calling.
  */
+export type DecodedJsonCapture = {
+  value: unknown;
+  jsonText: string;
+  textBytes: number;
+  serializedBytes: number;
+  takeTextLease(): () => void;
+};
+export type JsonReadOptions = {
+  emptyBodyFallback?: unknown;
+  signal?: AbortSignal;
+  onDecodedJson?: (capture: DecodedJsonCapture) => void;
+};
+
 export async function readBoundedJsonRequestBody(
   req: Request,
   maxBytes: number,
   budget?: TranslatorBudget,
-  options?: { emptyBodyFallback?: unknown; signal?: AbortSignal },
+  options?: JsonReadOptions,
 ): Promise<unknown> {
   const clock: ReadClock = { startedAt: performance.now() };
   const encoding = req.headers.get("content-encoding");
@@ -501,7 +514,8 @@ export async function readBoundedJsonRequestBody(
     decoded = undefined;
     rawBox.bytes = undefined;
     // Count UTF-8 without allocating another request-sized byte array for diagnostics.
-    releaseText = budget?.observeAcceptedRequestCopy(Buffer.byteLength(text, "utf8"));
+    const textBytes = Buffer.byteLength(text, "utf8");
+    releaseText = budget?.observeAcceptedRequestCopy(textBytes);
     if (options && "emptyBodyFallback" in options && text.trim() === "") {
       updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes));
       return options.emptyBodyFallback;
@@ -509,10 +523,16 @@ export async function readBoundedJsonRequestBody(
     const parsed = JSON.parse(text);
     // Keep the serialized-size contract: normalization can expand numeric literals. The
     // measurement walks iteratively, so a deeply nested valid body cannot overflow the stack.
-    const parsedBytes = serializedJsonByteLength(parsed);
-    budget?.observeAcceptedRequestCopy(parsedBytes);
-    await settleParsedReservation(req, rawBytes, Math.max(rawBytes, decodedBytes, parsedBytes), maxBytes, clock);
+    const serializedBytes = serializedJsonByteLength(parsed);
+    budget?.observeAcceptedRequestCopy(serializedBytes);
+    await settleParsedReservation(req, rawBytes, Math.max(rawBytes, decodedBytes, serializedBytes), maxBytes, clock);
     recordRequestBodyReceiveMs(req, clock.startedAt, performance.now());
+    if (options?.onDecodedJson) {
+      const lease = releaseText ?? (() => {});
+      let taken = false;
+      options.onDecodedJson({ value: parsed, jsonText: text, textBytes, serializedBytes,
+        takeTextLease() { if (taken) throw new Error("Decoded JSON text lease already transferred"); taken = true; releaseText = undefined; return lease; } });
+    }
     return parsed;
   } finally {
     rawBox.bytes = undefined;
@@ -532,8 +552,9 @@ export function readJsonRequestBody(
   req: Request,
   budget?: TranslatorBudget,
   maxBytes: number = MAX_DECOMPRESSED_BODY_BYTES,
+  options?: JsonReadOptions,
 ): Promise<unknown> {
-  return readBoundedJsonRequestBody(req, maxBytes, budget);
+  return readBoundedJsonRequestBody(req, maxBytes, budget, options);
 }
 
 /**

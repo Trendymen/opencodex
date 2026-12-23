@@ -64,6 +64,7 @@ import {
   freshServingPid, hasRestartableServiceManager, readParentPid, readServiceManagerPid, restartServiceManagerJob,
   supervisionVerdict, unsettledManagerWarning, unsupervisedRuntimeWarning,
 } from "./supervised-recovery.mjs";
+import { forkUpdateDecision } from "../fork/version-policy.mjs";
 
 /**
  * A `codex-history-backup-*.json` surviving a stop means the native-history restore was
@@ -548,12 +549,23 @@ async function runUpdateWithSession(child: Extract<OrchestratedChildArgs, { ok: 
   }
   const owner = ownerResult?.ok ? ownerResult.owner : undefined;
   const latest = child?.version ?? latestVersion(tag, installer, owner);
-  if (latest && latest === current) {
+  const forkDecision = forkUpdateDecision(latest, current, tag);
+  if (forkDecision === "same") {
     if (installer !== "npm") settleManagedActivation({ home: getConfigDir(), packageDir: packageRoot(), currentVersion: current,
       ...(installer === "bun" ? { manager: installer } : { manager: installer, owner: owner! }) });
     console.log(`Already on the latest ${tag} version (v${latest}).`);
     if (child) process.exitCode = 1;
     return;
+  }
+  if (forkDecision === "unresolved") {
+    console.error("⚠️  Could not resolve the registry version for this fork build; aborting before stopping the proxy.");
+    if (child) { process.exitCode = 1; return; }
+    process.exit(1);
+  }
+  if (forkDecision === "older" && !child?.allowDowngrade) {
+    console.error(`⚠️  Registry target v${latest} is older than this fork build; refusing to downgrade this fork build.`);
+    if (child) { process.exitCode = 1; return; }
+    process.exit(1);
   }
   // An orchestrated child was planned with this guard; a plain update asks it here, before anything stops.
   if (!child && mayLowerVersion(current, latest)) {

@@ -38,6 +38,7 @@ export interface WindowsStopConfirmDeps {
   remainingMs: number;
   schedulerInstall?: boolean;
   reserveMs?: number;
+  holdFloorMs?: number;
   canonicalPaths: readonly string[];
   selfPid?: number;
   samplePort(port: number, timeoutMs: number): MaybePromise<WindowsPortSample>;
@@ -64,6 +65,9 @@ const SAMPLE_INTERVAL_MS = 250;
 
 export async function confirmWindowsStopFreed(deps: WindowsStopConfirmDeps): Promise<WindowsStopConfirmResult> {
   const clock = deps.clock ?? windowsStopClock;
+  const holdFloorMs = typeof deps.holdFloorMs === "number" && Number.isFinite(deps.holdFloorMs) && deps.holdFloorMs >= 0
+    ? deps.holdFloorMs
+    : C.partBHoldFloor;
   const windowMs = windowsPartBWindowMs(deps.remainingMs, deps.reserveMs ?? C.reserve);
   const started = clock.now();
   const windowEnd = started + windowMs;
@@ -81,7 +85,7 @@ export async function confirmWindowsStopFreed(deps: WindowsStopConfirmDeps): Pro
     return result;
   };
 
-  if (installDeadline - started <= C.partBHoldFloor) return finish("unknown", "the install deadline cannot hold the required quiet interval and final process query");
+  if (installDeadline - started <= holdFloorMs) return finish("unknown", "the install deadline cannot hold the required quiet interval and final process query");
 
   let freeSince: number | null = null;
   let held = false;
@@ -90,7 +94,7 @@ export async function confirmWindowsStopFreed(deps: WindowsStopConfirmDeps): Pro
     const sample = await runCapped(clock, Math.min(C.partBClosingSample, installDeadline - startedAt), timeoutMs => deps.samplePort(deps.port, timeoutMs));
     if (sample.ok && sample.value.state === "free") {
       freeSince ??= startedAt;
-      if (startedAt - freeSince >= C.partBHoldFloor) {
+      if (startedAt - freeSince >= holdFloorMs) {
         held = true;
         break;
       }
