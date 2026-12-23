@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 import "./agy-delegation-env";
 import "../lib/process-holder-native";
+import { StartCommandExit } from "./start-command-exit";
+import { resolveForkModelApiTopology } from "../fork/model-api-listener-config";
 import { serviceStayOutExitCode } from "../service/windows-wrapper-exit";
 import { isSupervisedServiceChild, serviceChildOwnershipDecisionForClassifiedChild } from "../service/service-child-ownership";
 import { withoutSupervisorMarkers } from "../lib/supervisor-markers";
@@ -265,20 +267,14 @@ async function waitForProxy(timeoutMs = 8_000, keepWaiting?: () => boolean): Pro
   return waitForLiveProxy({ find: findLiveProxy, timeoutMs, keepWaiting });
 }
 
-class StartCommandExit extends Error {
-  constructor(readonly exitCode: number) {
-    super(`start command exited with code ${exitCode}`);
-    this.name = "StartCommandExit";
-  }
-}
-
 async function chooseListenPort(
   requestedPort?: number,
   options: { sibling?: boolean } = {},
 ): Promise<number> {
   const config = loadConfig();
   const preferred = requestedPort ?? config.port ?? 10100;
-  const hardPin = requestedPort !== undefined && requestedPort > 0;
+  const topology = resolveForkModelApiTopology(config, preferred);
+  const hardPin = (requestedPort !== undefined && requestedPort > 0) || (preferred > 0 && topology.mode !== "disabled");
   // Only an EXPLICITLY ported listener reserves a port. The companion form (`{enabled:true}`
   // with no port) deliberately shares the public port on 127.0.0.1, so treating it as a
   // reservation — via `effectiveLoopbackListenerPort` — would refuse every start on a
@@ -295,7 +291,7 @@ async function chooseListenPort(
       `Port ${preferred} is reserved for unauthenticatedLoopbackListener; choose a different proxy port.`,
     );
   }
-  await (await import("./auxiliary-listener-preflight")).assertAuxiliaryListenerPortsAvailable(config);
+  await (await import("./auxiliary-listener-preflight")).assertAuxiliaryListenerPortsAvailable(config, preferred);
   // Soft start: brief prefer-retry then ephemeral hop.
   // Explicit `--port` (service wrappers / update restart): wait for the pinned port
   // to free without killing any listener (healthy ocx / foreign). Never hop.
@@ -325,6 +321,7 @@ async function chooseListenPort(
       // ever a config collision.
       ...(reservedLoopbackPort !== undefined ? { reservedPort: reservedLoopbackPort } : {}),
     });
+    resolveForkModelApiTopology(config, selected);
     if (selected !== preferred) {
       // The hop used to be automatic, and that is how a bare `start` beside a healthy
       // proxy produced a second one (#5004): nothing on this path ever asked who held the
@@ -588,7 +585,7 @@ async function handleStart(options: { block?: boolean } = {}) {
               console.error(`❌ ${err.message}`);
               throw new StartCommandExit(1);
             }
-            if (err instanceof AuxiliaryListenerBindError || !isAddrInUse(err) || attempt >= 2) throw err;
+            if (config.forkModelApiListener?.enabled || err instanceof AuxiliaryListenerBindError || !isAddrInUse(err) || attempt >= 2) throw err;
             if (requestedPort !== undefined) {
               console.log(`⚠️  Port ${port} was taken while starting; waiting to retry the same port...`);
               const hostname = config.hostname ?? "127.0.0.1";
@@ -772,8 +769,8 @@ async function handleStart(options: { block?: boolean } = {}) {
   // both would warn twice.
   const { consumeStartupCacheInvalidationWrite } = await import("../server");
   if (consumeStartupCacheInvalidationWrite() || startupSync.catalogWritten || startupSync.cacheSynced) {
-    const { warnIfStaleCodexAppServersAfterStartupWrite } = await import("../codex/app-server-processes");
-    warnIfStaleCodexAppServersAfterStartupWrite({ log: console });
+    const { warnIfStaleCodexAppServersAfterStartupWriteAsync } = await import("../fork/startup-stale-warn-async");
+    await warnIfStaleCodexAppServersAfterStartupWriteAsync({ log: console });
   }
   if (!siblingStart && !currentExternalCodexModelProvider() && !shouldInjectApiAuthHeader(config) && config.syncResumeHistory !== false) {
     historyGuardian = startHistoryMigrationGuardian();

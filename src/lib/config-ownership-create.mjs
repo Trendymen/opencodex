@@ -54,6 +54,7 @@ export const INITIAL_OWNED_PATHS = [
   "opencodex-tray-warning.ico",
   "opencodex-tray-warning-update.ico",
   "opencodex-tray.ps1",
+  "provider-debug.jsonl",
   "responses-state.json",
   "runtime-port.json",
   "service-api-token",

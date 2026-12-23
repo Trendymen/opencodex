@@ -19,7 +19,7 @@ import {
   parseDataUrl,
 } from "./image";
 import { isLikelyRealThoughtSignature } from "./google-antigravity-wire";
-import { identifyRoutedModel } from "./identity";
+import { identifyRoutedModel, identifyRoutedToolPrompt } from "./identity";
 import { canonicalAntigravityUsageModel } from "../providers/antigravity-models";
 import { lookupReplayThoughtSignature } from "../responses/thought-signature-replay";
 import { buildNonOpenAIToolCatalogNudgeForTools } from "./tool-catalog-nudge";
@@ -260,7 +260,8 @@ export function messagesToGeminiFormat(
   // Neutralize Codex's GPT-5 identity line (Gemini/Antigravity share this path) so a routed model
   // never misreports as GPT-5/OpenAI, and never leaks the proxy identity upstream.
   const toolCatalogNudge = buildNonOpenAIToolCatalogNudgeForTools(parsed.context.tools, parsed.options.toolChoice);
-  const identifiedSystemText = identifyRoutedModel([
+  const identifySystem = toolCatalogNudge ? identifyRoutedToolPrompt : identifyRoutedModel;
+  const identifiedSystemText = identifySystem([
     ...(parsed.context.systemPrompt ?? []),
     ...(toolCatalogNudge ? [toolCatalogNudge] : []),
     GOOGLE_BREVITY_INSTRUCTION,
