@@ -1,3 +1,5 @@
+import { CODEX_FORWARD_BASE_URL, isCanonicalOpenAiForwardProvider, normalizedOpenAiBaseUrl } from "../../../src/providers/openai-tiers-destination";
+import type { CodexPassthroughConfig } from "../../../src/fork/codex-passthrough-contract";
 import { isSubscriptionCliProvider } from "./subscription-cli";
 import type { ProviderDiscoverySummary } from "../models-groups";
 import type { OpenRouterProviderRouting } from "../../../src/providers/openrouter-routing-contract";
@@ -15,6 +17,7 @@ export interface WorkspaceProvider {
   apiKeyTransport?: "x-api-key" | "bearer";
   /** Static/configured model ids from provider config (offline fallback). */
   models?: string[];
+  modelAdapters?: Record<string, string>;
   /** Whether the proxy fetches the provider's live model catalog (default true). */
   liveModels?: boolean;
   /** Optional upstream HTTP version pin. Cursor defaults to HTTP/2 when omitted. */
@@ -43,6 +46,7 @@ export interface WorkspaceProvider {
     keySelection?: "active" | "round-robin";
     keys?: { requestsPerMinute?: number; minIntervalMs?: number; maxConcurrentRequests?: number };
   };
+  codexPassthrough?: CodexPassthroughConfig;
   /** Codex account routing mode for the canonical `openai` forward provider. */
   codexAccountMode?: "direct" | "pool";
   /** Antigravity CLI (ACP) rows: serve only local, interactive requests. Absent means off. */
@@ -84,20 +88,7 @@ export interface WorkspaceSections {
   disabled: WorkspaceItem[];
 }
 
-const CODEX_FORWARD_BASE_URL = "https://chatgpt.com/backend-api/codex";
-
 const CANONICAL_FORWARD_PROVIDER = "openai";
-
-function normalizedBaseUrl(value: string): string | undefined {
-  try {
-    const url = new URL(value.trim());
-    if (url.username || url.password || url.search || url.hash) return undefined;
-    const path = url.pathname.replace(/\/+$/, "");
-    return `${url.origin}${path}`;
-  } catch {
-    return undefined;
-  }
-}
 
 const CANONICAL_PROVIDER_PROTOCOL = new URL(CODEX_FORWARD_BASE_URL).protocol;
 function providerEndpoint(host: string, ...path: string[]): string {
@@ -113,7 +104,7 @@ const STATIC_MODEL_CATALOG_TRANSPORTS: Readonly<Record<string, { adapter: string
 export function providerSupportsLiveModelDiscovery(name: string, provider: WorkspaceProvider): boolean {
   const canonical = STATIC_MODEL_CATALOG_TRANSPORTS[name];
   if (!canonical || provider.adapter !== canonical.adapter) return true;
-  return normalizedBaseUrl(provider.baseUrl) !== normalizedBaseUrl(canonical.baseUrl);
+  return normalizedOpenAiBaseUrl(provider.baseUrl) !== normalizedOpenAiBaseUrl(canonical.baseUrl);
 }
 
 export function hasLoopbackBaseUrl(baseUrl: string): boolean {
@@ -153,9 +144,7 @@ export function usesUnverifiedVertexCredentials(p: WorkspaceProvider | Workspace
 }
 
 function isCanonicalForwardShape(p: WorkspaceProvider): boolean {
-  return p.adapter === "openai-responses"
-    && p.authMode === "forward"
-    && normalizedBaseUrl(p.baseUrl) === CODEX_FORWARD_BASE_URL;
+  return isCanonicalOpenAiForwardProvider(p);
 }
 
 export function isAccountProvider(name: string, p: WorkspaceProvider): boolean {

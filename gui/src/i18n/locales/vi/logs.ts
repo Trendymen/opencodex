@@ -1,6 +1,12 @@
 import type { logs as source } from "../en/logs";
 
 export const logs: Record<keyof typeof source, string> = {
+  "logs.detail.attempt.recovery.agentTaskRecovery": "Khôi phục tác vụ agent được mã hóa",
+  "debug.providerText": "Văn bản phản hồi/suy luận (đã lưu)",
+  "logs.col.upstreamHttpStatus": "Trạng thái HTTP phía trên",
+  "logs.col.localReason": "Lý do cục bộ",
+  "logs.detail.localFailure": "Gửi phản hồi cục bộ thất bại",
+  "logs.detail.localFailureDesc": "OCX không thể gửi phản hồi an toàn. Trạng thái HTTP phía trên được hiển thị riêng.",
   "logs.modelTooltip.quotaPacing": "Điều chỉnh hạn ngạch: yêu cầu {requested}; đã gửi {sent}; lý do: {reason}",
   "logs.title": "Nhật ký yêu cầu",
   "logs.tabLogs": "Nhật ký",

@@ -1,4 +1,10 @@
 export const logs = {
+  "logs.detail.attempt.recovery.agentTaskRecovery": "Encrypted agent-task recovery",
+  "debug.providerText": "Response/reasoning text (persisted)",
+  "logs.col.upstreamHttpStatus": "Upstream HTTP status",
+  "logs.col.localReason": "Local reason",
+  "logs.detail.localFailure": "Local response delivery failed",
+  "logs.detail.localFailureDesc": "OCX could not safely deliver the response. The upstream HTTP status is shown separately.",
   "logs.modelTooltip.quotaPacing": "Quota pacing: requested {requested}; sent {sent}; reason: {reason}",
   // logs
   "logs.title": "Request Logs",

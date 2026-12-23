@@ -1,6 +1,12 @@
 import type { logs as source } from "../en/logs";
 
 export const logs: Record<keyof typeof source, string> = {
+  "logs.detail.attempt.recovery.agentTaskRecovery": "Wiederherstellung verschlüsselter Agentenaufgaben",
+  "debug.providerText": "Antwort-/Reasoning-Text (gespeichert)",
+  "logs.col.upstreamHttpStatus": "Upstream-HTTP-Status",
+  "logs.col.localReason": "Lokaler Grund",
+  "logs.detail.localFailure": "Lokale Antwortzustellung fehlgeschlagen",
+  "logs.detail.localFailureDesc": "OCX konnte die Antwort nicht sicher zustellen. Der Upstream-HTTP-Status wird separat angezeigt.",
   "logs.modelTooltip.quotaPacing": "Kontingentsteuerung: angefordert {requested}; gesendet {sent}; Grund: {reason}",
   "logs.title": "Anfrage-Protokolle",
   "logs.tabLogs": "Protokolle",

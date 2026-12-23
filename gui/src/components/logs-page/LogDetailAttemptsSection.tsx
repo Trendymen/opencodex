@@ -14,9 +14,11 @@ import {
   formatEstimatedUsd,
   formatUsdPrecise,
 } from "../../pages/logs-cost-format";
+import { classifyRequestOutcome } from "../../../../src/usage/request-outcome";
 import {
   formatTokPerSecond,
   metricReasonKey,
+  outcomeKey,
   verificationKey,
   type LogAttempt,
   type LogEntry,
@@ -63,7 +65,9 @@ export function LogDetailAttemptsSection({
             const attemptFailure = failureAttributionLabels(attempt, t);
             const wireSummary = attemptWireSummary(attempt.wire, t, localeCode);
             const recovery = attempt.recoveryKinds.map(recoveryKindLabel).join(", ");
+            const outcome = classifyRequestOutcome(attempt);
             const reason = attemptFailure.cause ?? attempt.errorCode
+              ?? (attempt.status >= 100 && outcome !== "completed" ? t(outcomeKey(attempt)) : undefined)
               ?? (recovery || attemptCost?.kind !== "unavailable"
                 ? t("logs.detail.attempt.completed") : t(metricReasonKey(attemptCost.reason)));
             return (
