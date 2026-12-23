@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { canonicalizeReasoningEfforts, isDeclaredReasoningEffort } from "../reasoning-effort";
+import { canonicalizeListedReasoningLevels, isListableReasoningLevel } from "../reasoning-effort";
 import { routedSlug } from "../providers/slug-codec";
 import type { OcxCustomModel } from "../types";
 
@@ -72,8 +72,8 @@ function salvageRow(record: Record<string, unknown>, fallbackId?: string): OcxCu
   if (Array.isArray(record.reasoningEfforts) && record.reasoningEfforts.length === 0) {
     row.reasoningEfforts = [];
   } else {
-    const efforts = salvageStringList(record.reasoningEfforts, isDeclaredReasoningEffort);
-    if (efforts) row.reasoningEfforts = canonicalizeReasoningEfforts(efforts);
+    const efforts = salvageStringList(record.reasoningEfforts, isListableReasoningLevel);
+    if (efforts) row.reasoningEfforts = canonicalizeListedReasoningLevels(efforts);
     else delete row.reasoningEfforts;
   }
 
@@ -202,11 +202,11 @@ export function customModelsCandidateError(value: unknown): string | null {
     if (entry.reasoningEfforts !== undefined) {
       if (!Array.isArray(entry.reasoningEfforts)) return invalid(`${index}.reasoningEfforts`, "must be an array");
       for (const effort of entry.reasoningEfforts) {
-        if (typeof effort !== "string" || !isDeclaredReasoningEffort(effort)) {
+        if (typeof effort !== "string" || !isListableReasoningLevel(effort)) {
           return invalid(`${index}.reasoningEfforts`, "contains an unsupported effort");
         }
       }
-      ladder = canonicalizeReasoningEfforts(entry.reasoningEfforts as string[]);
+      ladder = canonicalizeListedReasoningLevels(entry.reasoningEfforts as string[]);
     }
     if (entry.defaultReasoningEffort !== undefined
       && (typeof entry.defaultReasoningEffort !== "string"
