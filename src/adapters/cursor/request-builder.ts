@@ -38,6 +38,7 @@ import {
   isCursorClientToolTraceArmed,
   snapshotCursorClientToolIngress,
 } from "./client-tool-trace";
+import { appendRoutedProgressContractPart } from "../../fork/routed-progress-contract";
 
 /** Probe-verified Cursor Connect boundaries, with byte headroom for the enclosing field. */
 export const CURSOR_TOOL_COUNT_LIMIT = 330;
@@ -529,6 +530,10 @@ export function createCursorRequest(
   const visibleTools = cursorToolsForActivePrompt(selectedTools, activeText, toolChoice);
   const budget = applyCursorToolBudget(visibleTools, toolChoice);
   const limitNote = catalogLimitNote(budget.tools, budget.omitted);
+  const system = [...(parsed.context.systemPrompt ?? []), ...(limitNote ? [limitNote] : [])];
+  const guidedSystem = budget.tools.length > 0 && parsed._compactionRequest !== true
+    ? appendRoutedProgressContractPart(system)
+    : system;
   const model = normalizeCursorModelId(
     parsed.modelId,
     parsed.options.reasoning,
@@ -542,7 +547,7 @@ export function createCursorRequest(
     ...(model.routingLevel ? { routingLevel: model.routingLevel } : {}),
     ...(model.maxMode ? { maxMode: true } : {}),
     conversationId: resolveCursorConversationId(parsed, model.modelId, options),
-    system: [...(parsed.context.systemPrompt ?? []), ...(limitNote ? [limitNote] : [])],
+    system: guidedSystem,
     messages,
     rawMessages: parsed.context.messages,
     ...(parsed._compactionRequest === true || parsed._contextCompactionBoundary === true ? { contextUsageReset: true } : {}),

@@ -8,7 +8,7 @@ import { handOffThreadAffinityGeneration } from "./routing/thread-affinity";
 import { codexAccountLogLabel } from "./account-label";
 import { isCodexAccountPaused } from "./account-pause";
 import { clearCodexAccountPin, pinnedCodexAccountId } from "./account-priority";
-import { isCodexAccountUsable, type CodexAccountUsabilityOptions } from "./account-usability";
+import { isCodexAccountUsable } from "./account-usability";
 import { markAccountNeedsReauth } from "./account-runtime-state";
 import { codexAccountPinDrainReason } from "./routing/pin-drain";
 import { POOL_KEY_CODEX, notePoolRotationFailure } from "./pool-rotation";
@@ -104,6 +104,7 @@ import {
   applyQuotaAutoSwitch,
   codexAccountBlockReason,
   codexPoolAccountNeedsCredits,
+  codexAccountHasNonQuotaHealthBlock,
   getEligiblePoolAccounts,
   getPoolAccountPlanForSelection,
   hasCodexQuotaHeadroom,
@@ -129,7 +130,7 @@ import {
   sharesActiveSelection,
   strategySelectionOptionsForModelDetour,
   shouldFailover,
-  peekAlternateCodexAccount,
+  peekAlternateCodexAccount, type CodexAccountSelectionOptions,
 } from "./routing/selection";
 import { mayRebindAffinityForQuota } from "./routing/cache-affinity";
 import {
@@ -236,7 +237,7 @@ registerCodexRefreshGenerationHandoff(handOffThreadAffinityGeneration);
 function hasConfiguredPoolAccount(
   config: OcxConfig,
   accountId: string,
-  selectionOptions?: CodexAccountUsabilityOptions,
+  selectionOptions?: CodexAccountSelectionOptions,
 ): boolean {
   if (accountId === MAIN_CODEX_ACCOUNT_ID) {
     return isCodexAccountUsable(config, accountId, selectionOptions);
@@ -289,14 +290,14 @@ function healthyTransientDetourAccount(
   entry: ThreadAffinityEntry,
   now: number,
   quotaScope?: CodexQuotaScope,
-  selectionOptions?: CodexAccountUsabilityOptions,
+  selectionOptions?: CodexAccountSelectionOptions,
 ): string | null {
   const held = entry.transientDetourAccountId;
   if (
     held !== undefined
     && held !== entry.accountId
     && isCodexAccountSelectable(config, held, now, quotaScope, selectionOptions)
-    && !hasUnrecoveredCodexQuotaRefusal(held, quotaScope)
+    && (selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true || !hasUnrecoveredCodexQuotaRefusal(held, quotaScope))
     && !shouldFailover(config, held, now)
     && !isCodexAccountSoftAvoided(held, now)
     && (!selectionOptions?.observedDeniedModelAccountIds?.has(held)
@@ -313,7 +314,7 @@ function transientDetourAccount(
   entry: ThreadAffinityEntry,
   now: number,
   quotaScope?: CodexQuotaScope,
-  selectionOptions?: CodexAccountUsabilityOptions,
+  selectionOptions?: CodexAccountSelectionOptions,
   mode: "commit" | "peek" = "commit",
 ): string | null {
   const held = healthyTransientDetourAccount(config, entry, now, quotaScope, selectionOptions);
@@ -347,7 +348,7 @@ function lineageServingAccountId(
   config: OcxConfig,
   now: number,
   quotaScope?: CodexQuotaScope,
-  selectionOptions?: CodexAccountUsabilityOptions,
+  selectionOptions?: CodexAccountSelectionOptions,
   modelId?: string,
 ): string | null {
   const entry = (modelId !== undefined
@@ -362,7 +363,7 @@ function lineageServingAccountId(
     ? entry.transientDetourAccountId
     : entry.accountId;
   return isCodexAccountSelectable(config, serving, now, quotaScope, selectionOptions)
-      && !hasUnrecoveredCodexQuotaRefusal(serving, quotaScope)
+      && (selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true || !hasUnrecoveredCodexQuotaRefusal(serving, quotaScope))
       && !shouldFailover(config, serving, now)
       && !isCodexAccountSoftAvoided(serving, now)
       && !pickIncludedUsageReplacement(config, serving, now, quotaScope, selectionOptions)
@@ -384,7 +385,7 @@ function pickLineageServingAccount(
   lineage: CodexThreadLineage,
   now: number,
   quotaScope?: CodexQuotaScope,
-  selectionOptions?: CodexAccountUsabilityOptions,
+  selectionOptions?: CodexAccountSelectionOptions,
   modelId?: string,
 ): { accountId: string; reason: CodexAffinityReason } | null {
   // Cohort keying (#4780) makes a tree share one key, so for a same-session family the parent's
@@ -450,7 +451,7 @@ export function reconcileCodexActiveAfterExclusion(
 function releaseDrainedCodexAccountPin(
   config: OcxConfig,
   selectionOptions?: Pick<
-    CodexAccountUsabilityOptions,
+    CodexAccountSelectionOptions,
     "nativeMainSelectionOnly" | "isMainAccountTokenLive"
   >,
   now: number = Date.now(),
@@ -480,7 +481,7 @@ function previewReusableAffinityAccount(
   config: OcxConfig,
   now: number,
   quotaScope?: CodexQuotaScope,
-  selectionOptions?: CodexAccountUsabilityOptions,
+  selectionOptions?: CodexAccountSelectionOptions,
   lane: "ordinary" | "model" = "ordinary",
 ): string | null {
   if (
@@ -492,7 +493,7 @@ function previewReusableAffinityAccount(
   if (
     !isThreadAffinityGenerationLive(entry)
     || !isCodexAccountSelectable(config, entry.accountId, now, quotaScope, selectionOptions)
-    || hasUnrecoveredCodexQuotaRefusal(entry.accountId, quotaScope)
+    || selectionOptions?.skipOrdinaryCachedQuotaPrecheck !== true && hasUnrecoveredCodexQuotaRefusal(entry.accountId, quotaScope)
     || shouldFailover(config, entry.accountId, now)
   ) {
     // Preview must reach the same answer as resolve, including the transient detour, or the
@@ -510,12 +511,12 @@ function previewReusableAffinityAccount(
     // Resolve drops an expired model detour and checks ordinary affinity next.
     if (lane === "ordinary" && selectionOptions?.retainAccountForUploadedFiles === true
       && isTransientHoldExpired(entry, now) && isThreadAffinityGenerationLive(entry)
-      && !hasUnrecoveredCodexQuotaRefusal(entry.accountId, quotaScope)) {
+      && (selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true || !hasUnrecoveredCodexQuotaRefusal(entry.accountId, quotaScope))) {
       const held = healthyTransientDetourAccount(config, entry, now, quotaScope, selectionOptions);
       if (held !== null) return pickIncludedUsageReplacement(config, held, now, quotaScope, selectionOptions) ?? held;
     }
     if (lane === "ordinary" && config.codexPool?.creditsLast && isTransientHoldExpired(entry, now)
-      && isThreadAffinityGenerationLive(entry) && !hasUnrecoveredCodexQuotaRefusal(entry.accountId, quotaScope)) {
+      && isThreadAffinityGenerationLive(entry) && (selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true || !hasUnrecoveredCodexQuotaRefusal(entry.accountId, quotaScope))) {
       const held = healthyTransientDetourAccount(config, entry, now, quotaScope, selectionOptions);
       if (held !== null) return pickIncludedUsageReplacement(config, held, now, quotaScope, selectionOptions);
     }
@@ -564,7 +565,7 @@ function resetFirstAffinityReplacement(
   config: OcxConfig,
   now: number,
   quotaScope?: CodexQuotaScope,
-  selectionOptions?: CodexAccountUsabilityOptions,
+  selectionOptions?: CodexAccountSelectionOptions,
 ): string | null {
   const threshold = getEffectiveCodexAutoSwitchThreshold(config, entry.accountId);
   if (threshold <= 0) return null;
@@ -611,7 +612,7 @@ function pickCacheSafeQuotaReplacement(
   boundUsage: number,
   now: number,
   quotaScope?: CodexQuotaScope,
-  selectionOptions?: CodexAccountUsabilityOptions,
+  selectionOptions?: CodexAccountSelectionOptions,
 ): string | null {
   const candidates = getEligiblePoolAccounts(
     config,
@@ -641,7 +642,7 @@ function reevaluateAffinityQuota(
   config: OcxConfig,
   now: number,
   quotaScope?: CodexQuotaScope,
-  selectionOptions?: CodexAccountUsabilityOptions,
+  selectionOptions?: CodexAccountSelectionOptions,
 ): string | null {
   const included = pickIncludedUsageReplacement(config, entry.accountId, now, quotaScope, selectionOptions);
   if (included) return included;
@@ -697,7 +698,7 @@ export function previewCodexAccountForRequest(
   config: OcxConfig,
   now = Date.now(),
   quotaScope?: CodexQuotaScope,
-  selectionOptions?: CodexAccountUsabilityOptions,
+  selectionOptions?: CodexAccountSelectionOptions,
   modelId?: string,
   lineage?: CodexThreadLineage,
 ): string | null {
@@ -773,7 +774,7 @@ export function previewCodexAccountForRequest(
     else if (
       hasConfiguredPoolAccount(config, active, selectionOptions)
       && !isCodexAccountPaused(config, active)
-      && !isCodexAccountRotationExcluded(config, active, now, selectionOptions)
+      && !isCodexAccountRotationExcluded(config, active, now, selectionOptions) && (selectionOptions?.skipOrdinaryCachedQuotaPrecheck !== true || !codexAccountHasNonQuotaHealthBlock(config, active, now))
     ) return active;
     else return null;
   }
@@ -800,7 +801,8 @@ export function previewCodexAccountForRequest(
     return hasConfiguredPoolAccount(config, active, selectionOptions) ? active : null;
   }
   if (isCodexAccountPaused(config, active)) return null;
-  if (getCodexQuotaHealthSnapshot(active, quotaScope, now)) {
+  if (selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true && codexAccountHasNonQuotaHealthBlock(config, active, now)) return null;
+  if (selectionOptions?.skipOrdinaryCachedQuotaPrecheck !== true && getCodexQuotaHealthSnapshot(active, quotaScope, now)) {
     return hasConfiguredPoolAccount(config, active, selectionOptions) ? active : null;
   }
   return active;
@@ -809,7 +811,7 @@ export function previewCodexAccountForRequest(
 /** Read-only Pool choice for fallback authorization. Undefined means a mutable decision would be required. */
 export function previewCodexHardLockSelection(
   threadId: string | null, config: OcxConfig, now: number, quotaScope: CodexQuotaScope | undefined,
-  options: CodexAccountUsabilityOptions, lineage?: CodexThreadLineage,
+  options: CodexAccountSelectionOptions, lineage?: CodexThreadLineage,
 ): string | null | undefined {
   const pin = pinnedCodexAccountId(config);
   if (pin !== undefined && codexAccountPinDrainReason(config, pin, options, now) !== undefined) return undefined;
@@ -826,7 +828,7 @@ export function resolveCodexAccountForThreadDetailed(
   config: OcxConfig,
   now = Date.now(),
   quotaScope?: CodexQuotaScope,
-  selectionOptions?: CodexAccountUsabilityOptions,
+  selectionOptions?: CodexAccountSelectionOptions,
   modelId?: string,
   lineage?: CodexThreadLineage,
 ): CodexThreadResolution {
@@ -834,7 +836,7 @@ export function resolveCodexAccountForThreadDetailed(
   // the operator's shared active/pin choice or the task's ordinary-model affinity.
   const modelScopedSelection = selectionOptions?.modelEligibleAccountIds !== undefined;
   let preserveExistingModelScopedAffinity = false;
-  const sharedSelectionOptions: CodexAccountUsabilityOptions | undefined = modelScopedSelection
+  const sharedSelectionOptions: CodexAccountSelectionOptions | undefined = modelScopedSelection || selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true
     ? sharedStateSelectionOptions(selectionOptions) ?? {}
     : selectionOptions;
   // Retiring a spent manual pin is independent of affinity: an existing thread
@@ -866,7 +868,7 @@ export function resolveCodexAccountForThreadDetailed(
       const detourReusable = !isThreadAffinityExpired(detourEntry, now)
         && isThreadAffinityGenerationLive(detourEntry)
         && isCodexAccountSelectable(config, detourEntry.accountId, now, quotaScope, selectionOptions)
-        && !hasUnrecoveredCodexQuotaRefusal(detourEntry.accountId, quotaScope)
+        && (selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true || !hasUnrecoveredCodexQuotaRefusal(detourEntry.accountId, quotaScope))
         && !shouldFailover(config, detourEntry.accountId, now);
       if (detourReusable) {
         const modelReplacement = modelRefusalAffinityReplacement(config, detourEntry.accountId, now, quotaScope, selectionOptions);
@@ -927,12 +929,11 @@ export function resolveCodexAccountForThreadDetailed(
     const generationLive = isThreadAffinityGenerationLive(entry);
     const selectableForSharedState = generationLive
       && isCodexAccountSelectable(config, entry.accountId, now, quotaScope, sharedSelectionOptions);
-    const selectableForRequest = selectableForSharedState
+    const selectableForRequest = (selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true ? generationLive : selectableForSharedState)
       && isCodexAccountSelectable(config, entry.accountId, now, quotaScope, selectionOptions);
     const failoverReady = shouldFailover(config, entry.accountId, now);
-    // A quota refusal outranks every affinity preference, including `pool.cacheAffinity`:
-    // the account has already told this thread it cannot serve it.
-    const quotaRefused = hasUnrecoveredCodexQuotaRefusal(entry.accountId, quotaScope);
+    // A permitted quota precheck outranks affinity preferences.
+    const quotaRefused = selectionOptions?.skipOrdinaryCachedQuotaPrecheck !== true && hasUnrecoveredCodexQuotaRefusal(entry.accountId, quotaScope);
     const healthyForSharedAffinity = selectableForSharedState
       && hasCodexSharedStateQuotaHeadroom(config, entry.accountId, quotaScope, sharedSelectionOptions, now)
       && !quotaRefused
@@ -994,7 +995,7 @@ export function resolveCodexAccountForThreadDetailed(
         && expiredDetour !== undefined
         && expiredDetour !== entry.accountId
         && isCodexAccountSelectable(config, expiredDetour, now, quotaScope, selectionOptions)
-        && !hasUnrecoveredCodexQuotaRefusal(expiredDetour, quotaScope)
+        && (selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true || !hasUnrecoveredCodexQuotaRefusal(expiredDetour, quotaScope))
         && !shouldFailover(config, expiredDetour, now)
         && !isCodexAccountSoftAvoided(expiredDetour, now)
       ) {
@@ -1160,6 +1161,7 @@ export function resolveCodexAccountForThreadDetailed(
       hasConfiguredPoolAccount(config, active, selectionOptions)
       && !isCodexAccountPaused(config, active)
       && !isCodexAccountRotationExcluded(config, active, now, selectionOptions)
+      && (selectionOptions?.skipOrdinaryCachedQuotaPrecheck !== true || !codexAccountHasNonQuotaHealthBlock(config, active, now))
     ) {
       return { status: "selected", accountId: active, affinity: affinityAfterRelease(threadId, releaseReason) };
     } else {
@@ -1212,7 +1214,8 @@ export function resolveCodexAccountForThreadDetailed(
       : { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
   }
   if (isCodexAccountPaused(config, active)) return { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
-  if (getCodexQuotaHealthSnapshot(active, quotaScope, now)) {
+  if (selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true && codexAccountHasNonQuotaHealthBlock(config, active, now)) return { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
+  if (selectionOptions?.skipOrdinaryCachedQuotaPrecheck !== true && getCodexQuotaHealthSnapshot(active, quotaScope, now)) {
     return hasConfiguredPoolAccount(config, active, selectionOptions)
       ? { status: "selected", accountId: active, affinity: affinityAfterRelease(threadId, releaseReason) }
       : { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
