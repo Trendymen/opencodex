@@ -1145,7 +1145,11 @@ export function resolveCodexAccountForThreadDetailed(
       : { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
   }
   if (isCodexAccountPaused(config, active)) return { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
-  if (selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true && codexAccountHasNonQuotaHealthBlock(config, active, now)) return { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
+  if (selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true && codexAccountHasNonQuotaHealthBlock(config, active, now)) {
+    const reason = codexPoolAccountExclusion(config, active, now, quotaScope, selectionOptions, { pinned: pinnedCodexAccountId(config), excludeFailedCandidates: true });
+    if (reason) selectionOptions.onCandidateExcluded?.(reason);
+    return { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
+  }
   if (selectionOptions?.skipOrdinaryCachedQuotaPrecheck !== true && getCodexQuotaHealthSnapshot(active, quotaScope, now)) {
     return hasConfiguredPoolAccount(config, active, selectionOptions)
       ? { status: "selected", accountId: active, affinity: affinityAfterRelease(threadId, releaseReason) }
@@ -1160,8 +1164,6 @@ export function resolveCodexAccountForThreadDetailed(
   }
   return { status: "selected", accountId: active, affinity: affinityAfterRelease(threadId, releaseReason) };
 }
-
-
 
 export function formatCodexProviderForLog(providerName: string, accountId: string | null, config: OcxConfig): string {
   if (!accountId) return providerName;
