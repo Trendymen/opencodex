@@ -81,7 +81,7 @@ export async function handleResponsesInner(
       req, config, logCtx, options, parsed: requestState.parsed, provider: transportState.initialAdapterProvider,
       providerName: requestState.route.providerName, adapterName: transportState.adapter.name,
     });
-    if (compactionProtection.refusal) return compactionProtection.refusal;
+    if (compactionProtection.refusal) return finish(compactionProtection.refusal);
     const agyAcpRefusal = localAcpPreflightResponse({
       adapterName: transportState.runTurnAdapter.name, requestHeaders: req.headers,
       forwardHeaders: requestState.selectedForwardHeaders, body: requestState.parsed._rawBody, comboAttempt: options.comboAttempt === true,

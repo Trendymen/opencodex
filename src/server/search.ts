@@ -118,7 +118,7 @@ export async function handleSearch(
         logCtx.provider = route.providerName;
         // The row charges the model admission judged, not the selector: `combo/search` resolves to
         // one of the combo's targets, and `devin/swe-2` to `swe-2`. The selector stays requested.
-        logCtx.requestedModel = model;
+        logCtx.requestedModel = requestedSearchModel;
         logCtx.model = route.modelId;
         logCtx.routeDecision = route.routeDecision;
         return handleDevinAlphaSearch(
