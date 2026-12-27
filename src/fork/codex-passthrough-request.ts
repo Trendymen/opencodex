@@ -20,7 +20,7 @@ import { redactHostedImageDisplayPaths } from "../server/responses-hosted-image-
 import { parseSyntheticRowId } from "../server/fast-row";
 import { shouldPreparePlaintextV2AgentMessages } from "../responses/plaintext-v2-agent-messages";
 import { isPlaintextV2AgentMessagesEnabledForModel } from "../config/multi-agent-surface";
-import { applyRoutedMultiAgentGuidance } from "../server/responses/core-normalize";
+import { applyRoutedMultiAgentGuidance, applySubagentAnyModelGuidance } from "../server/responses/core-normalize";
 
 export interface CanonicalRequestPreparationContext {
   req: Request;
@@ -179,7 +179,10 @@ export async function prepareCanonicalCodexRequest(source: CodexRequestSource, p
       inboundWire: "responses", supportedDestination: supportsPlaintextV2AgentMessages(context.route.provider), requestBody: parsed._rawBody,
     });
     if (parsed._plaintextV2AgentMessages) parsed._plaintextV2EverPrepared = true;
-    if (permissions.normalizeRequestParameters) await applyRoutedMultiAgentGuidance(parsed, context.route, context.config, context.deferredGuidanceReasoning);
+    if (permissions.normalizeRequestParameters) {
+      await applyRoutedMultiAgentGuidance(parsed, context.route, context.config, context.deferredGuidanceReasoning);
+      await applySubagentAnyModelGuidance(parsed, context.route, context.config, context.logCtx);
+    }
     let committed = false;
     return { body, parsed, release: copy.release, commitPreparedEffects() {
       if (committed) return;

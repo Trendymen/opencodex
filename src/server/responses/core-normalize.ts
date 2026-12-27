@@ -443,17 +443,9 @@ export async function applyFinalRouteRequestNormalization(args: {
 
   if (args.deferMultiAgentGuidance && isCanonicalOpenAiForwardProvider(route.provider)) {
     args.onDeferredGuidanceReasoning?.(parsed.options.reasoning);
-  } else await applyRoutedMultiAgentGuidance(parsed, route, config);
-
-  if (config.subagentAnyModel === true) {
-    const { anyModelGuidance } = await import("./any-model-guidance");
-    const guidance = await anyModelGuidance(parsed, logCtx.requestedModel ?? parsed.modelId);
-    if (guidance) {
-      injectDeveloperMessage(parsed, guidance);
-      if (isInjectionDebugEnabled()) {
-        injectionDebugLog(`[opencodex] ${route.modelId}: any-model guidance injected (surface=${collabSurface(parsed)}, ${guidance.length} chars)`);
-      }
-    }
+  } else {
+    await applyRoutedMultiAgentGuidance(parsed, route, config);
+    await applySubagentAnyModelGuidance(parsed, route, config, logCtx);
   }
 
   {
@@ -579,6 +571,23 @@ export async function applyRoutedMultiAgentGuidance(parsed: OcxParsedRequest, ro
     }
   } else if (isInjectionDebugEnabled() && collabSurface(selected) !== null) {
     injectionDebugLog(`[opencodex] ${route.modelId}: collab surface=${collabSurface(selected)}, guidance silent (effort=${selected.options.reasoning ?? "unset"}, injectionModel=${config.injectionModel ?? "unset"})`);
+  }
+}
+
+export async function applySubagentAnyModelGuidance(
+  parsed: OcxParsedRequest,
+  route: RouteResult,
+  config: OcxConfig,
+  logCtx: Pick<RequestLogContext, "requestedModel">,
+): Promise<void> {
+  if (config.subagentAnyModel !== true) return;
+  const { anyModelGuidance } = await import("./any-model-guidance");
+  const guidance = await anyModelGuidance(parsed, logCtx.requestedModel ?? parsed.modelId);
+  if (guidance) {
+    injectDeveloperMessage(parsed, guidance);
+    if (isInjectionDebugEnabled()) {
+      injectionDebugLog(`[opencodex] ${route.modelId}: any-model guidance injected (surface=${collabSurface(parsed)}, ${guidance.length} chars)`);
+    }
   }
 }
 
