@@ -5,7 +5,7 @@ import { advisorPlanRootConfig } from "./advisor-plan-slot";
 import { admitsHostedAdvisor, scopedAnthropicServerTools } from "../messages-native-scope";
 import { expandRequestHistory, selectResponseReplayOwner } from "./replay-owner";
 import { isPlaintextV2AgentMessagesEnabled, isPlaintextV2AgentMessagesEnabledForModel } from "../../config/multi-agent-surface";
-import { createOfficialApiComboFallbackPolicy, filterComboRecoveryEligible } from "../../fork/official-openai-combo-agent-task";
+import { bindCodexRequestHistory, carryCodexPassthroughResponse, codexPassthroughRequestSource, codexPassthroughResponsePermissions, copyComboChildFailureFields, filterComboRecoveryEligible, linkCodexRequestReplay, prepareComboOfficialApiFallback, resolveComboPoolAccountLabel, resolveComboSyntheticAccountRoute } from "../../fork/combo-runtime-hooks";
 import { comboLogLabel, comboTargetLogLabel } from "../../combos/resolve";
 import { targetSpeedTiersForCombo } from "../../combos/speed";
 import { clientFacingModelLabel, clientFacingModelText } from "../../lib/error-destination";
@@ -103,17 +103,7 @@ import { isThreadSpawnRequest, supportedLadderFor } from "../effort-policy";
 import { eligibleJevComboChoices, jevChoiceEfforts, type JevComboChoice } from "./jev-combo-choice";
 import { applyDroidResponsesReasoningDefault } from "../droid-reasoning-default";
 import { isPlainObject } from "../../lib/plain-data";
-import {
-  clientCancelledResponse,
-  comboModelChangeRefused,
-  comboUnavailable,
-  comboUnavailableResponse,
-  comboMeteredConsentRefused,
-  toolLoopQuotaExhaustedResponse,
-  toolLoopTargetUnavailableResponse,
-  targetIncompatibleResponse,
-  unreadableEncryptedAgentTaskResponse,
-} from "./core-errors";
+import { clientCancelledResponse, comboModelChangeRefused, comboUnavailable, comboUnavailableResponse, comboMeteredConsentRefused, toolLoopQuotaExhaustedResponse, toolLoopTargetUnavailableResponse, targetIncompatibleResponse, unreadableEncryptedAgentTaskResponse } from "./core-errors";
 import { ModelDeniedError } from "../../lib/denied-models";
 import { comboBilledMembers, comboDenialPolicy } from "./combo-model-denial";
 import { comboDecisionHop, comboPrimaryHop } from "./combo-hop-check";
@@ -159,17 +149,9 @@ import {
 } from "../relay";
 import { preflightComboStreamResponse } from "./combo-stream-preflight";
 import { requiredToolContractOf } from "./combo-required-tool-contract";
-import {
-  streamingContextOverflowResponse,
-  jsonContextOverflowResponse,
-  lateAttributionLimitResponse,
-  jsonIncompleteResponse,
-  streamingIncompleteResponse,
-} from "./context-overflow";
+import { streamingContextOverflowResponse, jsonContextOverflowResponse, lateAttributionLimitResponse, jsonIncompleteResponse, streamingIncompleteResponse } from "./context-overflow";
 import { mandatoryResponsesReasoningReplayUnavailable } from "./core-replay";
-import { carryReplayRefusalToClient, isReplayRefusalCode, isReplayRefusalResponse, settleOperatorReplacement, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../lib/upstream-retry";
-import { carryCodexPassthroughResponse, codexPassthroughResponsePermissions, codexPassthroughRequestSource } from "../../fork/codex-passthrough-turn";
-import { bindCodexRequestHistory, linkCodexRequestReplay } from "../../fork/codex-passthrough-source";
+import { carryReplayRefusalToClient, isReplayRefusalCode, settleOperatorReplacement, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../lib/upstream-retry";
 import { createComboProtocolLanes, dispatchNativeComboChild } from "./core-combo-native";
 import { disabledProviderResponse } from "./vibe-acp-preflight";
 import { createJevModelInvoker } from "./jev-model-invoke";
@@ -353,20 +335,15 @@ export async function executeComboResponses(
     }
   };
 
-  const taskInput = (body as { input?: unknown } | undefined)?.input;
-  const unreadableTask = hasUnreadableEncryptedAgentTask(taskInput);
-  const officialApiFallback = createOfficialApiComboFallbackPolicy({
-    config, liveConfig, comboId, comboStrategy: combo.strategy, targets: combo.targets,
-    inboundWire: options.inboundWire ?? "responses", taskInput, unreadableTask,
-  });
-  const unreadableEncryptedAgentTask = unreadableTask || officialApiFallback.strictFallbackDecryptNeeded;
+  const { officialApiFallback, unreadableEncryptedAgentTask } = prepareComboOfficialApiFallback(
+    config, liveConfig, comboId, combo, options.inboundWire, body,
+  );
   const canDecryptUnreadableAgentTask = (target: (typeof combo.targets)[number]): boolean => {
     const provider = resolveComboTargetProvider(config, target).provider;
     if (!provider || provider.disabled === true) return false;
     try {
       const route = routeAdmittedComboTarget(config, admittedBindings, target);
-      return isCanonicalOpenAiForwardProvider(route.provider)
-        || officialApiFallback.canFallbackDecrypt(target, route);
+      return isCanonicalOpenAiForwardProvider(route.provider) || officialApiFallback.canFallbackDecrypt(target, route);
     } catch {
       return false;
     }
@@ -1414,10 +1391,7 @@ export async function executeComboResponses(
           logCtx.usageWireParsed = childLog.usageWireParsed;
         }
         if (isPausedTurn(childLog)) rememberPausedTurn(logCtx);
-        if (childLog.errorCode !== undefined) logCtx.errorCode = childLog.errorCode;
-        if (childLog.causeHint !== undefined) logCtx.causeHint = childLog.causeHint;
-        if (childLog.terminalSource !== undefined) logCtx.terminalSource = childLog.terminalSource;
-        if (childLog.upstreamHttpStatus !== undefined) logCtx.upstreamHttpStatus = childLog.upstreamHttpStatus;
+        copyComboChildFailureFields(logCtx, childLog);
         // A committed stream that ends failed is a target failure too; incomplete is an answer.
         if (status === "failed") jevPin?.forget();
         else settleServingSuccess();
@@ -1442,10 +1416,7 @@ export async function executeComboResponses(
         pick.target, targetRoute, targetSendBudget, turnEffort, jevEffortApplies, comboSpeedTiers, combo.jevQuotaPacing === true,
       );
       nativeChildDispatched = nativeChild !== undefined;
-      if (!nativeChild) {
-        const selector = `${pick.target.provider}/${pick.target.model}`, { fastRow, effortRow } = parseSyntheticRowId(selector, config), baseId = fastRow?.baseId ?? effortRow?.baseId;
-        try { if (baseId) accountRoute = routeConcreteModel(config, baseId); } catch { /* The child handles an unresolved route. */ }
-      }
+      if (!nativeChild) accountRoute = resolveComboSyntheticAccountRoute(config, pick.target, accountRoute);
       // The child still waits on preparation and provider pacing, so its physical send checks the
       // key's live scope and paid consent again. The live Combo rule, target and destination row count as
       // well as the admitted ones, so a target marked paid, a quota-only rule turned on or a destination that
@@ -1881,8 +1852,7 @@ export async function executeComboResponses(
     const poolAccountLabel = poolAccountProviderLabel(childLog.provider, failureProviderName)
       ?? (childLog.accountLogLabel === "main" ? `${failureProviderName}-main` : undefined);
     const failedAccountRoute = childRoute.route ?? accountRoute;
-    const actualPoolAccountLabel = poolAccountProviderLabel(childLog.provider, failedAccountRoute.providerName)
-      ?? (childLog.accountLogLabel === "main" ? `${failedAccountRoute.providerName}-main` : undefined);
+    const actualPoolAccountLabel = resolveComboPoolAccountLabel(childLog, failedAccountRoute.providerName);
     // On 400 and 402 only a credit-balance refusal names an account, and the helper checks the body.
     const failedAccount = failure.response.status === 400 || failure.response.status === 402
       ? creditRefusedAnthropicAccountLabel(

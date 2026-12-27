@@ -1065,7 +1065,7 @@ async function relayImages(
         if (directAdmissionBearer) {
           return relayImages(req, config, endpoint, logCtx, body, {
             forwardCandidates: candidates.forwardCandidates, paused: true, error: error.message,
-          }, turnAdmissionLease, admission);
+          }, turnAdmissionLease, admission, strictModel, relaySelector);
         }
         if (config.images?.provider === undefined) {
           const ccaResponse = await tryCcaImageGeneration(body, config, logCtx, req.signal, endpoint, admission, strictModel);
