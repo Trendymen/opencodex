@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ServerWebSocket } from "bun";
 import { resolveConcurrentInboundBodyLimitBytes } from "../lib/inbound-body-policy";
+import { isAdmissionCurrent } from "../server/auth-cors";
 import { MAX_WS_FRAME_BYTES } from "../server/index/live-sideband";
 import { resolveInboundBodyLimitBytes } from "../server/request-decompress";
 import type { WsData } from "../server/ws-bridge";
@@ -159,6 +160,7 @@ export function wrapModelConversionWebsocket<T>(handler: Bun.WebSocketHandler<T>
   function message(state: SocketState<T>, raw: string | Buffer<ArrayBuffer>): void | Promise<void> {
     state.failed = undefined;
     const data = state.socket.data as unknown as WsData;
+    if (!isAdmissionCurrent(data.admission, deps.config())) return invoke(state, raw, { turn: {}, control: true });
     const rules = (deps.getRules?.() ?? deps.rules).get(state.keyId) ?? [];
     const bytes = rawBytes(raw);
     const priorScope = (): MessageScope => ({ turn: state.current ?? {}, control: true });

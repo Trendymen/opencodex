@@ -14,7 +14,7 @@ export function createNativeSteeringLogObserver(
   const usages = new Map<string, OcxUsage>();
   const terminalFields = [
     "observedTerminalStatus", "terminalHttpStatus", "terminalErrorCode", "terminalIncompleteReason",
-    "committedIncompleteReason", "upstreamError", "upstreamErrorCode", "upstreamErrorType", "failureDetail",
+    "committedIncompleteReason", "terminalResetAt", "upstreamError", "upstreamErrorCode", "upstreamErrorType", "failureDetail",
   ] as const;
   const context = logCtx as unknown as Record<string, unknown>;
   let resetRawTerminal: (() => void) | undefined;
