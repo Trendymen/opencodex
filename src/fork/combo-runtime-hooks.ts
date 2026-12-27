@@ -8,7 +8,6 @@ import { hasUnreadableEncryptedAgentTask } from "../server/responses/encrypted-p
 import type { OcxComboStrategy, OcxConfig } from "../types";
 import {
   createOfficialApiComboFallbackPolicy,
-  filterComboRecoveryEligible,
   type OfficialApiComboFallbackPolicy,
 } from "./official-openai-combo-agent-task";
 
