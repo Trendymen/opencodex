@@ -622,8 +622,16 @@ function matchesGeneratedStandaloneControlFlow(body: string, port: number): bool
   // The Fork builder emits an exact-marker restore hardening block wrapped in sentinels
   // before the official dir-scan block (strict first, official scan as fallback).
   // Recognition drops a sentinel span if and only if its interior is byte-identical
-  // to the builder's canonical block; forged sentinels or edited hardening stay and
-  // fail closed as unknown.
+  // to either the current canonical block or the historical v2.100.38-ben.1 standalone
+  // block (which used rmdir before v2.100.39's non-destructive restore invariant);
+  // forged sentinels or edited hardening stay and fail closed as unknown.
+  const currentForkRestoreInterior = FORK_WINDOWS_RESTORE_GUARDED_SPAN.slice(1, -1);
+  const legacyForkRestoreInterior = currentForkRestoreInterior.map(line =>
+    line === 'if exist "%OCX_PKG_DIR%" goto no_backup'
+      ? 'if exist "%OCX_PKG_DIR%" rmdir /s /q "%OCX_PKG_DIR%" 2>nul'
+      : line,
+  );
+  const recognizedForkRestoreInteriors = [currentForkRestoreInterior, legacyForkRestoreInterior];
   const withoutForkGuardedRestoreSpan = (scriptLines: string[]): string[] => {
     const out: string[] = [];
     let index = 0;
@@ -631,9 +639,10 @@ function matchesGeneratedStandaloneControlFlow(body: string, port: number): bool
       if (scriptLines[index] === FORK_WINDOWS_RESTORE_BEGIN) {
         const end = scriptLines.indexOf(FORK_WINDOWS_RESTORE_END, index + 1);
         const interior = end < 0 ? [] : scriptLines.slice(index + 1, end);
-        const canonical = FORK_WINDOWS_RESTORE_GUARDED_SPAN.slice(1, -1);
-        if (end > index && interior.length === canonical.length
-          && interior.every((line, offset) => line === canonical[offset])) {
+        if (end > index && recognizedForkRestoreInteriors.some(canonical =>
+          interior.length === canonical.length
+          && interior.every((line, offset) => line === canonical[offset]),
+        )) {
           index = end + 1;
           continue;
         }
