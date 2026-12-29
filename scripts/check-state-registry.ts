@@ -70,12 +70,12 @@ const NON_STORE_GROUPS: Record<string, readonly string[]> = {
   "text that is not a filename": [
     "1.json", // the shell argument "$1.json" in the link receipt reader (link-receipts/*.json)
     "responses-core.protocol.json", // prefix of a conformance case id
+    "response.json", // timeline event name in src/fork/inbound-response-debug.ts
   ],
   "Fork provider diagnostic capture artifacts (not compatibility-gated state)": [
     "kimi-tool-schema-catalog-*.json",
     "provider-debug-*-*.jsonl",
     "provider-debug.jsonl",
-    "response.json",
     "timeline-*-*.jsonl",
   ],
 };
