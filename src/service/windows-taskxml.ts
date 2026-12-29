@@ -97,7 +97,7 @@ export const FORK_WINDOWS_RESTORE_GUARDED_SPAN: readonly string[] = [
   'for /f "usebackq delims=" %%B in (`"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -Command "$ErrorActionPreference=\'Stop\'; $m=Get-Content -Raw -LiteralPath $env:OCX_TRANSACTION ^| ConvertFrom-Json; $b=[IO.Path]::GetFullPath([string]$m.backup); $scope=[IO.Path]::GetFullPath([IO.Path]::Combine($env:OCX_PKG_DIR,\'..\')); $root=[IO.Directory]::GetParent($b); $item=Get-Item -LiteralPath $b -Force; $rootItem=Get-Item -LiteralPath $root.FullName -Force; if($root -and $root.Parent -and $root.Parent.FullName -ieq $scope -and $root.Name -match \'^\\.ocx-backup-[0-9A-Za-z-]+$\' -and [IO.Path]::GetFileName($b) -eq \'opencodex\' -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)){[Console]::Out.Write($b)}" 2^>nul`) do set "OCX_BACKUP=%%B"',
   'if not defined OCX_BACKUP goto :fork_official_fallback',
   'if not exist "%OCX_BACKUP%\\package.json" goto :fork_official_fallback',
-  'if exist "%OCX_PKG_DIR%" rmdir /s /q "%OCX_PKG_DIR%" 2>nul',
+  'if exist "%OCX_PKG_DIR%" goto no_backup',
   'move "%OCX_BACKUP%" "%OCX_PKG_DIR%" >nul 2>&1',
   'if exist "%OCX_PKG_DIR%\\package.json" (',
   '  del /f /q "%OCX_TRANSACTION%" >nul 2>&1',

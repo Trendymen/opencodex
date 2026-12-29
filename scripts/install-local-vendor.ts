@@ -7,6 +7,7 @@ import { randomBytes } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { commandInvocation } from "../src/lib/win-exec";
 import { isRealBunBinary } from "../src/lib/bun-binary-validator.mjs";
+import { NATIVE_SET_MANIFEST_PATH } from "../src/lib/native-set";
 import { CHILD_RELEASE_DIGESTS_PATH } from "../src/link/child-binary-cache-fill.mjs";
 
 export const LOCAL_PREP_PREFIX = ".ocx-local-prep-";
@@ -14,9 +15,12 @@ const COPY_CONCURRENCY = 32;
 const SENSITIVE_ARCHIVE_SEGMENTS = new Set([".env", ".npmrc", ".git", ".gitconfig"]);
 const IGNORED_OS_NOISE_FILES = new Set([".ds_store", "thumbs.db"]);
 const COW_UNSUPPORTED_CODES = new Set(["ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS", "EINVAL"]);
-// Release-CI-injected digest manifest that is absent in source checkouts.
+// Release-CI-injected manifests and native artifacts that are absent in source checkouts.
 const RELEASE_ONLY_OPTIONAL_PACKAGE_FILES = new Set([
   CHILD_RELEASE_DIGESTS_PATH.replaceAll("\\", "/"),
+  NATIVE_SET_MANIFEST_PATH.replaceAll("\\", "/"),
+  "native/ocx_core.wasm",
+  "native/bin/ocx-acp",
 ]);
 
 export function bundledDependenciesForLocalPackage(

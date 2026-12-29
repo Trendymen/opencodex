@@ -984,6 +984,11 @@ export async function executeResponsesRunTurn(
           { bufferCompaction: routedCompaction, maxReasoningHoldMs: DEFAULT_MAX_REASONING_HOLD_MS },
         );
         if (preflight === COMBO_PREFLIGHT_STALLED || preflight === COMBO_PREFLIGHT_ABORTED) {
+          cancelResponseCompletion();
+          runTurnAbort.abort();
+          queue.close();
+          cleanupRunTurnAbort();
+          delivery?.finish(false);
           const failure = preflight === COMBO_PREFLIGHT_STALLED
             ? formatErrorResponse(504, "upstream_error", "upstream_stall_timeout: adapter preflight stalled")
             : formatErrorResponse(499, "client_cancelled", "Client cancelled adapter preflight");
@@ -993,8 +998,11 @@ export async function executeResponsesRunTurn(
         }
         if (preflight.error || preflight.empty) {
           if (preflight.error?.usage) transportState.bindKeyUsageFromBridge(preflight.error.usage);
+          cancelResponseCompletion();
           runTurnAbort.abort();
           queue.close();
+          cleanupRunTurnAbort();
+          delivery?.finish(false);
           const classified = adapterFailureFromEvent(preflight.error ?? {
             type: "error", status: 502, message: "Adapter ended before producing a response",
           });
