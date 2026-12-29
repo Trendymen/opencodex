@@ -61,6 +61,8 @@ function buildConfigFieldShape(): ObjectShape {
   const openRouterRouting = closedShape(OPENROUTER_ROUTING_KEYS);
   const vercelRouting = closedShape(VERCEL_GATEWAY_ROUTING_KEYS);
   return extend(root, {
+    // Fork strict listener topology fails closed in assertForkModelApiRawConfig instead of stripping unknown keys.
+    forkModelApiListener: { kind: "leaf" },
     // A lost decline would ask for consent again, and an unreadable link refuses every later save.
     telemetry: withContained(objectShape(root.fields.get("telemetry")), false),
     client: withContained(objectShape(root.fields.get("client")), false),
