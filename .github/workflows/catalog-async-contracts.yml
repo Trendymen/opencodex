@@ -23,9 +23,12 @@ on:
       - src/lib/passive-read.ts
       - src/lib/plain-data.ts
       - src/lib/redact.ts
+      - src/lib/response-body-inactivity.ts
       - src/lib/test-home-guard.ts
       - src/lib/translator-budget.ts
       - src/lib/upstream-retry.ts
+      - src/fork/codex-passthrough-secrets.ts
+      - src/fork/codex-passthrough-turn.ts
       - src/adapters/cursor/discovery.ts
       - src/adapters/cursor/live-models.ts
       - src/adapters/identity.ts
