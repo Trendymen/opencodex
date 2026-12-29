@@ -241,7 +241,7 @@ function loadConfigUnobserved(): OcxConfig {
     bytes = readFileSync(configPath);
     parsed = JSON.parse(bytes.toString("utf-8").replace(/^\uFEFF/, ""));
     const newer = newerConfigVersion(parsed);
-    if (newer && parsed && typeof parsed === "object") return newerConfigView(parsed, newer, configPath);
+    if (newer && parsed !== null && typeof parsed === "object") return newerConfigView(parsed, newer, configPath);
     ignoreUnknownConfigFields(parsed);
     projectRemovedOpenCodeFreeSnapshot(parsed, { path: configPath, bytes });
     assertForkModelApiRawConfig(parsed);

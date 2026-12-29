@@ -358,7 +358,23 @@ function preflight(scenario: Scenario): { status: number | null; output: string;
     const bin = join(directory, "bin");
     mkdirSync(repo);
     mkdirSync(bin);
-    for (const path of [...VERSION_SOURCE_PATHS, "scripts/ci/release-preflight.sh", "scripts/release-version-sources.ts", "scripts/version-line.ts"]) {
+    for (const path of [
+      ...VERSION_SOURCE_PATHS,
+      "scripts/ci/release-preflight.sh",
+      "scripts/release-version-sources.ts",
+      "scripts/version-line.ts",
+      "scripts/git-repository-env.ts",
+      "scripts/release-promotion-check.ts",
+      "scripts/family/release-gate.ts",
+      "scripts/family/git.ts",
+      "scripts/family/lock.ts",
+      "scripts/family/release-age.ts",
+      "scripts/family/run.ts",
+      "scripts/family/tree.ts",
+      "scripts/family/rust-source.ts",
+      "scripts/family/workspace.ts",
+      "src/lib/win-exec.ts",
+    ]) {
       const target = join(repo, path);
       mkdirSync(dirname(target), { recursive: true });
       copyFileSync(repoPath(path), target);

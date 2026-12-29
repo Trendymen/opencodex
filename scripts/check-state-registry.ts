@@ -35,7 +35,7 @@ const NON_STORE_GROUPS: Record<string, readonly string[]> = {
     "catalog.json", "client-tools.json", "result.json",
   ],
   "record beside an installed program while an update replaces it": [
-    ".ocx-recovery.json", ".ocx-swap.json", ".ocx-update-owner.json", "transaction.json",
+    ".ocx-recovery.json", ".ocx-swap.json", ".ocx-transaction.json", ".ocx-update-owner.json", "transaction.json",
   ],
   "file on a remote machine outside its OpenCodex home": ["no-proxy-receipt.json"],
   "file at a path the user chooses, or its placeholder in help text": ["bundle.json", "profile.json", "requests.jsonl"],
@@ -70,6 +70,13 @@ const NON_STORE_GROUPS: Record<string, readonly string[]> = {
   "text that is not a filename": [
     "1.json", // the shell argument "$1.json" in the link receipt reader (link-receipts/*.json)
     "responses-core.protocol.json", // prefix of a conformance case id
+  ],
+  "Fork provider diagnostic capture artifacts (not compatibility-gated state)": [
+    "kimi-tool-schema-catalog-*.json",
+    "provider-debug-*-*.jsonl",
+    "provider-debug.jsonl",
+    "response.json",
+    "timeline-*-*.jsonl",
   ],
 };
 
