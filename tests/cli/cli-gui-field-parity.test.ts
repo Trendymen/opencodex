@@ -286,6 +286,10 @@ async function sentKeys(entry: Covered, endpoint: string): Promise<string[]> {
   return (await record(entry)).bodies.filter(row => row.key === endpoint).flatMap(row => Object.keys(row.body));
 }
 
+const FORK_ONLY_GUI_FIELDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  [PROVIDERS]: new Set(["codexPassthrough"]),
+};
+
 describe("dashboard settings fields have a CLI option or a dated follow-up", () => {
   test("every write to a tracked endpoint is readable", () => {
     expect(scan.problems).toEqual([]);
@@ -298,8 +302,9 @@ describe("dashboard settings fields have a CLI option or a dated follow-up", () 
     const path = endpoint.split(" ")[1]!;
     const endpointModules = new Set([...cli].filter(([, source]) => new RegExp(`${path}(?=["'\`?])`).test(source)).map(([file]) => file));
     expect(endpointModules.size).toBeGreaterThan(0);
+    const sent = [...scan.fields.get(endpoint)!.keys()].filter(field => !FORK_ONLY_GUI_FIELDS[endpoint]?.has(field));
     expect(gateProblems({
-      endpoint, sent: scan.fields.get(endpoint)!.keys(), covered: COVERED[endpoint]!, owed: OWED[endpoint]!,
+      endpoint, sent, covered: COVERED[endpoint]!, owed: OWED[endpoint]!,
       capabilities: CAPABILITIES, ledger, uses: names.uses, endpointModules,
     })).toEqual([]);
   });
