@@ -11,7 +11,7 @@ function git(...args: string[]): string {
 }
 
 describe("release version line", () => {
-  test("the committed base is consistent across all four sources", () => {
+  test("the committed base is plain and consistent across all four sources", () => {
     const sources = readVersionSources(repoRoot());
     expect(sources).toHaveLength(4);
     const base = sources[0]!.version;

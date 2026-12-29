@@ -18,11 +18,14 @@ import {
 } from "../src/service";
 import { DEFAULT_PROBE_TIMEOUT_MS, findLiveProxy, probeReadiness, proxyIdentityAt } from "../src/server/proxy-liveness";
 import { statusWinswRaw, type WinswStatus } from "../src/lib/winsw";
+import { getConfigDir } from "../src/config";
 import { FORK_FAST_WINDOWS_STOP_ENV } from "../src/fork/windows-fast-stop-native";
 import { STOP_TEARDOWN_HANDED_OVER_EXIT_CODE } from "../src/update/stop-contract.mjs";
 import { UPDATE_TEARDOWN_HANDOVER_ENV, withoutUpdateTeardownHandover } from "../src/update/teardown-handover";
+import { openLauncherActivation } from "../src/update/launcher-update-flow.mjs";
 import { generateCompatibilityVersionManifest } from "./generate-compatibility-version";
 import { normalizePackageModes } from "./prepare-package";
+import { writeUpdateContract } from "./update-contract";
 import {
   assertRootManifestUnchanged,
   defaultLocalPackageStageOptions,
@@ -32,6 +35,7 @@ import {
   type PreparedLocalPackage,
 } from "./install-local-vendor";
 import {
+  installedPackageVersion,
   launcherUsableAfterNpmUpdate,
   transactionalNpmUpdate,
   verifyInstallTree,
@@ -536,6 +540,7 @@ export interface LocalInstallLifecycleDeps {
 export type PreparedLocalStageOptions = Readonly<{
   platform?: NodeJS.Platform;
   renameSync?: typeof renameSync;
+  stateHome?: string;
 }>;
 
 export function replacePreparedLocalPackage(
@@ -546,24 +551,59 @@ export function replacePreparedLocalPackage(
   log: (line: string) => void = () => {},
   stageOptions?: PreparedLocalStageOptions,
 ): void {
-  let stageError: string | undefined;
-  const transaction = transactionalNpmUpdate({
-    packageDir,
-    pkgName: name,
-    targetVersion: version,
-    tag: "latest",
-    runNpm: args => {
-      const result = runPreparedLocalStage(args, prepared, packageDir, name, version, stageOptions);
-      stageError = result.error;
-      return { status: result.status };
-    },
-    log,
-  });
-  if (!transaction.ok) {
+  const stateHome = stageOptions?.stateHome ?? getConfigDir();
+  const currentVersion = installedPackageVersion(packageDir);
+  if (!currentVersion) {
     throw Object.assign(
-      new Error(`local package transaction failed (${transaction.phase}): ${stageError ?? transaction.error}`),
-      { localInstallRecoverySafe: transaction.recoveryUnsafe !== true && launcherUsableAfterNpmUpdate(transaction) },
+      new Error("installed package version could not be read before activation"),
+      { localInstallRecoverySafe: true },
     );
+  }
+  let activation: ReturnType<typeof openLauncherActivation>;
+  try {
+    if (lstatSync(stateHome, { throwIfNoEntry: false }) === undefined) {
+      mkdirSync(stateHome, { recursive: true, mode: 0o700 });
+    }
+    activation = openLauncherActivation({
+      home: stateHome,
+      packageDir,
+      currentVersion,
+      targetVersion: version,
+      snapshotRequired: false,
+      authorize: () => true,
+    });
+  } catch (error) {
+    throw Object.assign(
+      new Error(`local package activation failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error }),
+      { localInstallRecoverySafe: true },
+    );
+  }
+  let stageError: string | undefined;
+  try {
+    const transaction = transactionalNpmUpdate({
+      packageDir,
+      pkgName: name,
+      targetVersion: version,
+      tag: "latest",
+      stateHome,
+      activation,
+      runNpm: args => {
+        const result = runPreparedLocalStage(args, prepared, packageDir, name, version, stageOptions);
+        stageError = result.error;
+        return { status: result.status };
+      },
+      log,
+    });
+    if (!transaction.ok) {
+      activation.abort();
+      throw Object.assign(
+        new Error(`local package transaction failed (${transaction.phase}): ${stageError ?? transaction.error}`),
+        { localInstallRecoverySafe: transaction.recoveryUnsafe !== true && launcherUsableAfterNpmUpdate(transaction) },
+      );
+    }
+    activation.commit();
+  } finally {
+    activation.release();
   }
 }
 
@@ -1367,14 +1407,6 @@ export function collectGuiSharedSrcFiles(
   if (!isRegularDirectoryPath(srcRoot)) return [];
   const canonicalSrcRoot = realpathSync(srcRoot);
   const guiDir = join(packageRoot, "gui");
-  const guiSrcRoot = join(guiDir, "src");
-  const canonicalGuiSrcRoot = isRegularDirectoryPath(guiSrcRoot)
-    ? realpathSync(guiSrcRoot)
-    : join(canonicalPackageRoot, "gui", "src");
-  const classicSrcRoot = join(guiDir, "classic", "src");
-  const canonicalClassicSrcRoot = isRegularDirectoryPath(classicSrcRoot)
-    ? realpathSync(classicSrcRoot)
-    : null;
 
   const initialFiles = guiFiles ?? (
     isRegularDirectoryPath(guiDir)
@@ -1383,11 +1415,11 @@ export function collectGuiSharedSrcFiles(
   );
   const queue: Array<{ path: string; text?: string }> = [];
   for (const file of initialFiles) {
-    if (!file.rel.startsWith("src/") && !file.rel.startsWith("classic/")) continue;
+    if (!file.rel.startsWith("src/")) continue;
     if (extname(file.path) in GUI_SOURCE_TRANSPILERS) {
       queue.push({
         path: file.path,
-        ...(file.contents ? { text: file.contents.toString("utf8") } : {}),
+        ...("contents" in file && file.contents ? { text: file.contents.toString("utf8") } : {}),
       });
     }
   }
@@ -1411,41 +1443,29 @@ export function collectGuiSharedSrcFiles(
     } catch {
       canonicalCurrent = null;
     }
-    const importerBases: Array<{ file: string; canonicalDir: string }> = [
-      { file: current.path, canonicalDir: dirname(canonicalCurrent ?? resolve(current.path)) },
-    ];
-    if (canonicalClassicSrcRoot && canonicalCurrent && pathIsContained(canonicalClassicSrcRoot, canonicalCurrent)) {
-      // Match gui/vite.classic.config.ts classicOverlay(): classic/src files resolve relative imports as if in gui/src.
-      const relFromClassic = relative(canonicalClassicSrcRoot, canonicalCurrent);
-      importerBases.push({
-        file: join(guiSrcRoot, relFromClassic),
-        canonicalDir: dirname(join(canonicalGuiSrcRoot, relFromClassic)),
-      });
-    }
+    const importerDir = dirname(canonicalCurrent ?? resolve(current.path));
     for (const specifier of extractRelativeModuleSpecifiers(code, ext)) {
       const cleaned = specifier.split(/[?#]/, 1)[0] ?? "";
       if (!cleaned.startsWith(".")) continue;
-      for (const base of importerBases) {
-        const lexicalTarget = resolve(base.canonicalDir, cleaned);
-        const insideSrcRoot = process.platform === "win32"
-          ? lexicalTarget.toLowerCase() === canonicalSrcRoot.toLowerCase()
-            || pathIsContained(canonicalSrcRoot.toLowerCase(), lexicalTarget.toLowerCase())
-          : lexicalTarget === canonicalSrcRoot || pathIsContained(canonicalSrcRoot, lexicalTarget);
-        if (!insideSrcRoot) continue;
-        const target = resolveRelativeModuleFile(base.file, specifier);
-        if (!target) continue;
-        let canonicalTarget: string;
-        try {
-          canonicalTarget = realpathSync(target);
-        } catch {
-          continue;
-        }
-        if (!pathIsContained(canonicalSrcRoot, canonicalTarget)) continue;
-        const rel = `src/${relative(canonicalSrcRoot, canonicalTarget).replaceAll("\\", "/")}`;
-        if (!shared.has(rel)) {
-          shared.set(rel, canonicalTarget);
-          queue.push({ path: canonicalTarget });
-        }
+      const lexicalTarget = resolve(importerDir, cleaned);
+      const insideSrcRoot = process.platform === "win32"
+        ? lexicalTarget.toLowerCase() === canonicalSrcRoot.toLowerCase()
+          || pathIsContained(canonicalSrcRoot.toLowerCase(), lexicalTarget.toLowerCase())
+        : lexicalTarget === canonicalSrcRoot || pathIsContained(canonicalSrcRoot, lexicalTarget);
+      if (!insideSrcRoot) continue;
+      const target = resolveRelativeModuleFile(current.path, specifier);
+      if (!target) continue;
+      let canonicalTarget: string;
+      try {
+        canonicalTarget = realpathSync(target);
+      } catch {
+        continue;
+      }
+      if (!pathIsContained(canonicalSrcRoot, canonicalTarget)) continue;
+      const rel = `src/${relative(canonicalSrcRoot, canonicalTarget).replaceAll("\\", "/")}`;
+      if (!shared.has(rel)) {
+        shared.set(rel, canonicalTarget);
+        queue.push({ path: canonicalTarget });
       }
     }
   }
@@ -1481,7 +1501,7 @@ export function computeGuiInputFingerprint(packageRoot = root): string {
     hash.update(`gui:${file.rel}\0${contents.length}\0`);
     hash.update(contents);
     hash.update("\0");
-    if (file.rel.startsWith("src/") || file.rel.startsWith("classic/")) {
+    if (file.rel.startsWith("src/")) {
       loadedGuiFiles.push({ rel: file.rel, path: file.path, contents });
     }
   }
@@ -1499,8 +1519,7 @@ export function computeGuiInputFingerprint(packageRoot = root): string {
 
 export function computeGuiDistFingerprint(packageRoot = root): string | null {
   const distDir = join(packageRoot, "gui", "dist");
-  const classicDistDir = join(distDir, "classic");
-  if (!isRegularDirectoryPath(distDir) || !isRegularDirectoryPath(classicDistDir)) {
+  if (!isRegularDirectoryPath(distDir)) {
     return null;
   }
   let files: Array<{ rel: string; path: string }>;
@@ -1595,7 +1614,6 @@ export function canSkipGuiBuild(
   try {
     assertGuiFontStack(join(packageRoot, "gui", "dist", "assets"), "cached gui/dist/assets");
     assertGuiLogsScroll(join(packageRoot, "gui", "dist", "assets"), "cached gui/dist/assets");
-    assertGuiLogsScroll(join(packageRoot, "gui", "dist", "classic", "assets"), "cached gui/dist/classic/assets");
     assertGuiSidebarVersion(join(packageRoot, "gui", "dist"), "cached gui/dist");
   } catch {
     return { skip: false, inputFingerprint };
@@ -1645,7 +1663,6 @@ function verifyLocalPackageTree(packageDir: string, name: string, version: strin
   if (!validated || !cli) throw new Error("package identity or CLI entrypoint is invalid");
   assertGuiFontStack(join(validated.root, "gui", "dist", "assets"), "installed gui/dist/assets");
   assertGuiLogsScroll(join(validated.root, "gui", "dist", "assets"), "installed gui/dist/assets");
-  assertGuiLogsScroll(join(validated.root, "gui", "dist", "classic", "assets"), "installed gui/dist/classic/assets");
   assertGuiSidebarVersion(join(validated.root, "gui", "dist"), "installed gui/dist");
   return { root: validated.root, cli };
 }
@@ -1802,6 +1819,7 @@ export async function runLocalInstaller(args = process.argv.slice(2)): Promise<n
   if (guiCheck.skip) {
     console.log("==> GUI unchanged (fingerprint match), updating compatibility manifest...");
     generateCompatibilityVersionManifest(root);
+    writeUpdateContract(root);
     if (process.platform !== "win32") normalizePackageModes(root);
     assertSourceManifest("source preparation");
     console.log(`    GUI build skipped; compatibility manifest and patches verified (${formatDurationMs(performance.now() - guiStartedAt)})`);
@@ -1813,7 +1831,6 @@ export async function runLocalInstaller(args = process.argv.slice(2)): Promise<n
     const fontPatch = patchBuiltGuiFontStack();
     console.log("==> Patching built GUI logs table scroll...");
     patchBuiltGuiLogsScroll();
-    patchBuiltGuiLogsScroll(join(root, "gui", "dist", "classic", "assets"), "built gui/dist/classic/assets");
     console.log("==> Patching built GUI sidebar version...");
     patchBuiltGuiSidebarVersion();
     assertSourceManifest("built GUI patching");
