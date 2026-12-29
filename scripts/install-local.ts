@@ -579,6 +579,7 @@ export function replacePreparedLocalPackage(
     );
   }
   let stageError: string | undefined;
+  let aborted = false;
   try {
     const transaction = transactionalNpmUpdate({
       packageDir,
@@ -595,6 +596,7 @@ export function replacePreparedLocalPackage(
       log,
     });
     if (!transaction.ok) {
+      aborted = true;
       activation.abort();
       throw Object.assign(
         new Error(`local package transaction failed (${transaction.phase}): ${stageError ?? transaction.error}`),
@@ -602,6 +604,11 @@ export function replacePreparedLocalPackage(
       );
     }
     activation.commit();
+  } catch (error) {
+    if (!aborted) {
+      try { activation.abort(); } catch { /* next startup reconciles any unwritable journal */ }
+    }
+    throw error;
   } finally {
     activation.release();
   }
@@ -1402,7 +1409,6 @@ export function collectGuiSharedSrcFiles(
   packageRoot: string,
   guiFiles?: ReadonlyArray<{ rel: string; path: string; contents?: Buffer }>,
 ): Array<{ rel: string; path: string }> {
-  const canonicalPackageRoot = realpathSync(packageRoot);
   const srcRoot = join(packageRoot, "src");
   if (!isRegularDirectoryPath(srcRoot)) return [];
   const canonicalSrcRoot = realpathSync(srcRoot);
