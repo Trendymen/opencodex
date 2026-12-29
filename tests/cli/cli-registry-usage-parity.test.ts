@@ -22,6 +22,7 @@ const LISTED_WITHOUT_CAPABILITY: Readonly<Record<string, Readonly<Record<string,
   integration: { claude: "alias of ocx claude", grok: "alias of ocx grok" },
   commandcode: { status: "bare command", show: "alias of status", list: "alias of status", enable: "alias of integration client",
     disable: "alias of integration client", history: "alias of integration client", journal: "alias of history" },
+  debug: { "provider-text": "Fork-only extension without upstream capability entry" },
 };
 
 /** Commands whose capabilities stop at the root, or that forward to another command. The list is exact too. */

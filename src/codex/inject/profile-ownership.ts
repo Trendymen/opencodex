@@ -29,8 +29,12 @@ const table = (marker: string, name: string, scheme: string, admission: string):
   "\n" + literal(marker) + literal("[model_providers.opencodex]") + "name = " + name + "\nbase_url = " + route(scheme) + "\n"
   + literal('wire_api = "responses"') + admission + optional(literal("supports_websockets = true"));
 const LOGIN = literal("requires_openai_auth = true");
+const STANDALONE_SEARCH = literal("supports_standalone_web_search = true");
 /** With an admission token, for client compaction, or for a Desktop without a login. Only one of the three has no login. */
 const ADMISSION = "(?:" + LOGIN + optional(literal('env_key = "OPENCODEX_API_AUTH_TOKEN"')) + "|" + literal("requires_openai_auth = false") + ")";
+/** Fork buildProviderTableBlockForTarget emits supports_standalone_web_search right after requires_openai_auth. */
+const FORK_ADMISSION = "(?:" + LOGIN + STANDALONE_SEARCH + optional(literal('env_key = "OPENCODEX_API_AUTH_TOKEN"'))
+  + "|" + literal("requires_openai_auth = false") + STANDALONE_SEARCH + ")";
 
 /** One entry per form a release wrote. Lines that never occurred together are not a form. */
 const GENERATED_FILES: readonly RegExp[] = [
@@ -42,8 +46,10 @@ const GENERATED_FILES: readonly RegExp[] = [
     LOGIN + optional(literal('env_http_headers = { "x-opencodex-api-key" = "OPENCODEX_API_AUTH_TOKEN" }')))),
   // Until 9880c3cad2 the marker did not name the undo command.
   named(String.raw`\S+`, optional(FEATURES) + table(OCX_SECTION_MARKER, text("label"), "https?", ADMISSION)),
-  // Since 8ef15263e6 with the capabilities.
-  named(String.raw`\S+`, optional(FEATURES) + table(OCX_ROUTING_MARKER_LINE, text("label"), "https?", ADMISSION)
+  // Earlier upstream release with the undo marker and without capabilities.
+  named(String.raw`\S+`, optional(FEATURES) + table(OCX_ROUTING_MARKER_LINE, text("label"), "https?", ADMISSION)),
+  // Fork releases with supports_standalone_web_search = true (and since 8ef15263e6 with capabilities).
+  named(String.raw`\S+`, optional(FEATURES) + table(OCX_ROUTING_MARKER_LINE, text("label"), "https?", FORK_ADMISSION)
     + optional(literal(OCX_PROVIDER_CAPABILITIES_LINE))),
 ];
 
