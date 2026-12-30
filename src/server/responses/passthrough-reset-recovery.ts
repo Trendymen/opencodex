@@ -399,7 +399,7 @@ export function buildPassthroughExchangeResult(
     inboundDebugObserver: tools.inboundDebugObserver,
     set inboundDebugUsesRawTerminalRepairTap(value: boolean) { tools.setInboundDebugUsesRawTerminalRepairTap(value); },
     set isEventStream(value: boolean) { tools.setIsEventStream(value); },
-    notePlaintextClientTerminal(status: ResponsesTerminalStatus): void { tools.notePlaintextClientTerminal(status); },
+    notePlaintextClientTerminal: tools.notePlaintextClientTerminal,
     get undeclaredToolGuardActive(): boolean { return tools.getUndeclaredToolGuardActive(); },
     set undeclaredToolGuardActive(value: boolean) { tools.setUndeclaredToolGuardActive(value); },
     noteInspectedPayload: tools.noteInspectedPayload,
