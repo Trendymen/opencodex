@@ -1,21 +1,23 @@
 import { releaseCodexAuthContextProbeLease } from "../codex/auth-context";
+import { hasResponseMediaType } from "../lib/http-response-semantics";
 import { isReplayRefusalResponse, markResponseNonReplayable } from "../lib/upstream-retry";
 import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers";
-import { isXaiGrokOAuth } from "../providers/xai-privacy-mode";
-import { createSseInspector, relaySseWithFailedTail, relayWithAbort } from "../server/relay";
-import { noteRelaySyntheticTail } from "../server/request-log-terminal-status";
+import { trackStreamLifetime } from "../server/lifecycle";
+import { createSseInspector } from "../server/relay";
 import { consumeComboFailure } from "../server/responses/core-combo-failure";
+import { isNativeControlResponse } from "../server/responses/native-response-control";
+import { classifyPlaintextV2SseResponse } from "../server/responses/passthrough-plaintext-sse";
 import { resolveStallTimeoutMs } from "../stall-timeout";
 import type { ResponsesAdmissionState, ResponsesRequestContext } from "../server/responses/core-options";
-import { readDisplaySafeErrorText } from "../server/responses/core-errors";
 import type {
+  PassthroughDeliveryDeps,
   PassthroughDeliveryEffects,
   PassthroughDeliveryExchange,
   PassthroughDeliveryRequestState,
 } from "../server/responses/passthrough-quota-outcomes";
 import { isCodexWsPreludeProjection, isCodexWsUpstreamResponse } from "../server/responses/ws-upstream";
 import { codexLocalFailure } from "./codex-passthrough-local-errors";
-import { relayUnmodifiedCodexSse, syncPassthroughUpstreamHttpStatus } from "./codex-passthrough-response";
+import { syncPassthroughUpstreamHttpStatus } from "./codex-passthrough-response";
 import { createCodexPassthroughPrivateDelivery } from "./codex-passthrough-secrets";
 import { resolveCodexPassthroughAttempt } from "./codex-passthrough-turn";
 import { createPassthroughResponsesDebugHelper } from "./inbound-response-debug";
@@ -28,11 +30,11 @@ export function prepareForkPassthroughDelivery(args: {
   admissionState: ResponsesAdmissionState;
   requestState: PassthroughDeliveryRequestState;
   responseEffects: PassthroughDeliveryEffects;
-  request: PassthroughDeliveryExchange["request"];
+  requestMeta: Pick<PassthroughDeliveryExchange["request"], "headers" | "url" | "threadIdTag">;
   nativeExchange: Omit<PassthroughDeliveryExchange, "request">;
   upstreamResponse: Response;
 }) {
-  const { requestContext, admissionState, requestState, responseEffects, request, nativeExchange, upstreamResponse } = args;
+  const { requestContext, admissionState, requestState, responseEffects, requestMeta, nativeExchange, upstreamResponse } = args;
   const { logCtx, config, options, req } = requestContext;
   const { parsed, route, clientRequestedStream, translatorBudget, inboundWire } = requestState;
   const kimiDelivery = createKimiDeliveryHandlers({
@@ -54,7 +56,7 @@ export function prepareForkPassthroughDelivery(args: {
     providerName: route.providerName, provider: route.provider, inboundWire,
   });
   const privateDelivery = createCodexPassthroughPrivateDelivery({
-    enabled: codexPermissions !== undefined, outboundHeaders: request?.headers, callerHeaders: req.headers,
+    enabled: codexPermissions !== undefined, outboundHeaders: requestMeta.headers, callerHeaders: req.headers,
     authCtx: admissionState.authCtx, substituteMainCredential: requestState.substituteMainCredential,
     configuredHeaders: route.provider.headers, translatorBudget,
     privateErrorBodyReadDeadline: codexPermissions?.privateErrorBodyReadDeadline,
@@ -73,8 +75,8 @@ export function prepareForkPassthroughDelivery(args: {
     && isCanonicalOpenAiForwardProvider(route.provider)
     && codexPermissions?.normalizeRequestParameters !== false;
   const debugHelper = createPassthroughResponsesDebugHelper({
-    inboundObserver: nativeExchange.inboundDebugObserver, requestUrl: request?.url,
-    model: route.modelId, threadIdTag: request?.threadIdTag, httpStatus: upstreamResponse.status,
+    inboundObserver: nativeExchange.inboundDebugObserver, requestUrl: requestMeta.url,
+    model: route.modelId, threadIdTag: requestMeta.threadIdTag, httpStatus: upstreamResponse.status,
   });
   const inferResponsesMessagePhases = codexPermissions?.backfillResponseFields !== false
     && routeUsesResponsesMessagePhaseInference(route.provider, route.modelId);
@@ -84,68 +86,74 @@ export function prepareForkPassthroughDelivery(args: {
   };
 }
 
-export async function readForkPassthroughUpstreamError(args: {
+export async function deliverNativeControlStream(
+  deps: PassthroughDeliveryDeps,
+  upstreamResponse: Response,
+  headers: Headers,
+): Promise<Response> {
+  const { options } = deps.requestContext;
+  options.nativeControl!.relayActive = true;
+  deps.responseEffects.commitReasoningReplayServingRoute(deps.nativeExchange.request.headers);
+  const protectedBodyResult = await deps.privateDelivery.runProtected(() => deps.privateDelivery.protectSse(upstreamResponse.body!));
+  if (!protectedBodyResult.ok) return protectedBodyResult.failed;
+  const body = trackStreamLifetime(protectedBodyResult.value, deps.nativeExchange.upstream, undefined, options.turnAdmissionLease);
+  return new Response(body, { status: upstreamResponse.status, headers });
+}
+
+export async function feedBufferedEffectInspectorChunks(
+  rawBytes: Uint8Array,
+  effectInspector: ReturnType<typeof createSseInspector>,
+  signal: AbortSignal,
+): Promise<boolean> {
+  for (let offset = 0; offset < rawBytes.byteLength; offset += 64 * 1024) {
+    if (signal.aborted) return false;
+    effectInspector.feed(rawBytes.subarray(offset, Math.min(rawBytes.byteLength, offset + 64 * 1024)));
+    if (offset > 0 && offset % (1024 * 1024) === 0) {
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      if (signal.aborted) return false;
+    }
+  }
+  return !signal.aborted;
+}
+
+export async function maybeClassifyPlaintextV2SseResponse(args: {
+  upstreamResponse: Response;
+  plaintextV2ToolCount: number;
+  streamOrBuffered: boolean;
+  hasNativeControl: boolean;
+  stallTimeoutSec: number | undefined;
+  localUpstream: boolean;
+  signal: AbortSignal;
+}): Promise<Response> {
+  const { upstreamResponse, plaintextV2ToolCount, streamOrBuffered, hasNativeControl, stallTimeoutSec, localUpstream, signal } = args;
+  if (plaintextV2ToolCount === 0 || !upstreamResponse.ok || !upstreamResponse.body
+    || !streamOrBuffered || hasResponseMediaType(upstreamResponse.headers, "text/event-stream")
+    || hasResponseMediaType(upstreamResponse.headers, "application/json") || isCodexWsUpstreamResponse(upstreamResponse)
+    || (hasNativeControl && isNativeControlResponse(upstreamResponse))) {
+    return upstreamResponse;
+  }
+  return classifyPlaintextV2SseResponse(upstreamResponse, {
+    timeoutMs: resolveStallTimeoutMs(stallTimeoutSec, { localUpstream }),
+    signal,
+  });
+}
+
+export async function readForkPassthroughComboError(args: {
   upstreamResponse: Response;
   headers: Headers;
   passthroughCt: string | null;
   requestContext: Pick<ResponsesRequestContext, "logCtx" | "options">;
-  requestState: Pick<PassthroughDeliveryRequestState, "route">;
-  upstream: AbortController;
-  codexPermissions: ReturnType<typeof resolveCodexPassthroughAttempt>;
+  grokOAuth: boolean;
   privateDelivery: ReturnType<typeof createCodexPassthroughPrivateDelivery>;
-}): Promise<{ kind: "response"; response: Response } | { kind: "errorText"; errorText: string; grokOAuth: boolean }> {
-  const { upstreamResponse, headers, passthroughCt, requestContext, requestState, upstream, codexPermissions, privateDelivery } = args;
-  const { logCtx, options } = requestContext;
-  const { route } = requestState;
-  if (codexPermissions?.redactUpstreamErrors === false && !(upstreamResponse.status === 413 && codexPermissions.synthesizeTerminalFailure)) {
-    return {
-      kind: "response",
-      response: await privateDelivery.buildProtectedResponse(upstreamResponse, headers, () => relayWithAbort(upstreamResponse.body, upstream)),
-    };
-  }
-  const grokOAuth = isXaiGrokOAuth(route.providerName, route.provider);
+}): Promise<Response> {
+  const { upstreamResponse, headers, passthroughCt, requestContext: { logCtx, options }, grokOAuth, privateDelivery } = args;
   const comboPrivate = privateDelivery.comboArgs(passthroughCt, headers);
-  if (options.comboAttempt) {
-    const comboCause: Pick<typeof logCtx, "causeHint"> = {};
-    const failureResult = await privateDelivery.runProtected(() =>
-      consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, grokOAuth, comboPrivate?.protect, comboPrivate?.headers, comboPrivate?.deadlines));
-    if (!failureResult.ok) return { kind: "response", response: failureResult.failed };
-    const failure = failureResult.value;
-    if (comboCause.causeHint) logCtx.causeHint = comboCause.causeHint;
-    options.onConsumedComboFailure?.(failure);
-    return { kind: "response", response: failure.response };
-  }
-  const errorTextResult = await privateDelivery.runProtected(() =>
-    privateDelivery.readErrorText(upstreamResponse, () => readDisplaySafeErrorText(upstreamResponse, upstream.signal, "")));
-  if (!errorTextResult.ok) return { kind: "response", response: errorTextResult.failed };
-  return { kind: "errorText", errorText: errorTextResult.value, grokOAuth };
-}
-
-export function buildForkTeeClientBody(args: {
-  rewrittenBody: ReadableStream<Uint8Array>;
-  upstream: AbortController;
-  clientGone: AbortController;
-  responseEffects: PassthroughDeliveryEffects;
-  logCtx: ResponsesRequestContext["logCtx"];
-  codexSafetyBufferingOptions: PassthroughDeliveryExchange["codexSafetyBufferingOptions"];
-  synthesizedCopyMask: Parameters<typeof relaySseWithFailedTail>[3] extends infer O ? O extends { maskCredential?: infer M } ? M : never : never;
-  forwardedEvidenceRedaction: Parameters<typeof relaySseWithFailedTail>[3] extends infer O ? O extends { redactForwardedEvidence?: infer R } ? R : never : never;
-  codexPermissions: ReturnType<typeof resolveCodexPassthroughAttempt>;
-  debugHelper: ReturnType<typeof createPassthroughResponsesDebugHelper>;
-}): ReadableStream<Uint8Array> {
-  const { rewrittenBody, upstream, clientGone, responseEffects, logCtx, codexSafetyBufferingOptions, synthesizedCopyMask, forwardedEvidenceRedaction, codexPermissions, debugHelper } = args;
-  const onCancel = (reason?: unknown) => {
-    responseEffects.responseCompletionCancelled = true;
-    clientGone.abort(reason);
-  };
-  const body = codexPermissions?.synthesizeTerminalFailure === false
-    ? relayUnmodifiedCodexSse(rewrittenBody, upstream, createSseInspector({ allowResponseDone: true }), onCancel)
-    : relaySseWithFailedTail(rewrittenBody, upstream, onCancel, {
-      upstreamError: logCtx.upstreamError,
-      terminalBoundary: codexSafetyBufferingOptions,
-      maskCredential: synthesizedCopyMask,
-      redactForwardedEvidence: forwardedEvidenceRedaction,
-      onSyntheticTail: (payload, verdict) => noteRelaySyntheticTail(logCtx, payload, verdict),
-    });
-  return debugHelper.observeDownstreamSse(body);
+  const comboCause: Pick<typeof logCtx, "causeHint"> = {};
+  const failureResult = await privateDelivery.runProtected(() =>
+    consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, grokOAuth, comboPrivate?.protect, comboPrivate?.headers, comboPrivate?.deadlines));
+  if (!failureResult.ok) return failureResult.failed;
+  const failure = failureResult.value;
+  if (comboCause.causeHint) logCtx.causeHint = comboCause.causeHint;
+  options.onConsumedComboFailure?.(failure);
+  return failure.response;
 }
