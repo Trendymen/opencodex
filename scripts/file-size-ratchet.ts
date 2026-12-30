@@ -1,6 +1,10 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
-import { applyForkFileSizeDeltas } from "./fork-hook-deltas";
+import {
+  FORK_HOOK_DELTAS_REL,
+  applyForkFileSizeDeltas,
+  checkForkHookDeltasHistory,
+} from "./fork-hook-deltas";
 import { withoutGitRepositoryEnv } from "./git-repository-env";
 import { countRawLines, scanSource } from "./lib/source-scan";
 
@@ -289,11 +293,20 @@ if (import.meta.main) {
     : { version: 2, caps: { ...SURFACE_CAPS }, exempt: [...EXEMPT_PATHS], files: {} };
   const current = scanRepo(repoRoot);
   if (process.argv.includes("--update")) {
+    if (existsSync(join(repoRoot, FORK_HOOK_DELTAS_REL))) {
+      console.error(`Refusing to rewrite upstream ${BASELINE_REL} while ${FORK_HOOK_DELTAS_REL} is active`);
+      process.exit(1);
+    }
     const next = updateBaseline(current, baseline, seed);
     writeFileSync(baselinePath, `${JSON.stringify(next, null, 2)}\n`);
     const ms = Math.round(performance.now() - started);
     console.log(`wrote ${BASELINE_REL} (${Object.keys(next.files).length} caps, ${ms} ms)`);
     process.exit(0);
+  }
+  const historyErrors = checkForkHookDeltasHistory(repoRoot);
+  if (historyErrors.length > 0) {
+    console.error(historyErrors.join("\n"));
+    process.exit(1);
   }
   const effectiveBaseline = applyForkFileSizeDeltas(baseline, repoRoot);
   const offenders = evaluate(current, effectiveBaseline).filter(isOffender);
