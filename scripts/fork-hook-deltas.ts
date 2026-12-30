@@ -93,12 +93,12 @@ function parseForkHookDeltas(text: string): ForkHookDeltas {
     || typeof fnHash !== "string" || !SHA256_HEX.test(fnHash)) {
     throw new Error(`invalid upstreamBaselines hashes in ${FORK_HOOK_DELTAS_REL}`);
   }
-  const fileSize: Record<string, number> = {};
+  const fileSize = Object.create(null) as Record<string, number>;
   for (const [path, delta] of Object.entries(raw.fileSize)) {
     if (!isPositiveInt(delta)) throw new Error(`invalid fileSize delta for ${path}`);
     fileSize[path] = delta;
   }
-  const functionBudgets: Record<string, FunctionBudgetDelta> = {};
+  const functionBudgets = Object.create(null) as Record<string, FunctionBudgetDelta>;
   for (const [id, entry] of Object.entries(raw.functionBudgets)) {
     functionBudgets[id] = validateFunctionDeltaEntry(id, entry);
   }
@@ -116,33 +116,53 @@ function loadForkHookDeltas(repoRoot: string): ForkHookDeltas | null {
   return parseForkHookDeltas(readFileSync(path, "utf8"));
 }
 
-export function applyForkFileSizeDeltas(baseline: Baseline, repoRoot: string): Baseline {
-  const deltas = loadForkHookDeltas(repoRoot);
-  if (!deltas) return baseline;
-  const expectedHash = sha256OfText(readFileSync(join(repoRoot, UPSTREAM_FILE_SIZE_BASELINE), "utf8"));
-  if (deltas.upstreamBaselines.fileSize !== expectedHash) {
-    throw new Error(`${FORK_HOOK_DELTAS_REL} fileSize hash does not match ${UPSTREAM_FILE_SIZE_BASELINE}`);
+function parseUpstreamFileSizeCaps(text: string): Record<string, number> {
+  const raw: unknown = JSON.parse(text);
+  if (!isRecord(raw) || !isRecord(raw.files)) throw new Error(`invalid ${UPSTREAM_FILE_SIZE_BASELINE}`);
+  const files = Object.create(null) as Record<string, number>;
+  for (const [path, cap] of Object.entries(raw.files)) {
+    if (!isNonNegativeInt(cap)) throw new Error(`invalid fileSize cap in ${UPSTREAM_FILE_SIZE_BASELINE}: ${path}`);
+    files[path] = cap;
   }
-  const files = { ...baseline.files };
-  for (const [path, delta] of Object.entries(deltas.fileSize)) {
-    if (!Object.hasOwn(baseline.files, path)) {
-      throw new Error(`${FORK_HOOK_DELTAS_REL} fileSize entry is not in upstream baseline: ${path}`);
-    }
-    files[path] = baseline.files[path]! + delta;
-  }
-  return { ...baseline, files };
+  return files;
 }
 
-export function applyForkFunctionBudgetDeltas(upstreamCaps: FunctionBudgets, repoRoot: string): FunctionBudgets {
-  const deltas = loadForkHookDeltas(repoRoot);
-  if (!deltas) return upstreamCaps;
-  const expectedHash = sha256OfText(readFileSync(join(repoRoot, UPSTREAM_FUNCTION_BUDGET_BASELINE), "utf8"));
-  if (deltas.upstreamBaselines.functionBudgets !== expectedHash) {
-    throw new Error(`${FORK_HOOK_DELTAS_REL} functionBudgets hash does not match ${UPSTREAM_FUNCTION_BUDGET_BASELINE}`);
+function parseUpstreamFunctionCaps(text: string): FunctionBudgets {
+  const raw: unknown = JSON.parse(text);
+  if (!isRecord(raw)) throw new Error(`invalid ${UPSTREAM_FUNCTION_BUDGET_BASELINE}`);
+  const caps = Object.create(null) as FunctionBudgets;
+  for (const [id, entry] of Object.entries(raw)) {
+    if (!isRecord(entry) || !isNonNegativeInt(entry.lines) || !isNonNegativeInt(entry.branches)) {
+      throw new Error(`invalid function cap in ${UPSTREAM_FUNCTION_BUDGET_BASELINE}: ${id}`);
+    }
+    caps[id] = { lines: entry.lines, branches: entry.branches };
   }
-  const effective: FunctionBudgets = { ...upstreamCaps };
+  return caps;
+}
+
+function buildEffectiveFileSizeCaps(
+  upstreamFiles: Record<string, number>,
+  deltas: Record<string, number>,
+): Record<string, number> {
+  const files = Object.create(null) as Record<string, number>;
+  for (const [path, cap] of Object.entries(upstreamFiles)) files[path] = cap;
+  for (const [path, delta] of Object.entries(deltas)) {
+    if (!Object.hasOwn(upstreamFiles, path)) {
+      throw new Error(`${FORK_HOOK_DELTAS_REL} fileSize entry is not in upstream baseline: ${path}`);
+    }
+    files[path] = upstreamFiles[path]! + delta;
+  }
+  return files;
+}
+
+function buildEffectiveFunctionCaps(
+  upstreamCaps: FunctionBudgets,
+  deltas: Record<string, FunctionBudgetDelta>,
+): FunctionBudgets {
+  const effective = Object.create(null) as FunctionBudgets;
+  for (const [id, cap] of Object.entries(upstreamCaps)) effective[id] = cap;
   const inheritedSources = new Set<string>();
-  for (const [id, entry] of Object.entries(deltas.functionBudgets)) {
+  for (const [id, entry] of Object.entries(deltas)) {
     if ("retired" in entry) {
       if (!Object.hasOwn(upstreamCaps, id)) {
         throw new Error(`${FORK_HOOK_DELTAS_REL} retired function is not in upstream baseline: ${id}`);
@@ -154,17 +174,18 @@ export function applyForkFunctionBudgetDeltas(upstreamCaps: FunctionBudgets, rep
       if (Object.hasOwn(upstreamCaps, id)) {
         throw new Error(`${FORK_HOOK_DELTAS_REL} inherited function already exists in upstream baseline: ${id}`);
       }
-      const sourceCap = upstreamCaps[entry.inheritedFrom];
-      if (!sourceCap) {
+      if (!Object.hasOwn(upstreamCaps, entry.inheritedFrom)) {
         throw new Error(`${FORK_HOOK_DELTAS_REL} inheritedFrom target is not in upstream baseline: ${entry.inheritedFrom}`);
       }
+      const sourceCap = upstreamCaps[entry.inheritedFrom]!;
       if (id.split("::", 1)[0] !== entry.inheritedFrom.split("::", 1)[0]) {
         throw new Error(`${FORK_HOOK_DELTAS_REL} inheritedFrom must be in the same file: ${id}`);
       }
       if (inheritedSources.has(entry.inheritedFrom)) {
         throw new Error(`${FORK_HOOK_DELTAS_REL} inheritedFrom source reused more than once: ${entry.inheritedFrom}`);
       }
-      if (entry.lines > sourceCap.lines || entry.branches > sourceCap.branches) {
+      if (!isNonNegativeInt(sourceCap.lines) || !isNonNegativeInt(sourceCap.branches)
+        || entry.lines > sourceCap.lines || entry.branches > sourceCap.branches) {
         throw new Error(`${FORK_HOOK_DELTAS_REL} inherited budget exceeds source cap: ${id}`);
       }
       inheritedSources.add(entry.inheritedFrom);
@@ -185,68 +206,112 @@ export function applyForkFunctionBudgetDeltas(upstreamCaps: FunctionBudgets, rep
   return effective;
 }
 
-function isTighteningFunctionDelta(entry: FunctionBudgetDelta): boolean {
-  return "retired" in entry || (!("inheritedFrom" in entry) && ((entry.linesDelta ?? 0) < 0 || (entry.branchesDelta ?? 0) < 0));
+export function applyForkFileSizeDeltas(baseline: Baseline, repoRoot: string): Baseline {
+  const deltas = loadForkHookDeltas(repoRoot);
+  if (!deltas) return baseline;
+  const expectedHash = sha256OfText(readFileSync(join(repoRoot, UPSTREAM_FILE_SIZE_BASELINE), "utf8"));
+  if (deltas.upstreamBaselines.fileSize !== expectedHash) {
+    throw new Error(`${FORK_HOOK_DELTAS_REL} fileSize hash does not match ${UPSTREAM_FILE_SIZE_BASELINE}`);
+  }
+  return { ...baseline, files: buildEffectiveFileSizeCaps(baseline.files, deltas.fileSize) };
 }
 
-function compareFunctionDeltaRegression(
-  prev: FunctionBudgetDelta | undefined,
-  next: FunctionBudgetDelta,
-): boolean {
-  if (!prev) return !("retired" in next);
-  if ("retired" in next) return false;
-  if ("retired" in prev) return true;
-  if ("inheritedFrom" in next || "inheritedFrom" in prev) {
-    if (!("inheritedFrom" in next) || !("inheritedFrom" in prev)) return true;
-    return next.inheritedFrom !== prev.inheritedFrom || next.lines > prev.lines || next.branches > prev.branches;
+export function applyForkFunctionBudgetDeltas(upstreamCaps: FunctionBudgets, repoRoot: string): FunctionBudgets {
+  const deltas = loadForkHookDeltas(repoRoot);
+  if (!deltas) return upstreamCaps;
+  const expectedHash = sha256OfText(readFileSync(join(repoRoot, UPSTREAM_FUNCTION_BUDGET_BASELINE), "utf8"));
+  if (deltas.upstreamBaselines.functionBudgets !== expectedHash) {
+    throw new Error(`${FORK_HOOK_DELTAS_REL} functionBudgets hash does not match ${UPSTREAM_FUNCTION_BUDGET_BASELINE}`);
   }
-  return (next.linesDelta ?? 0) > (prev.linesDelta ?? 0) || (next.branchesDelta ?? 0) > (prev.branchesDelta ?? 0);
+  return buildEffectiveFunctionCaps(upstreamCaps, deltas.functionBudgets);
 }
 
 function defaultHistoryRevisions(repoRoot: string): Set<string> {
   return new Set(git(repoRoot, "rev-list", "--parents", "-n", "1", "HEAD").trim().split(" ").filter(Boolean).slice(0, 2));
 }
 
-function currentUpstreamHash(repoRoot: string, relPath: string): string | undefined {
+function readGitFileIfPresent(repoRoot: string, ref: string, relPath: string): string | undefined {
+  if (!git(repoRoot, "ls-tree", "--name-only", ref, "--", relPath)) return undefined;
+  return git(repoRoot, "show", `${ref}:${relPath}`);
+}
+
+function readDiskFileIfPresent(repoRoot: string, relPath: string): string | undefined {
   const fullPath = join(repoRoot, relPath);
-  return existsSync(fullPath) ? sha256OfText(readFileSync(fullPath, "utf8")) : undefined;
+  return existsSync(fullPath) ? readFileSync(fullPath, "utf8") : undefined;
+}
+
+function diffEffectiveFileSize(
+  priorEffective: Record<string, number>,
+  currentEffective: Record<string, number>,
+  ref: string,
+): string[] {
+  const errors: string[] = [];
+  for (const [path, cap] of Object.entries(currentEffective)) {
+    if (!Object.hasOwn(priorEffective, path) || cap > priorEffective[path]!) {
+      errors.push(`${path} effective fileSize cap added or raised since ${ref.slice(0, 12)}`);
+    }
+  }
+  return errors;
+}
+
+function diffEffectiveFunctionBudgets(
+  priorEffective: FunctionBudgets,
+  currentEffective: FunctionBudgets,
+  ref: string,
+): string[] {
+  const errors: string[] = [];
+  for (const [id, cap] of Object.entries(currentEffective)) {
+    if (!Object.hasOwn(priorEffective, id)
+      || cap.lines > priorEffective[id]!.lines
+      || cap.branches > priorEffective[id]!.branches) {
+      errors.push(`${id} effective functionBudget cap added or raised since ${ref.slice(0, 12)}`);
+    }
+  }
+  return errors;
 }
 
 export function checkForkHookDeltasHistory(repoRoot: string, revisions?: Iterable<string>): string[] {
   const current = loadForkHookDeltas(repoRoot);
   const targetRevisions = revisions ?? defaultHistoryRevisions(repoRoot);
-  const fileSizeHash = currentUpstreamHash(repoRoot, UPSTREAM_FILE_SIZE_BASELINE);
-  const fnHash = currentUpstreamHash(repoRoot, UPSTREAM_FUNCTION_BUDGET_BASELINE);
+  const currentFsText = readDiskFileIfPresent(repoRoot, UPSTREAM_FILE_SIZE_BASELINE);
+  const currentFnText = readDiskFileIfPresent(repoRoot, UPSTREAM_FUNCTION_BUDGET_BASELINE);
   const errors: string[] = [];
+  let currentEffFs: Record<string, number> | undefined;
+  let currentEffFn: FunctionBudgets | undefined;
+  if (currentFsText !== undefined) {
+    const baseFs = parseUpstreamFileSizeCaps(currentFsText);
+    if (current && current.upstreamBaselines.fileSize !== sha256OfText(currentFsText)) {
+      errors.push(`${FORK_HOOK_DELTAS_REL} fileSize hash does not match ${UPSTREAM_FILE_SIZE_BASELINE}`);
+    } else {
+      currentEffFs = current ? buildEffectiveFileSizeCaps(baseFs, current.fileSize) : baseFs;
+    }
+  }
+  if (currentFnText !== undefined) {
+    const baseFn = parseUpstreamFunctionCaps(currentFnText);
+    if (current && current.upstreamBaselines.functionBudgets !== sha256OfText(currentFnText)) {
+      errors.push(`${FORK_HOOK_DELTAS_REL} functionBudgets hash does not match ${UPSTREAM_FUNCTION_BUDGET_BASELINE}`);
+    } else {
+      currentEffFn = current ? buildEffectiveFunctionCaps(baseFn, current.functionBudgets) : baseFn;
+    }
+  }
   for (const ref of targetRevisions) {
-    if (!git(repoRoot, "ls-tree", "--name-only", ref, "--", FORK_HOOK_DELTAS_REL)) continue;
-    const prior = parseForkHookDeltas(git(repoRoot, "show", `${ref}:${FORK_HOOK_DELTAS_REL}`));
-    if (!current) {
-      if ((fileSizeHash && prior.upstreamBaselines.fileSize === fileSizeHash)
-        || (fnHash && prior.upstreamBaselines.functionBudgets === fnHash)) {
-        errors.push(`${FORK_HOOK_DELTAS_REL} removed under unchanged upstream baseline since ${ref.slice(0, 12)}`);
-      }
-      continue;
+    const priorText = readGitFileIfPresent(repoRoot, ref, FORK_HOOK_DELTAS_REL);
+    if (priorText === undefined) continue;
+    const prior = parseForkHookDeltas(priorText);
+    const refFsText = readGitFileIfPresent(repoRoot, ref, UPSTREAM_FILE_SIZE_BASELINE);
+    const refFnText = readGitFileIfPresent(repoRoot, ref, UPSTREAM_FUNCTION_BUDGET_BASELINE);
+    const refFsSynced = refFsText !== undefined && sha256OfText(refFsText) === prior.upstreamBaselines.fileSize;
+    const refFnSynced = refFnText !== undefined && sha256OfText(refFnText) === prior.upstreamBaselines.functionBudgets;
+    if (!current && (refFsSynced || refFnSynced)) {
+      errors.push(`${FORK_HOOK_DELTAS_REL} removed after synced baseline ${ref.slice(0, 12)}`);
     }
-    if (prior.upstreamBaselines.fileSize === current.upstreamBaselines.fileSize) {
-      for (const [path, delta] of Object.entries(current.fileSize)) {
-        const old = prior.fileSize[path];
-        if (old === undefined || delta > old) {
-          errors.push(`${path} fork fileSize delta added or raised since ${ref.slice(0, 12)}`);
-        }
-      }
+    if (refFsSynced && currentEffFs) {
+      const priorEffFs = buildEffectiveFileSizeCaps(parseUpstreamFileSizeCaps(refFsText), prior.fileSize);
+      errors.push(...diffEffectiveFileSize(priorEffFs, currentEffFs, ref));
     }
-    if (prior.upstreamBaselines.functionBudgets === current.upstreamBaselines.functionBudgets) {
-      for (const [id, entry] of Object.entries(current.functionBudgets)) {
-        if (compareFunctionDeltaRegression(prior.functionBudgets[id], entry)) {
-          errors.push(`${id} fork functionBudget delta added or raised since ${ref.slice(0, 12)}`);
-        }
-      }
-      for (const [id, prev] of Object.entries(prior.functionBudgets)) {
-        if (!Object.hasOwn(current.functionBudgets, id) && isTighteningFunctionDelta(prev)) {
-          errors.push(`${id} fork functionBudget tightening delta removed since ${ref.slice(0, 12)}`);
-        }
-      }
+    if (refFnSynced && currentEffFn) {
+      const priorEffFn = buildEffectiveFunctionCaps(parseUpstreamFunctionCaps(refFnText), prior.functionBudgets);
+      errors.push(...diffEffectiveFunctionBudgets(priorEffFn, currentEffFn, ref));
     }
   }
   return errors;
