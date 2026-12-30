@@ -254,59 +254,82 @@ function parseForkDeltasDoc(value: Value): ForkDeltasDoc {
   return { upstreamBaselines: { fileSize: fsHash, functionBudgets: fnHash }, fileSize, functionBudgets };
 }
 
-function validateForkDeltasAgainstUpstream(doc: ForkDeltasDoc, root: string): void {
-  const fsPath = join(root, FILE_SIZE_BASELINE);
-  if (existsSync(fsPath)) {
-    const text = readFileSync(fsPath, "utf8");
-    const hash = createHash("sha256").update(text, "utf8").digest("hex");
-    if (doc.upstreamBaselines.fileSize !== hash) {
-      throw new Error(`${FORK_HOOK_DELTAS}: fileSize hash mismatch against ${FILE_SIZE_BASELINE}`);
+type FnCap = { lines: number; branches: number };
+
+function sha256Text(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function parseUpstreamFnCaps(text: string): Record<string, FnCap> {
+  const raw = parse(text, FUNCTION_BUDGET_BASELINE);
+  if (!isObjectValue(raw)) throw new Error(`Invalid ${FUNCTION_BUDGET_BASELINE}`);
+  const caps = Object.create(null) as Record<string, FnCap>;
+  for (const [id, entry] of Object.entries(raw)) {
+    if (!isObjectValue(entry)
+      || typeof entry.lines !== "number" || !Number.isSafeInteger(entry.lines) || entry.lines < 0
+      || typeof entry.branches !== "number" || !Number.isSafeInteger(entry.branches) || entry.branches < 0) {
+      throw new Error(`Invalid function cap in ${FUNCTION_BUDGET_BASELINE}: ${id}`);
     }
-    const upstreamFiles = fileCaps(parse(text, FILE_SIZE_BASELINE));
-    for (const name of Object.keys(doc.fileSize)) {
-      if (!Object.hasOwn(upstreamFiles, name)) {
-        throw new Error(`${FORK_HOOK_DELTAS}: fileSize entry missing from upstream baseline: ${name}`);
-      }
-    }
+    caps[id] = { lines: entry.lines, branches: entry.branches };
   }
-  const fnPath = join(root, FUNCTION_BUDGET_BASELINE);
-  if (!existsSync(fnPath)) return;
-  const text = readFileSync(fnPath, "utf8");
-  const hash = createHash("sha256").update(text, "utf8").digest("hex");
-  if (doc.upstreamBaselines.functionBudgets !== hash) {
+  return caps;
+}
+
+function buildEffectiveForkFiles(doc: ForkDeltasDoc, fsText: string): Record<string, number> {
+  if (doc.upstreamBaselines.fileSize !== sha256Text(fsText)) {
+    throw new Error(`${FORK_HOOK_DELTAS}: fileSize hash mismatch against ${FILE_SIZE_BASELINE}`);
+  }
+  const upstreamFiles = fileCaps(parse(fsText, FILE_SIZE_BASELINE));
+  const effective = Object.create(null) as Record<string, number>;
+  for (const [name, cap] of Object.entries(upstreamFiles)) effective[name] = cap;
+  for (const [name, delta] of Object.entries(doc.fileSize)) {
+    if (!Object.hasOwn(upstreamFiles, name)) {
+      throw new Error(`${FORK_HOOK_DELTAS}: fileSize entry missing from upstream baseline: ${name}`);
+    }
+    effective[name] = upstreamFiles[name]! + delta;
+  }
+  return effective;
+}
+
+function buildEffectiveForkFns(doc: ForkDeltasDoc, fnText: string): Record<string, FnCap> {
+  if (doc.upstreamBaselines.functionBudgets !== sha256Text(fnText)) {
     throw new Error(`${FORK_HOOK_DELTAS}: functionBudgets hash mismatch against ${FUNCTION_BUDGET_BASELINE}`);
   }
-  const upstreamFns = parse(text, FUNCTION_BUDGET_BASELINE);
-  if (!isObjectValue(upstreamFns)) throw new Error(`Invalid ${FUNCTION_BUDGET_BASELINE}`);
+  const upstreamFns = parseUpstreamFnCaps(fnText);
+  const effective = Object.create(null) as Record<string, FnCap>;
+  for (const [id, cap] of Object.entries(upstreamFns)) effective[id] = cap;
   const inheritedSources = new Set<string>();
   for (const [id, entry] of Object.entries(doc.functionBudgets)) {
     if ("retired" in entry) {
       if (!Object.hasOwn(upstreamFns, id)) throw new Error(`${FORK_HOOK_DELTAS}: retired entry not in upstream: ${id}`);
+      delete effective[id];
       continue;
     }
     if ("inheritedFrom" in entry) {
       if (Object.hasOwn(upstreamFns, id) || id.split("::", 1)[0] !== entry.inheritedFrom.split("::", 1)[0]
-        || inheritedSources.has(entry.inheritedFrom)) {
+        || inheritedSources.has(entry.inheritedFrom) || !Object.hasOwn(upstreamFns, entry.inheritedFrom)) {
         throw new Error(`${FORK_HOOK_DELTAS}: invalid inheritedFrom target for ${id}`);
       }
-      const source = upstreamFns[entry.inheritedFrom];
-      if (!isObjectValue(source) || typeof source.lines !== "number" || typeof source.branches !== "number"
-        || entry.lines > source.lines || entry.branches > source.branches) {
-        throw new Error(`${FORK_HOOK_DELTAS}: inheritedFrom exceeds or misses source cap: ${id}`);
+      const source = upstreamFns[entry.inheritedFrom]!;
+      if (entry.lines > source.lines || entry.branches > source.branches) {
+        throw new Error(`${FORK_HOOK_DELTAS}: inheritedFrom exceeds source cap: ${id}`);
       }
       inheritedSources.add(entry.inheritedFrom);
+      effective[id] = { lines: entry.lines, branches: entry.branches };
       continue;
     }
-    const base = upstreamFns[id];
-    if (!isObjectValue(base) || typeof base.lines !== "number" || typeof base.branches !== "number") {
+    if (!Object.hasOwn(upstreamFns, id)) {
       throw new Error(`${FORK_HOOK_DELTAS}: function delta missing from upstream baseline: ${id}`);
     }
+    const base = upstreamFns[id]!;
     const lines = base.lines + (entry.linesDelta ?? 0);
     const branches = base.branches + (entry.branchesDelta ?? 0);
     if (lines < 0 || branches < 0 || (lines <= FUNCTION_LIMITS.lines && branches <= FUNCTION_LIMITS.branches)) {
       throw new Error(`${FORK_HOOK_DELTAS}: invalid effective budget for ${id}`);
     }
+    effective[id] = { lines, branches };
   }
+  return effective;
 }
 
 function isForkFnRegression(prev: ForkFnDelta | undefined, next: ForkFnDelta): boolean {
@@ -320,20 +343,43 @@ function isForkFnRegression(prev: ForkFnDelta | undefined, next: ForkFnDelta): b
   return (next.linesDelta ?? 0) > (prev.linesDelta ?? 0) || (next.branchesDelta ?? 0) > (prev.branchesDelta ?? 0);
 }
 
-function checkForkHookDeltasTamper(prior: Value | undefined, after: Value, root: string): void {
+function checkForkHookDeltasTamper(
+  prior: Value | undefined,
+  after: Value,
+  root: string,
+  before: Map<string, string>,
+): void {
   const next = parseForkDeltasDoc(after);
-  validateForkDeltasAgainstUpstream(next, root);
+  const fsPath = join(root, FILE_SIZE_BASELINE);
+  const fnPath = join(root, FUNCTION_BUDGET_BASELINE);
+  const afterEffFiles = existsSync(fsPath) ? buildEffectiveForkFiles(next, readFileSync(fsPath, "utf8")) : undefined;
+  const afterEffFns = existsSync(fnPath) ? buildEffectiveForkFns(next, readFileSync(fnPath, "utf8")) : undefined;
   if (prior === undefined) return;
   const previous = parseForkDeltasDoc(prior);
-  if (previous.upstreamBaselines.fileSize === next.upstreamBaselines.fileSize) {
+  const baseFsText = before.get(FILE_SIZE_BASELINE);
+  if (afterEffFiles && baseFsText !== undefined && sha256Text(baseFsText) === previous.upstreamBaselines.fileSize) {
+    const priorEffFiles = buildEffectiveForkFiles(previous, baseFsText);
+    for (const [name, cap] of Object.entries(afterEffFiles)) {
+      if (!Object.hasOwn(priorEffFiles, name) || cap > priorEffFiles[name]!) {
+        throw new Error(`${FORK_HOOK_DELTAS}.fileSize.${name} effective cap added or increased`);
+      }
+    }
+  } else if (baseFsText === undefined && previous.upstreamBaselines.fileSize === next.upstreamBaselines.fileSize) {
     for (const [name, delta] of Object.entries(next.fileSize)) {
-      const old = previous.fileSize[name];
-      if (old === undefined || delta > old) {
+      if (!Object.hasOwn(previous.fileSize, name) || delta > previous.fileSize[name]!) {
         throw new Error(`${FORK_HOOK_DELTAS}.fileSize.${name} added or increased`);
       }
     }
   }
-  if (previous.upstreamBaselines.functionBudgets === next.upstreamBaselines.functionBudgets) {
+  const baseFnText = before.get(FUNCTION_BUDGET_BASELINE);
+  if (afterEffFns && baseFnText !== undefined && sha256Text(baseFnText) === previous.upstreamBaselines.functionBudgets) {
+    const priorEffFns = buildEffectiveForkFns(previous, baseFnText);
+    for (const [id, cap] of Object.entries(afterEffFns)) {
+      if (!Object.hasOwn(priorEffFns, id) || cap.lines > priorEffFns[id]!.lines || cap.branches > priorEffFns[id]!.branches) {
+        throw new Error(`${FORK_HOOK_DELTAS}.functionBudgets.${id} effective cap added or increased`);
+      }
+    }
+  } else if (baseFnText === undefined && previous.upstreamBaselines.functionBudgets === next.upstreamBaselines.functionBudgets) {
     for (const [id, entry] of Object.entries(next.functionBudgets)) {
       if (isForkFnRegression(previous.functionBudgets[id], entry)) {
         throw new Error(`${FORK_HOOK_DELTAS}.functionBudgets.${id} added or increased`);
@@ -427,7 +473,7 @@ export function checkBaselines(root: string, args: string[], remote = process.en
       if (prior !== undefined) continue;
     }
     if (path === FORK_HOOK_DELTAS) {
-      checkForkHookDeltasTamper(prior, after, root);
+      checkForkHookDeltasTamper(prior, after, root, before);
       if (prior !== undefined) continue;
     }
     if (path === FILE_SIZE_BASELINE) checkFileSizeRetirements(prior, after, inventory);
