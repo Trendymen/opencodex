@@ -8,7 +8,7 @@ import type { NativeReplayGuard } from "../server/responses/native-replay-guard"
 import type { OcxParsedRequest, OcxProviderConfig, OcxReasoningReplayScopeRef } from "../types";
 import { createKimiPlaintextAgentGuard, KIMI_PLAINTEXT_AGENT_ERROR_CODE, KIMI_PLAINTEXT_AGENT_ERROR_MESSAGE } from "./kimi-plaintext-agent-guard";
 import { bindKimiLocalReplayScope, containsRetainedKimiNativeReasoning, kimiReplayScopeForEndpoint, rememberKimiNativeReasoning } from "./kimi-reasoning-replay";
-import { createKimiSplitAgentCallRepair } from "./kimi-split-agent-call";
+import { createKimiSplitAgentCallRepair } from "./kimi-split-agent-call-stream";
 
 type ReplayResponse = { id?: unknown; output?: unknown; status?: unknown };
 

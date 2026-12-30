@@ -3,7 +3,7 @@ function normalizedModelId(modelId: string): string {
 }
 
 /** Legacy bare native-alias shape; consumers requiring case-insensitivity derive from it. */
-export const NATIVE_OPENAI_FAMILY_PATTERN = /^(?:gpt-|o1-|o3-|o4-|codex-)/;
+const NATIVE_OPENAI_FAMILY_PATTERN = /^(?:gpt-|o1-|o3-|o4-|codex-)/;
 const RESERVED_NATIVE_OPENAI_ALIAS_PATTERN = new RegExp(NATIVE_OPENAI_FAMILY_PATTERN.source, "i");
 
 export function isOpenAiGptFamilyModel(modelId: string): boolean {

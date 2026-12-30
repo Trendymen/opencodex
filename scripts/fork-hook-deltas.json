@@ -1,0 +1,353 @@
+{
+  "version": 1,
+  "upstreamBaselines": {
+    "fileSize": "a2441327e656f83ffc1fb89addd50a5edd58e1c165fd7edeb3815fa466c49516",
+    "functionBudgets": "849a2aa390af167bd854ff9673c5bd6f0291599ac5b4945caea31ebb18643a6a"
+  },
+  "fileSize": {
+    "gui/src/components/provider-workspace/ProviderSettings.tsx": 49,
+    "src/adapters/anthropic-wire.ts": 10,
+    "src/adapters/command-code.ts": 1,
+    "src/adapters/openai-responses/passthrough.ts": 117,
+    "src/adapters/openai-responses/tool-output-recovery.ts": 123,
+    "src/bridge/response-json.ts": 1,
+    "src/bridge/sse.ts": 8,
+    "src/cli/models-runtime.ts": 7,
+    "src/cli/registry.ts": 1,
+    "src/cli/status.ts": 13,
+    "src/codex/auth-context.ts": 2,
+    "src/codex/catalog/metadata.ts": 8,
+    "src/codex/catalog/routed-gather.ts": 3,
+    "src/codex/inject/config-toml.ts": 1,
+    "src/codex/routing.ts": 16,
+    "src/codex/routing/selection.ts": 17,
+    "src/config/diagnostics.ts": 96,
+    "src/config/live-reconcile.ts": 3,
+    "src/config/load-degrade.ts": 15,
+    "src/config/provider-validation.ts": 1,
+    "src/config/schema/config-schema.ts": 14,
+    "src/config/schema/leaf-validators.ts": 12,
+    "src/lib/upstream-retry.ts": 47,
+    "src/responses/custom-tool-compat.ts": 1,
+    "src/server/auth-cors.ts": 112,
+    "src/server/images.ts": 52,
+    "src/server/index.ts": 23,
+    "src/server/index/websocket-handler.ts": 16,
+    "src/server/management/logs-usage-routes.ts": 2,
+    "src/server/management/model-routes.ts": 72,
+    "src/server/management/model-rows.ts": 11,
+    "src/server/management/provider-patch-fields.ts": 3,
+    "src/server/management/provider-routes.ts": 34,
+    "src/server/relay.ts": 36,
+    "src/server/request-log.ts": 5,
+    "src/server/responses-undeclared-tool-guard.ts": 2,
+    "src/server/responses/adapter-continuation.ts": 2,
+    "src/server/responses/agent-task-recovery.ts": 144,
+    "src/server/responses/codex-ws-exchange.ts": 45,
+    "src/server/responses/core-auth.ts": 9,
+    "src/server/responses/core-codex-account.ts": 21,
+    "src/server/responses/core-combo-failure.ts": 24,
+    "src/server/responses/core-opaque-recovery.ts": 3,
+    "src/server/responses/core-replay.ts": 1,
+    "src/server/responses/fetch-helpers.ts": 24,
+    "src/server/responses/run-turn-execution.ts": 28,
+    "src/server/ws-bridge.ts": 71,
+    "src/service-manager-probe.ts": 27,
+    "src/service/windows-ops.ts": 15,
+    "src/service/windows-taskxml.ts": 27,
+    "src/update/index.ts": 12,
+    "src/update/transactional-install.mjs": 14,
+    "src/usage/log-normalize.ts": 5,
+    "src/web-search/passthrough-bridge.ts": 6
+  },
+  "functionBudgets": {
+    "gui/src/components/ModelSettingsDialog.tsx::ModelSettingsDialog": {
+      "linesDelta": 3
+    },
+    "gui/src/components/provider-workspace/ProviderSettings.tsx::ProviderSettingsForm": {
+      "linesDelta": 45,
+      "branchesDelta": 12
+    },
+    "gui/src/components/provider-workspace/ProviderSettings.tsx::ProviderSettingsForm/save": {
+      "linesDelta": 9,
+      "branchesDelta": 10
+    },
+    "gui/src/provider-workspace/target-drafts.ts::providerSettingsDeltaPatch": {
+      "linesDelta": 2,
+      "branchesDelta": 1
+    },
+    "scripts/structure-ssot.ts::runStructureChecks": {
+      "branchesDelta": 1
+    },
+    "src/adapters/anthropic-wire.ts::messagesToAnthropicFormat": {
+      "linesDelta": 9,
+      "branchesDelta": 5
+    },
+    "src/adapters/google-messages.ts::messagesToGeminiFormat": {
+      "linesDelta": 1,
+      "branchesDelta": 1
+    },
+    "src/adapters/kiro/payload.ts::buildKiroPayload": {
+      "linesDelta": 9,
+      "branchesDelta": 6
+    },
+    "src/adapters/openai-chat/messages.ts::messagesToChatFormat": {
+      "linesDelta": 1,
+      "branchesDelta": 1
+    },
+    "src/adapters/openai-responses/passthrough.ts::createResponsesPassthroughAdapter": {
+      "linesDelta": 77
+    },
+    "src/adapters/openai-responses/passthrough.ts::createResponsesPassthroughAdapter/buildRequest": {
+      "linesDelta": 77,
+      "branchesDelta": 73
+    },
+    "src/adapters/openai-responses/tool-output-recovery.ts::repairOrphanedInputItems": {
+      "branchesDelta": 1
+    },
+    "src/bridge/sse.ts::bridgeToResponsesSSE": {
+      "linesDelta": 3
+    },
+    "src/bridge/sse.ts::bridgeToResponsesSSE/step": {
+      "linesDelta": 1
+    },
+    "src/cli/status-command.ts::runStatusCommand": {
+      "linesDelta": 2,
+      "branchesDelta": 2
+    },
+    "src/cli/status.ts::collectStatus": {
+      "linesDelta": 10,
+      "branchesDelta": 5
+    },
+    "src/codex/auth-context.ts::resolveCodexAuthContextUnannotated": {
+      "linesDelta": 1
+    },
+    "src/codex/catalog/routed-gather.ts::gatherRoutedModelsUncached": {
+      "linesDelta": 3
+    },
+    "src/codex/catalog/routed-gather.ts::gatherRoutedModelsUncached/customModels/map[0]": {
+      "linesDelta": 3,
+      "branchesDelta": 2
+    },
+    "src/codex/routing.ts::previewCodexAccountForRequest": {
+      "linesDelta": 1,
+      "branchesDelta": 8
+    },
+    "src/codex/routing.ts::resolveCodexAccountForThreadDetailed": {
+      "linesDelta": 6,
+      "branchesDelta": 20
+    },
+    "src/config/diagnostics.ts::validateConfigCandidate": {
+      "linesDelta": 17,
+      "branchesDelta": 10
+    },
+    "src/config/schema/config-schema.ts::configSchema/superRefine[0]": {
+      "linesDelta": 11,
+      "branchesDelta": 1
+    },
+    "src/lib/upstream-retry.ts::fetchWithResetRetry": {
+      "linesDelta": 9,
+      "branchesDelta": 10
+    },
+    "src/lib/upstream-retry.ts::fetchWithTransientRetry": {
+      "linesDelta": 3,
+      "branchesDelta": 4
+    },
+    "src/link/child-ops-runners.ts::runUpdateItem": {
+      "linesDelta": 1,
+      "branchesDelta": 1
+    },
+    "src/server/auth-cors.ts::providerManagementConfigError": {
+      "linesDelta": 12,
+      "branchesDelta": 4
+    },
+    "src/server/images.ts::handleImages": {
+      "retired": true
+    },
+    "src/server/images.ts::relayImages": {
+      "inheritedFrom": "src/server/images.ts::handleImages",
+      "lines": 288,
+      "branches": 116
+    },
+    "src/server/images.ts::tryCcaImageGeneration": {
+      "linesDelta": 4,
+      "branchesDelta": 10
+    },
+    "src/server/index.ts::startServerWithSpendLedgerOwner": {
+      "linesDelta": 21,
+      "branchesDelta": 5
+    },
+    "src/server/index/serve-options.ts::createServeOptions": {
+      "linesDelta": -14
+    },
+    "src/server/index/serve-options.ts::createServeOptions/fetch": {
+      "linesDelta": -14,
+      "branchesDelta": -1
+    },
+    "src/server/index/websocket-handler.ts::createWebsocketHandler": {
+      "linesDelta": 13
+    },
+    "src/server/index/websocket-handler.ts::createWebsocketHandler/message": {
+      "linesDelta": 13,
+      "branchesDelta": 1
+    },
+    "src/server/index/websocket-handler.ts::createWebsocketHandler/message/runWithRequestPeer[1]/runWithFeatureSnapshot[0]/runTurnStateCallerScope[0]": {
+      "linesDelta": 12,
+      "branchesDelta": 3
+    },
+    "src/server/management/logs-usage-routes.ts::handleLogsUsageRoutes": {
+      "linesDelta": 2,
+      "branchesDelta": 2
+    },
+    "src/server/management/model-routes.ts::handleModelRoutes": {
+      "linesDelta": 50,
+      "branchesDelta": 21
+    },
+    "src/server/management/model-rows.ts::listManagementModelRows": {
+      "linesDelta": 11
+    },
+    "src/server/management/provider-overwrite-carry.ts::applyProviderCompatPatchFields": {
+      "linesDelta": 7,
+      "branchesDelta": 3
+    },
+    "src/server/management/provider-patch-fields.ts::applyProviderPatchFields": {
+      "linesDelta": 2,
+      "branchesDelta": 1
+    },
+    "src/server/management/provider-routes.ts::handleProviderRoutes": {
+      "linesDelta": 27,
+      "branchesDelta": -105
+    },
+    "src/server/management/provider-routes.ts::handleProviderRoutes/withConfigMutationLockSync[0]#2": {
+      "inheritedFrom": "src/server/management/provider-routes.ts::handleProviderRoutes",
+      "lines": 215,
+      "branches": 113
+    },
+    "src/server/relay-eager.ts::relaySseEagerBounded": {
+      "linesDelta": 16,
+      "branchesDelta": 1
+    },
+    "src/server/relay-eager.ts::relaySseEagerBounded/producer": {
+      "linesDelta": 11,
+      "branchesDelta": 1
+    },
+    "src/server/relay.ts::createSseInspector": {
+      "linesDelta": 11
+    },
+    "src/server/relay.ts::createSseInspector/scanPayload": {
+      "linesDelta": 10,
+      "branchesDelta": 12
+    },
+    "src/server/request-log.ts::addRequestLog": {
+      "linesDelta": 1,
+      "branchesDelta": 1
+    },
+    "src/server/request-log.ts::requestLogEntryFromPersistedUsage": {
+      "linesDelta": 1,
+      "branchesDelta": 1
+    },
+    "src/server/request-log.ts::writeFinalRequestLog": {
+      "linesDelta": 2,
+      "branchesDelta": 2
+    },
+    "src/server/responses-terminal-repair.ts::relayResponsesSseWithTerminalRepair": {
+      "linesDelta": 19
+    },
+    "src/server/responses/adapter-continuation.ts::createAdapterContinuations": {
+      "linesDelta": 2
+    },
+    "src/server/responses/adapter-continuation.ts::createAdapterContinuations/fetchTerminalGuardContinuation": {
+      "linesDelta": 2
+    },
+    "src/server/responses/adapter-continuation.ts::createAdapterContinuations/fetchTerminalGuardContinuation/fetchContinuation": {
+      "linesDelta": 2
+    },
+    "src/server/responses/adapter-delivery.ts::deliverAdapterResponse": {
+      "linesDelta": 20,
+      "branchesDelta": 3
+    },
+    "src/server/responses/agent-task-recovery.ts::findEnvelope": {
+      "linesDelta": 7,
+      "branchesDelta": 7
+    },
+    "src/server/responses/codex-ws-exchange.ts::codexWsExchange": {
+      "linesDelta": 39
+    },
+    "src/server/responses/codex-ws-exchange.ts::codexWsExchange/Promise[0]": {
+      "linesDelta": 39,
+      "branchesDelta": 2
+    },
+    "src/server/responses/codex-ws-exchange.ts::codexWsExchange/Promise[0]/onMessage": {
+      "linesDelta": 26,
+      "branchesDelta": 17
+    },
+    "src/server/responses/core-auth.ts::resolveResponsesCodexAuth": {
+      "linesDelta": 1,
+      "branchesDelta": 1
+    },
+    "src/server/responses/core-codex-account.ts::retryCodexPoolOnAlternateAccount": {
+      "linesDelta": 5,
+      "branchesDelta": 1
+    },
+    "src/server/responses/core-combo-failure.ts::consumeComboFailure": {
+      "linesDelta": 17,
+      "branchesDelta": 29
+    },
+    "src/server/responses/core-normalize.ts::applyFinalRouteRequestNormalization": {
+      "linesDelta": -21,
+      "branchesDelta": -7
+    },
+    "src/server/responses/fetch-helpers.ts::providerFetch": {
+      "linesDelta": 15,
+      "branchesDelta": 2
+    },
+    "src/server/responses/native-injection.ts::NativeInjectionChannel/observe": {
+      "linesDelta": 6,
+      "branchesDelta": 10
+    },
+    "src/server/responses/native-steering.ts::NativeSteeringChannel/observe": {
+      "linesDelta": 1,
+      "branchesDelta": 3
+    },
+    "src/server/responses/passthrough-error.ts::formatPassthroughUpstreamError": {
+      "linesDelta": 10,
+      "branchesDelta": 17
+    },
+    "src/server/responses/run-turn-execution.ts::executeResponsesRunTurn": {
+      "linesDelta": 25,
+      "branchesDelta": 8
+    },
+    "src/server/responses/ws-upstream.ts::codexWsUpstreamFetch": {
+      "linesDelta": 10,
+      "branchesDelta": 5
+    },
+    "src/server/search.ts::handleSearch": {
+      "linesDelta": 58,
+      "branchesDelta": 34
+    },
+    "src/update/index.ts::runUpdateWithSession": {
+      "linesDelta": 11,
+      "branchesDelta": 5
+    },
+    "src/update/orchestrated-node-driver.mjs::applyNodeOrchestratedUpdate": {
+      "linesDelta": 1,
+      "branchesDelta": 2
+    },
+    "src/update/transactional-install.mjs::npmUpdateTransaction": {
+      "linesDelta": 3,
+      "branchesDelta": 1
+    },
+    "src/usage/log-normalize.ts::normalizeUsageAttempt": {
+      "linesDelta": 1,
+      "branchesDelta": 1
+    },
+    "src/usage/log-normalize.ts::normalizeUsageEntry": {
+      "linesDelta": 1,
+      "branchesDelta": 1
+    },
+    "src/web-search/passthrough-bridge.ts::BridgeStreamState/consume": {
+      "linesDelta": 4,
+      "branchesDelta": 2
+    }
+  }
+}

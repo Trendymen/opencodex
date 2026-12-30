@@ -16,7 +16,7 @@ export type ConversionTurn = Readonly<{
   clientMetadata?: Record<string, unknown>;
 }>;
 
-export class ModelConversionRequestError extends Error {
+class ModelConversionRequestError extends Error {
   constructor() {
     super("Invalid model conversion request");
     this.name = "ModelConversionRequestError";
@@ -124,6 +124,73 @@ function capMessages(output: Record<string, unknown>, maxEffort: string, rowEffo
   }
 }
 
+function resolveConversionTurnForModel(
+  value: Record<string, unknown>,
+  model: string,
+  rules: readonly ModelConversionRule[],
+  identity: OcxConfig,
+  protocol: ConversionProtocol,
+): { turn: ConversionTurn; rowEffort?: string } | undefined {
+  if (rules.length === 0) return undefined;
+  const sourceModel = protocol === "messages" ? stripOneMillionMarker(model) : model;
+  const rows = protocol === "compact"
+    ? { fastRow: parseFastOnlyRowId(identity, () => sourceModel), effortRow: null }
+    : parseSyntheticRowId(sourceModel, identity);
+  const row = rows.effortRow ?? rows.fastRow;
+  const rule = matchingRule(row?.baseId ?? sourceModel, rules, identity);
+  if (!rule) return undefined;
+  let targetModel = rule.model;
+  if (protocol === "messages" && rows.fastRow) {
+    const targetRow = parseSyntheticRowId(targetModel, identity).fastRow;
+    if (!targetRow) {
+      const candidate = `${targetModel}--fast`;
+      if (candidate.length > 128 || parseSyntheticRowId(candidate, identity).fastRow?.baseId !== targetModel) {
+        throw new ModelConversionRequestError();
+      }
+      targetModel = candidate;
+    }
+  }
+  return {
+    rowEffort: rows.effortRow?.effort,
+    turn: {
+      clientModel: model,
+      targetModel,
+      maxEffort: rule.maxEffort,
+      observedModels: new Set(),
+      ...(rows.fastRow ? { priority: true as const } : {}),
+      ...(isRecord(value.metadata) ? { clientMetadata: structuredClone(value.metadata) } : {}),
+    },
+  };
+}
+
+function applyConvertedRequestFields(
+  value: Record<string, unknown>,
+  turn: ConversionTurn,
+  protocol: ConversionProtocol,
+  control: boolean,
+  explicitModel: boolean,
+  rowEffort?: string,
+): { value: unknown; turn: ConversionTurn; changed: boolean } {
+  const output: Record<string, unknown> = { ...value };
+  const forcedEffort = rowEffort === undefined ? undefined : cappedEffort(rowEffort, turn.maxEffort);
+  if (explicitModel || value.type === "response.create") output.model = turn.targetModel;
+  if (turn.priority && protocol !== "messages" && !control) output.service_tier = "priority";
+  if (protocol === "messages" && !control) capMessages(output, turn.maxEffort, forcedEffort);
+  if (protocol === "chat" && !control) output.reasoning_effort = forcedEffort ?? cappedEffort(value.reasoning_effort, turn.maxEffort);
+  if (Object.hasOwn(value, "reasoning_effort") && (protocol !== "chat" || control)) {
+    output.reasoning_effort = forcedEffort ?? cappedEffort(value.reasoning_effort, turn.maxEffort);
+  }
+  const ensureReasoning = !control && (protocol === "responses" || protocol === "compact");
+  if (ensureReasoning || Object.hasOwn(value, "reasoning")) {
+    output.reasoning = forcedEffort === undefined
+      ? cappedReasoning(value.reasoning, turn.maxEffort, ensureReasoning)
+      : { ...(isRecord(value.reasoning) ? value.reasoning : {}), effort: forcedEffort };
+  }
+  if (Object.hasOwn(value, "input")) output.input = capConfigurationUpdates(value.input, turn.maxEffort);
+  const changed = Object.keys(output).some(key => output[key] !== value[key]) || Object.keys(output).length !== Object.keys(value).length;
+  return { value: changed ? output : value, turn, changed };
+}
+
 export function convertModelRequest(
   value: unknown,
   rules: readonly ModelConversionRule[],
@@ -147,53 +214,11 @@ export function convertModelRequest(
     }
     turn = inherited;
   } else if (typeof value.model === "string") {
-    const sourceModel = protocol === "messages" ? stripOneMillionMarker(value.model) : value.model;
-    if (rules.length === 0) return { value, changed: false };
-    const rows = protocol === "compact"
-      ? { fastRow: parseFastOnlyRowId(identity, () => sourceModel), effortRow: null }
-      : parseSyntheticRowId(sourceModel, identity);
-    const row = rows.effortRow ?? rows.fastRow;
-    const rule = matchingRule(row?.baseId ?? sourceModel, rules, identity);
-    if (!rule) return { value, changed: false };
-    rowEffort = rows.effortRow?.effort;
-    let targetModel = rule.model;
-    if (protocol === "messages" && rows.fastRow) {
-      const targetRow = parseSyntheticRowId(targetModel, identity).fastRow;
-      if (!targetRow) {
-        const candidate = `${targetModel}--fast`;
-        if (candidate.length > 128 || parseSyntheticRowId(candidate, identity).fastRow?.baseId !== targetModel) {
-          throw new ModelConversionRequestError();
-        }
-        targetModel = candidate;
-      }
-    }
-    turn = {
-      clientModel: value.model,
-      targetModel,
-      maxEffort: rule.maxEffort,
-      observedModels: new Set(),
-      ...(rows.fastRow ? { priority: true as const } : {}),
-      ...(isRecord(value.metadata) ? { clientMetadata: structuredClone(value.metadata) } : {}),
-    };
+    const resolved = resolveConversionTurnForModel(value, value.model, rules, identity, protocol);
+    if (!resolved) return { value, changed: false };
+    turn = resolved.turn;
+    rowEffort = resolved.rowEffort;
   }
   if (!turn) return { value, changed: false };
-
-  const output: Record<string, unknown> = { ...value };
-  const forcedEffort = rowEffort === undefined ? undefined : cappedEffort(rowEffort, turn.maxEffort);
-  if (explicitModel || value.type === "response.create") output.model = turn.targetModel;
-  if (turn.priority && protocol !== "messages" && !control) output.service_tier = "priority";
-  if (protocol === "messages" && !control) capMessages(output, turn.maxEffort, forcedEffort);
-  if (protocol === "chat" && !control) output.reasoning_effort = forcedEffort ?? cappedEffort(value.reasoning_effort, turn.maxEffort);
-  if (Object.hasOwn(value, "reasoning_effort") && (protocol !== "chat" || control)) {
-    output.reasoning_effort = forcedEffort ?? cappedEffort(value.reasoning_effort, turn.maxEffort);
-  }
-  const ensureReasoning = !control && (protocol === "responses" || protocol === "compact");
-  if (ensureReasoning || Object.hasOwn(value, "reasoning")) {
-    output.reasoning = forcedEffort === undefined
-      ? cappedReasoning(value.reasoning, turn.maxEffort, ensureReasoning)
-      : { ...(isRecord(value.reasoning) ? value.reasoning : {}), effort: forcedEffort };
-  }
-  if (Object.hasOwn(value, "input")) output.input = capConfigurationUpdates(value.input, turn.maxEffort);
-  const changed = Object.keys(output).some(key => output[key] !== value[key]) || Object.keys(output).length !== Object.keys(value).length;
-  return { value: changed ? output : value, turn, changed };
+  return applyConvertedRequestFields(value, turn, protocol, control, explicitModel, rowEffort);
 }

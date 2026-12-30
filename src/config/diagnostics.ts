@@ -174,7 +174,7 @@ export function sanitizeCustomModelsForLoad(parsed: unknown): void {
   }
 }
 
-export function customModelLoadWarning(parsed: unknown): string | null {
+function customModelLoadWarning(parsed: unknown): string | null {
   return parsed && typeof parsed === "object" ? customModelLoadWarnings.get(parsed) ?? null : null;
 }
 
@@ -231,7 +231,12 @@ export function configAgentMessageFormatError(value: unknown): string | null {
   return null;
 }
 
-function validFileConfigDiagnostics(config: OcxConfig, rawParsed: unknown, extraWarnings: readonly string[] = []): ConfigDiagnostics {
+function customModelLoadWarningsList(parsed: unknown): string[] {
+  const warning = customModelLoadWarning(parsed);
+  return warning ? [warning] : [];
+}
+
+function validFileConfigDiagnostics(config: OcxConfig, rawParsed: unknown, extraWarnings: readonly string[]): ConfigDiagnostics {
   // Unsafe hand-edited optional values are disabled in memory instead of rejecting
   // the entire config, which would hide unrelated providers/accounts. The next
   // ordinary save persists the normalized absence.
@@ -304,8 +309,7 @@ function validFileConfigDiagnostics(config: OcxConfig, rawParsed: unknown, extra
   if (plaintextWarning) warnings.push(plaintextWarning);
   const modelModeWarning = malformedMultiAgentModeByModelWarning(rawParsed);
   if (modelModeWarning) warnings.push(modelModeWarning);
-  const customModelsWarning = customModelLoadWarning(rawParsed);
-  if (customModelsWarning) warnings.push(customModelsWarning);
+  warnings.push(...customModelLoadWarningsList(rawParsed));
   if (syncDisabledReason) {
     warnings.push(`syncCodexSubagentDefaults ignored: ${syncDisabledReason}`);
   }

@@ -300,6 +300,212 @@ function cleanup(
   return error;
 }
 
+type AdvertisedOfficialTag = {
+  bareTagRef: string;
+  rawTagOid: string;
+  peeledCommit: string;
+  bareType: "tag" | "commit";
+  refKind: "annotated" | "lightweight";
+};
+
+function ensureForkTagAncestry(
+  runGit: GitRunner,
+  repoRoot: string,
+  version: string,
+  head: string,
+  ownedPaths: readonly string[],
+): void {
+  const forkTag = runGit(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/tags/v${version}~0`]);
+  if (forkTag.exitCode !== 0 && forkTag.exitCode !== 1) {
+    throw new Error(safeGitDiagnostic("fetch Fork version history", outputOrError(forkTag), ownedPaths));
+  }
+  if (forkTag.exitCode !== 0) return;
+  const shallow = runOrThrow(runGit, "fetch Fork version history", repoRoot,
+    ["rev-parse", "--is-shallow-repository"], ownedPaths).stdout.trim();
+  if (shallow !== "true") return;
+  const ancestry = runGit(repoRoot, ["merge-base", "--is-ancestor", forkTag.stdout.trim(), head]);
+  if (ancestry.exitCode !== 0 && ancestry.exitCode !== 1) {
+    throw new Error(safeGitDiagnostic("fetch Fork version history", outputOrError(ancestry), ownedPaths));
+  }
+  if (ancestry.exitCode === 1) {
+    runOrThrow(runGit, "fetch Fork version history", repoRoot,
+      ["fetch", "--unshallow", "--no-tags", "--no-write-fetch-head", "origin", head], ownedPaths);
+  }
+}
+
+function resolveAdvertisedOfficialTag(
+  runGit: GitRunner,
+  repoRoot: string,
+  bareDir: string,
+  officialRepositoryUrl: string,
+  tag: string,
+  ownedPaths: readonly string[],
+): AdvertisedOfficialTag {
+  const bareTagRef = `refs/tags/${tag}`;
+  const advertised = runOrThrow(runGit, "verify official tag", repoRoot, [
+    `--git-dir=${bareDir}`, "ls-remote", "--tags", officialRepositoryUrl, bareTagRef, `${bareTagRef}?{}`,
+  ], ownedPaths).stdout.replaceAll("\r\n", "\n").split("\n");
+  if (advertised.pop() !== "" || advertised.length < 1 || advertised.length > 2) {
+    throw new Error("verify official tag: invalid remote tag advertisement");
+  }
+  let rawTagOid: string | undefined;
+  let advertisedPeeled: string | undefined;
+  for (const line of advertised) {
+    const match = /^([0-9a-f]{40})\t([^\t\n]+)$/.exec(line);
+    if (!match) throw new Error("verify official tag: invalid remote tag advertisement");
+    if (match[2] === bareTagRef && rawTagOid === undefined) rawTagOid = match[1];
+    else if (match[2] === `${bareTagRef}^{}` && advertisedPeeled === undefined) advertisedPeeled = match[1];
+    else throw new Error("verify official tag: invalid remote tag advertisement");
+  }
+  if (!rawTagOid) throw new Error("verify official tag: invalid remote tag advertisement");
+  return {
+    bareTagRef,
+    rawTagOid,
+    peeledCommit: advertisedPeeled ?? rawTagOid,
+    bareType: advertisedPeeled ? "tag" : "commit",
+    refKind: advertisedPeeled ? "annotated" : "lightweight",
+  };
+}
+
+function hasLocalGitObject(
+  runGit: GitRunner,
+  repoRoot: string,
+  operation: GitOperation,
+  oid: string,
+  expectedType: "commit" | "tag",
+  ownedPaths: readonly string[],
+  invalidMessage: string,
+): boolean {
+  const check = runOrThrow(runGit, operation, repoRoot,
+    ["cat-file", "--batch-check=%(objectname) %(objecttype)"], ownedPaths, `${oid}\n`);
+  if (check.stderr) throw new Error(safeGitDiagnostic(operation, check.stderr, ownedPaths));
+  if (check.stdout === `${oid} ${expectedType}\n` || check.stdout === `${oid} ${expectedType}\r\n`) return true;
+  if (check.stdout === `${oid} missing\n` || check.stdout === `${oid} missing\r\n`) return false;
+  throw new Error(invalidMessage);
+}
+
+function verifyExistingLocalOfficialTag(
+  runGit: GitRunner,
+  repoRoot: string,
+  localTagRef: string,
+  expected: AdvertisedOfficialTag,
+  ownedPaths: readonly string[],
+): void {
+  const localRef = runGit(repoRoot, ["show-ref", "--exists", localTagRef]);
+  if (localRef.exitCode !== 0 && localRef.exitCode !== 2) {
+    throw new Error(safeGitDiagnostic("verify official tag", outputOrError(localRef), ownedPaths));
+  }
+  if (localRef.exitCode !== 0) return;
+  const localRaw = runOrThrow(runGit, "verify official tag", repoRoot,
+    ["rev-parse", "--verify", "--quiet", localTagRef], ownedPaths).stdout.trim();
+  if (localRaw !== expected.rawTagOid) {
+    readExistingTag(runGit, repoRoot, localTagRef, ownedPaths);
+    throw new Error("existing local official tag does not match verified official tag");
+  }
+  const hasRaw = hasLocalGitObject(
+    runGit, repoRoot, "verify official tag", expected.rawTagOid, expected.bareType,
+    ownedPaths, "verify official tag: invalid local tag object",
+  );
+  const hasCommit = hasLocalGitObject(
+    runGit, repoRoot, "verify official ancestry", expected.peeledCommit, "commit",
+    ownedPaths, "verify official ancestry: invalid local object response",
+  );
+  if (hasRaw && hasCommit) {
+    const local = readExistingTag(runGit, repoRoot, localTagRef, ownedPaths);
+    if (!local || local.type !== expected.bareType || local.raw !== expected.rawTagOid || local.peeled !== expected.peeledCommit) {
+      throw new Error("existing local official tag does not match verified official tag");
+    }
+  }
+}
+
+function ensureOfficialAncestry(
+  runGit: GitRunner,
+  repoRoot: string,
+  peeledCommit: string,
+  head: string,
+  ownedPaths: readonly string[],
+): void {
+  const checkAncestry = () => {
+    const present = hasLocalGitObject(
+      runGit, repoRoot, "verify official ancestry", peeledCommit, "commit",
+      ownedPaths, "verify official ancestry: invalid local object response",
+    );
+    if (!present) return undefined;
+    const check = runGit(repoRoot, ["merge-base", "--is-ancestor", peeledCommit, head]);
+    if (check.exitCode !== 0 && check.exitCode !== 1) {
+      throw new Error(safeGitDiagnostic("verify official ancestry", outputOrError(check), ownedPaths));
+    }
+    return check;
+  };
+  const isShallow = () => {
+    const shallow = runOrThrow(runGit, "fetch Fork version history", repoRoot,
+      ["rev-parse", "--is-shallow-repository"], ownedPaths).stdout.trim();
+    if (shallow !== "true" && shallow !== "false") throw new Error("invalid shallow repository status");
+    return shallow === "true";
+  };
+  let ancestry = checkAncestry();
+  if ((!ancestry || ancestry.exitCode === 1) && isShallow()) {
+    runOrThrow(runGit, "fetch Fork version history", repoRoot,
+      ["fetch", "--deepen=64", "--no-tags", "--no-write-fetch-head", "origin", head], ownedPaths);
+    ancestry = checkAncestry();
+    if ((!ancestry || ancestry.exitCode === 1) && isShallow()) {
+      runOrThrow(runGit, "fetch Fork version history", repoRoot,
+        ["fetch", "--unshallow", "--no-tags", "--no-write-fetch-head", "origin", head], ownedPaths);
+      ancestry = checkAncestry();
+    }
+  }
+  if (!ancestry || ancestry.exitCode !== 0) {
+    throw new Error("verify official ancestry: official release tag is not an ancestor of HEAD");
+  }
+}
+
+function fetchAndVerifyOfficialTagObjects(
+  runGit: GitRunner,
+  repoRoot: string,
+  bareDir: string,
+  officialRepositoryUrl: string,
+  expected: AdvertisedOfficialTag,
+  ownedPaths: readonly string[],
+): void {
+  const reuseLocalObjects = hasLocalGitObject(
+    runGit, repoRoot, "verify official tag", expected.rawTagOid, expected.bareType,
+    ownedPaths, "verify official tag: invalid local tag object",
+  );
+  if (reuseLocalObjects) {
+    const localPeeled = runOrThrow(runGit, "verify official tag", repoRoot,
+      ["rev-parse", `${expected.rawTagOid}^{commit}`], ownedPaths).stdout.trim();
+    if (localPeeled !== expected.peeledCommit) {
+      throw new Error("verify official tag: local tag object does not match remote advertisement");
+    }
+    return;
+  }
+  runOrThrow(runGit, "fetch official refs", repoRoot, [
+    `--git-dir=${bareDir}`, "fetch", "--depth=1", "--no-tags", "--no-filter", officialRepositoryUrl,
+    `+${expected.bareTagRef}:${expected.bareTagRef}`,
+  ], ownedPaths);
+  const fetchedType = runOrThrow(runGit, "verify official tag", repoRoot,
+    [`--git-dir=${bareDir}`, "cat-file", "-t", expected.bareTagRef], ownedPaths).stdout.trim();
+  if (fetchedType !== "commit" && fetchedType !== "tag") {
+    throw new Error("official release ref has unsupported object type");
+  }
+  const fetchedRaw = runOrThrow(runGit, "verify official tag", repoRoot,
+    [`--git-dir=${bareDir}`, "rev-parse", expected.bareTagRef], ownedPaths).stdout.trim();
+  const fetchedPeeled = runOrThrow(runGit, "verify official tag", repoRoot,
+    [`--git-dir=${bareDir}`, "rev-parse", `${expected.bareTagRef}^{commit}`], ownedPaths).stdout.trim();
+  if (fetchedType !== expected.bareType || fetchedRaw !== expected.rawTagOid || fetchedPeeled !== expected.peeledCommit) {
+    throw new Error("verify official tag: fetched tag does not match remote advertisement");
+  }
+  runOrThrow(runGit, "import official tag", repoRoot, [
+    "fetch", "--no-tags", "--no-write-fetch-head", bareDir, `+${expected.bareTagRef}:${OFFICIAL_TAG_REF}`,
+  ], ownedPaths);
+  const importedType = runOrThrow(runGit, "verify official tag", repoRoot, ["cat-file", "-t", OFFICIAL_TAG_REF], ownedPaths).stdout.trim();
+  const importedRaw = runOrThrow(runGit, "verify official tag", repoRoot, ["rev-parse", OFFICIAL_TAG_REF], ownedPaths).stdout.trim();
+  const importedPeeled = runOrThrow(runGit, "verify official tag", repoRoot, ["rev-parse", `${OFFICIAL_TAG_REF}^{commit}`], ownedPaths).stdout.trim();
+  if (importedType !== expected.bareType || importedRaw !== expected.rawTagOid || importedPeeled !== expected.peeledCommit) {
+    throw new Error("imported official tag does not match verified official tag");
+  }
+}
+
 export function prepareForkOfficialBase(options: {
   repoRoot: string;
   officialRepositoryUrl: string;
@@ -325,8 +531,6 @@ export function prepareForkOfficialBase(options: {
     throw new Error(safeGitDiagnostic("prepare official base", error, [options.repoRoot]));
   }
   const filesystem = options.filesystem ?? { chmodSync, writeFileSync };
-  let globalConfig = "";
-  let bareDir = "";
   let ownedPaths = ownedPathSpellings([options.repoRoot, verifierRoot]);
   const refreshOwnedPaths = (...paths: string[]) => {
     ownedPaths = ownedPathSpellings([...ownedPaths, ...paths]);
@@ -335,10 +539,10 @@ export function prepareForkOfficialBase(options: {
   let primary: Error | undefined;
   let result: PrepareForkOfficialBaseResult | undefined;
   try {
-    runGit ??= productionGitRunner(join(verifierRoot, "gitconfig"));
+    const globalConfig = join(verifierRoot, "gitconfig");
+    const bareDir = join(verifierRoot, "repo.git");
+    runGit ??= productionGitRunner(globalConfig);
     filesystem.chmodSync(verifierRoot, 0o700);
-    globalConfig = join(verifierRoot, "gitconfig");
-    bareDir = join(verifierRoot, "repo.git");
     refreshOwnedPaths(globalConfig, bareDir);
     filesystem.writeFileSync(globalConfig, "", { mode: 0o600 });
     filesystem.chmodSync(globalConfig, 0o600);
@@ -347,148 +551,17 @@ export function prepareForkOfficialBase(options: {
     runOrThrow(runGit, "cleanup official verifier", options.repoRoot, ["update-ref", "-d", OFFICIAL_TAG_REF], ownedPaths);
     const head = runOrThrow(runGit, "fetch Fork version history", options.repoRoot,
       ["rev-parse", "HEAD"], ownedPaths).stdout.trim();
-    const forkTag = runGit(options.repoRoot,
-      ["rev-parse", "--verify", "--quiet", `refs/tags/v${classification.version}~0`]);
-    if (forkTag.exitCode !== 0 && forkTag.exitCode !== 1) {
-      throw new Error(safeGitDiagnostic("fetch Fork version history", outputOrError(forkTag), ownedPaths));
-    }
-    if (forkTag.exitCode === 0) {
-      const shallow = runOrThrow(runGit, "fetch Fork version history", options.repoRoot,
-        ["rev-parse", "--is-shallow-repository"], ownedPaths).stdout.trim();
-      if (shallow === "true") {
-        const ancestry = runGit(options.repoRoot, ["merge-base", "--is-ancestor", forkTag.stdout.trim(), head]);
-        if (ancestry.exitCode !== 0 && ancestry.exitCode !== 1) {
-          throw new Error(safeGitDiagnostic("fetch Fork version history", outputOrError(ancestry), ownedPaths));
-        }
-        if (ancestry.exitCode === 1) {
-          runOrThrow(runGit, "fetch Fork version history", options.repoRoot,
-            ["fetch", "--unshallow", "--no-tags", "--no-write-fetch-head", "origin", head], ownedPaths);
-        }
-      }
-    }
-    const bareTagRef = `refs/tags/${classification.tag}`;
-    const advertised = runOrThrow(runGit, "verify official tag", options.repoRoot, [
-      `--git-dir=${bareDir}`, "ls-remote", "--tags", options.officialRepositoryUrl, bareTagRef, `${bareTagRef}?{}`,
-    ], ownedPaths).stdout.replaceAll("\r\n", "\n").split("\n");
-    if (advertised.pop() !== "" || advertised.length < 1 || advertised.length > 2) {
-      throw new Error("verify official tag: invalid remote tag advertisement");
-    }
-    let rawTagOid: string | undefined;
-    let advertisedPeeled: string | undefined;
-    for (const line of advertised) {
-      const match = /^([0-9a-f]{40})\t([^\t\n]+)$/.exec(line);
-      if (!match) throw new Error("verify official tag: invalid remote tag advertisement");
-      if (match[2] === bareTagRef && rawTagOid === undefined) rawTagOid = match[1];
-      else if (match[2] === `${bareTagRef}^{}` && advertisedPeeled === undefined) advertisedPeeled = match[1];
-      else throw new Error("verify official tag: invalid remote tag advertisement");
-    }
-    if (!rawTagOid) throw new Error("verify official tag: invalid remote tag advertisement");
-    const peeledCommit = advertisedPeeled ?? rawTagOid;
-    const bareType = advertisedPeeled ? "tag" : "commit";
-    const refKind = advertisedPeeled ? "annotated" : "lightweight";
-    if (!matchesOfficialRelease(options.officialReleaseEvidence, classification.tag, peeledCommit)) {
+    ensureForkTagAncestry(runGit, options.repoRoot, classification.version, head, ownedPaths);
+    const expected = resolveAdvertisedOfficialTag(
+      runGit, options.repoRoot, bareDir, options.officialRepositoryUrl, classification.tag, ownedPaths,
+    );
+    if (!matchesOfficialRelease(options.officialReleaseEvidence, classification.tag, expected.peeledCommit)) {
       throw new Error("invalid official release evidence");
     }
-    const hasOfficialCommit = () => {
-      const check = runOrThrow(runGit!, "verify official ancestry", options.repoRoot,
-        ["cat-file", "--batch-check=%(objectname) %(objecttype)"], ownedPaths, `${peeledCommit}\n`);
-      if (check.stderr) throw new Error(safeGitDiagnostic("verify official ancestry", check.stderr, ownedPaths));
-      const output = check.stdout;
-      if (output === `${peeledCommit} commit\n` || output === `${peeledCommit} commit\r\n`) return true;
-      if (output === `${peeledCommit} missing\n` || output === `${peeledCommit} missing\r\n`) return false;
-      throw new Error("verify official ancestry: invalid local object response");
-    };
     const localTagRef = `refs/tags/${classification.tag}`;
-    const localRef = runGit(options.repoRoot, ["show-ref", "--exists", localTagRef]);
-    if (localRef.exitCode !== 0 && localRef.exitCode !== 2) {
-      throw new Error(safeGitDiagnostic("verify official tag", outputOrError(localRef), ownedPaths));
-    }
-    const hasLocalRawObject = () => {
-      const check = runOrThrow(runGit!, "verify official tag", options.repoRoot,
-        ["cat-file", "--batch-check=%(objectname) %(objecttype)"], ownedPaths, `${rawTagOid}\n`);
-      if (check.stderr) throw new Error(safeGitDiagnostic("verify official tag", check.stderr, ownedPaths));
-      if (check.stdout === `${rawTagOid} missing\n` || check.stdout === `${rawTagOid} missing\r\n`) return false;
-      if (check.stdout === `${rawTagOid} ${bareType}\n` || check.stdout === `${rawTagOid} ${bareType}\r\n`) return true;
-      throw new Error("verify official tag: invalid local tag object");
-    };
-    if (localRef.exitCode === 0) {
-      const localRaw = runOrThrow(runGit, "verify official tag", options.repoRoot,
-        ["rev-parse", "--verify", "--quiet", localTagRef], ownedPaths).stdout.trim();
-      if (localRaw !== rawTagOid) {
-        readExistingTag(runGit, options.repoRoot, localTagRef, ownedPaths);
-        throw new Error("existing local official tag does not match verified official tag");
-      }
-      if (hasLocalRawObject() && hasOfficialCommit()) {
-        const local = readExistingTag(runGit, options.repoRoot, localTagRef, ownedPaths);
-        if (!local || local.type !== bareType || local.raw !== rawTagOid || local.peeled !== peeledCommit) {
-          throw new Error("existing local official tag does not match verified official tag");
-        }
-      }
-    }
-    const checkAncestry = () => {
-      if (!hasOfficialCommit()) return undefined;
-      const check = runGit!(options.repoRoot, ["merge-base", "--is-ancestor", peeledCommit, head]);
-      if (check.exitCode !== 0 && check.exitCode !== 1) {
-        throw new Error(safeGitDiagnostic("verify official ancestry", outputOrError(check), ownedPaths));
-      }
-      return check;
-    };
-    const isShallow = () => {
-      const shallow = runOrThrow(runGit!, "fetch Fork version history", options.repoRoot,
-        ["rev-parse", "--is-shallow-repository"], ownedPaths).stdout.trim();
-      if (shallow !== "true" && shallow !== "false") throw new Error("invalid shallow repository status");
-      return shallow === "true";
-    };
-    let ancestry = checkAncestry();
-    if (!ancestry || ancestry.exitCode === 1) {
-      if (isShallow()) {
-        runOrThrow(runGit, "fetch Fork version history", options.repoRoot,
-          ["fetch", "--deepen=64", "--no-tags", "--no-write-fetch-head", "origin", head], ownedPaths);
-        ancestry = checkAncestry();
-        if ((!ancestry || ancestry.exitCode === 1) && isShallow()) {
-          runOrThrow(runGit, "fetch Fork version history", options.repoRoot,
-            ["fetch", "--unshallow", "--no-tags", "--no-write-fetch-head", "origin", head], ownedPaths);
-          ancestry = checkAncestry();
-        }
-      }
-    }
-    if (!ancestry || ancestry.exitCode !== 0) {
-      throw new Error("verify official ancestry: official release tag is not an ancestor of HEAD");
-    }
-    const reuseLocalObjects = hasLocalRawObject();
-    if (reuseLocalObjects) {
-      const localPeeled = runOrThrow(runGit, "verify official tag", options.repoRoot,
-        ["rev-parse", `${rawTagOid}^{commit}`], ownedPaths).stdout.trim();
-      if (localPeeled !== peeledCommit) throw new Error("verify official tag: local tag object does not match remote advertisement");
-    } else {
-      runOrThrow(runGit, "fetch official refs", options.repoRoot, [
-        `--git-dir=${bareDir}`, "fetch", "--depth=1", "--no-tags", "--no-filter", options.officialRepositoryUrl,
-        `+${bareTagRef}:${bareTagRef}`,
-      ], ownedPaths);
-      const fetchedType = runOrThrow(runGit, "verify official tag", options.repoRoot,
-        [`--git-dir=${bareDir}`, "cat-file", "-t", bareTagRef], ownedPaths).stdout.trim();
-      if (fetchedType !== "commit" && fetchedType !== "tag") {
-        throw new Error("official release ref has unsupported object type");
-      }
-      const fetchedRaw = runOrThrow(runGit, "verify official tag", options.repoRoot,
-        [`--git-dir=${bareDir}`, "rev-parse", bareTagRef], ownedPaths).stdout.trim();
-      const fetchedPeeled = runOrThrow(runGit, "verify official tag", options.repoRoot,
-        [`--git-dir=${bareDir}`, "rev-parse", `${bareTagRef}^{commit}`], ownedPaths).stdout.trim();
-      if (fetchedType !== bareType || fetchedRaw !== rawTagOid || fetchedPeeled !== peeledCommit) {
-        throw new Error("verify official tag: fetched tag does not match remote advertisement");
-      }
-    }
-    if (!reuseLocalObjects) {
-      runOrThrow(runGit, "import official tag", options.repoRoot, [
-        "fetch", "--no-tags", "--no-write-fetch-head", bareDir, `+${bareTagRef}:${OFFICIAL_TAG_REF}`,
-      ], ownedPaths);
-      const importedType = runOrThrow(runGit, "verify official tag", options.repoRoot, ["cat-file", "-t", OFFICIAL_TAG_REF], ownedPaths).stdout.trim();
-      const importedRaw = runOrThrow(runGit, "verify official tag", options.repoRoot, ["rev-parse", OFFICIAL_TAG_REF], ownedPaths).stdout.trim();
-      const importedPeeled = runOrThrow(runGit, "verify official tag", options.repoRoot, ["rev-parse", `${OFFICIAL_TAG_REF}^{commit}`], ownedPaths).stdout.trim();
-      if (importedType !== bareType || importedRaw !== rawTagOid || importedPeeled !== peeledCommit) {
-        throw new Error("imported official tag does not match verified official tag");
-      }
-    }
+    verifyExistingLocalOfficialTag(runGit, options.repoRoot, localTagRef, expected, ownedPaths);
+    ensureOfficialAncestry(runGit, options.repoRoot, expected.peeledCommit, head, ownedPaths);
+    fetchAndVerifyOfficialTagObjects(runGit, options.repoRoot, bareDir, options.officialRepositoryUrl, expected, ownedPaths);
     const currentHead = runOrThrow(runGit, "verify official ancestry", options.repoRoot,
       ["rev-parse", "HEAD"], ownedPaths).stdout.trim();
     if (currentHead !== head) {
@@ -496,19 +569,19 @@ export function prepareForkOfficialBase(options: {
     }
     const existing = readExistingTag(runGit, options.repoRoot, localTagRef, ownedPaths);
     if (existing) {
-      if (existing.type !== bareType || existing.raw !== rawTagOid || existing.peeled !== peeledCommit) {
+      if (existing.type !== expected.bareType || existing.raw !== expected.rawTagOid || existing.peeled !== expected.peeledCommit) {
         throw new Error("existing local official tag does not match verified official tag");
       }
     } else {
-      runOrThrow(runGit, "publish local tag", options.repoRoot, ["update-ref", localTagRef, rawTagOid, ZERO_OID], ownedPaths);
+      runOrThrow(runGit, "publish local tag", options.repoRoot, ["update-ref", localTagRef, expected.rawTagOid, ZERO_OID], ownedPaths);
     }
     result = {
       kind: "prepared",
       version: classification.version,
       tag: classification.tag,
-      refKind,
-      rawTagOid,
-      peeledCommit,
+      refKind: expected.refKind,
+      rawTagOid: expected.rawTagOid,
+      peeledCommit: expected.peeledCommit,
     };
   } catch (error) {
     primary = new Error(safeGitDiagnostic("prepare official base", error, ownedPaths));

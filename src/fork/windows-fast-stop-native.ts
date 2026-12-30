@@ -8,7 +8,7 @@ import { fileTimeToEpochMs } from "../service/windows-process-native";
 import { windowsWrapperImage } from "../service/windows-stop-binding";
 
 export const FORK_FAST_WINDOWS_STOP_ENV = "OCX_FORK_FAST_WINDOWS_STOP";
-export const FORK_FAST_WINDOWS_STOP_HOLD_FLOOR_MS = 500;
+const FORK_FAST_WINDOWS_STOP_HOLD_FLOOR_MS = 500;
 
 const TH32CS_SNAPPROCESS = 0x0000_0002;
 const INVALID_HANDLE_VALUE = 0xffff_ffff_ffff_ffffn;
@@ -402,7 +402,7 @@ function collectTcpListeners(
 }
 
 /** 通过 GetExtendedTcpTable 直接查询监听指定端口的 PID 列表，失败返回 null。 */
-export function scanWindowsListenPidsNative(port: number): number[] | null {
+function scanWindowsListenPidsNative(port: number): number[] | null {
   if (process.platform !== "win32" || process.arch !== "x64") return null;
   if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) return null;
   const api = loadTcpTableApi();
@@ -417,4 +417,13 @@ export function scanWindowsListenPidsNative(port: number): number[] | null {
   } catch {
     return null;
   }
+}
+
+export function tryScanWindowsListenPidsFast(
+  port: number,
+  simulated: boolean,
+): { ok: true; pids: number[] } | null {
+  if (simulated || !isForkFastWindowsStopEnabled()) return null;
+  const nativePids = scanWindowsListenPidsNative(port);
+  return nativePids !== null ? { ok: true, pids: nativePids } : null;
 }

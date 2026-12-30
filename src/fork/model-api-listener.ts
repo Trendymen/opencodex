@@ -13,7 +13,7 @@ export type ForkModelApiRuntimeSnapshot = {
   active: boolean;
   bind: { hostname: string; port: number } | null;
 };
-export interface ForkModelApiListener<T> {
+interface ForkModelApiListener<T> {
   start(options: Bun.Serve.Options<T>): void;
   owns(server: Server<T>): boolean;
   snapshot(): ForkModelApiRuntimeSnapshot;

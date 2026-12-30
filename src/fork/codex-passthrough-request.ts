@@ -13,7 +13,8 @@ import { materializeCodexRequestSource, bindCodexRequestHistory, bindCodexReques
 import { codexPassthroughRequestSource, codexPassthroughSourceRequired, resolveCodexPassthroughAttempt, retainCodexPassthroughTurnSource, type CodexPassthroughTurn } from "./codex-passthrough-turn";
 import { expandPreviousResponseInput, previousResponseReplayFailure, markBodyNonPersistable } from "../responses/state";
 import { parseRequest } from "../responses/parser";
-import { sanitizeEncryptedContentInPlace, strictBackendEncryptedAgentTaskContentPart } from "../server/responses/encrypted-payload";
+import { strictBackendEncryptedAgentTaskContentPart } from "./encrypted-agent-task";
+import { sanitizeEncryptedContentInPlace } from "../server/responses/encrypted-payload";
 import { snapshotSkillsCatalogInBody } from "../server/responses/skills-snapshot";
 import { rewriteAnnotationInstructionsInPlace } from "./annotation-instructions";
 import { redactHostedImageDisplayPaths } from "../server/responses-hosted-image-display";
@@ -22,7 +23,7 @@ import { shouldPreparePlaintextV2AgentMessages } from "../responses/plaintext-v2
 import { isPlaintextV2AgentMessagesEnabledForModel } from "../config/multi-agent-surface";
 import { applyRoutedMultiAgentGuidance, applySubagentAnyModelGuidance } from "../server/responses/core-normalize";
 
-export interface CanonicalRequestPreparationContext {
+interface CanonicalRequestPreparationContext {
   req: Request;
   config: OcxConfig;
   logCtx: RequestLogContext;
@@ -37,11 +38,11 @@ export interface CanonicalRequestPreparationContext {
   adoptParsedRequest(next: OcxParsedRequest): void;
 }
 
-export class CodexContinuationUnavailableError extends Error {
+class CodexContinuationUnavailableError extends Error {
   constructor() { super("Continuation state is unavailable or corrupt; resend the full conversation without previous_response_id."); }
 }
 
-export function captureParsedCodexSource(
+function captureParsedCodexSource(
   turn: CodexPassthroughTurn | undefined,
   body: unknown,
   budget: TranslatorBudget,
@@ -139,7 +140,7 @@ function preserveCanonicalRequestState(
   }
 }
 
-export async function prepareCanonicalCodexRequest(source: CodexRequestSource, permissions: CodexPassthroughPermissions,
+async function prepareCanonicalCodexRequest(source: CodexRequestSource, permissions: CodexPassthroughPermissions,
   context: CanonicalRequestPreparationContext): Promise<{ body: unknown; parsed: OcxParsedRequest; commitPreparedEffects(): void; release(): void }> {
   const copy = materializeCodexRequestSource(source, context.translatorBudget);
   try {
@@ -192,7 +193,7 @@ export async function prepareCanonicalCodexRequest(source: CodexRequestSource, p
   } catch (error) { copy.release(); throw error; }
 }
 
-export type CanonicalCodexTurnAttemptResult =
+type CanonicalCodexTurnAttemptResult =
   | { kind: "ready"; commitPreparedEffects(): void; hasUnexpandedPreviousResponse: boolean }
   | { kind: "cancelled" }
   | { kind: "source_unavailable" }
@@ -213,7 +214,7 @@ export function recordCodexContinuationRefusal(
   else markLocalRequestLogRefusal(logCtx, code);
 }
 
-export async function prepareCanonicalCodexTurnAttempt(
+async function prepareCanonicalCodexTurnAttempt(
   turn: CodexPassthroughTurn,
   permissions: CodexPassthroughPermissions | undefined,
   abortSignal: AbortSignal | undefined,
@@ -261,7 +262,7 @@ export function codexSourceDecodeOptions(
     : undefined;
 }
 
-export interface FinalizeCanonicalCodexTurnPreparationParams extends CanonicalRequestPreparationContext {
+interface FinalizeCanonicalCodexTurnPreparationParams extends CanonicalRequestPreparationContext {
   turn: CodexPassthroughTurn | undefined;
   inboundWire: InboundWire;
   abortSignal?: AbortSignal;
@@ -277,7 +278,7 @@ export interface FinalizeCanonicalCodexTurnPreparationParams extends CanonicalRe
   onRecoveredInputUnavailable(): Response;
 }
 
-export type FinalizeCanonicalCodexTurnPreparationResult =
+type FinalizeCanonicalCodexTurnPreparationResult =
   | {
     ok: true;
     codexPermissions: CodexPassthroughPermissions | undefined;

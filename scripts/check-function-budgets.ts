@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { parseSync, visitorKeys, type Comment, type Node } from "oxc-parser";
+import {
+  FORK_HOOK_DELTAS_REL,
+  applyForkFunctionBudgetDeltas,
+  checkForkHookDeltasHistory,
+} from "./fork-hook-deltas";
 import { ClassDepth } from "./lib/class-depth";
 import { git, sources } from "./lib/quality-sources";
 
@@ -151,8 +156,9 @@ export function renderBaseline(caps: Budgets): string {
 function checkHistory(root: string, caps: Budgets, base?: string): string[] {
   const revisions = git(root, "rev-list", "--parents", "-n", "1", "HEAD").trim().split(" ").slice(0, 2);
   if (base) revisions.push(git(root, "rev-parse", "--verify", "--end-of-options", base + "^{commit}").trim());
+  const uniqueRevisions = new Set(revisions);
   const errors: string[] = [];
-  for (const ref of new Set(revisions)) {
+  for (const ref of uniqueRevisions) {
     // The parent of the adoption commit has no fixture. Shallow checkouts can still verify working edits.
     if (!git(root, "ls-tree", "--name-only", ref, "--", BASELINE)) continue;
     const trusted = readBaseline(git(root, "show", ref + ":" + BASELINE));
@@ -163,6 +169,7 @@ function checkHistory(root: string, caps: Budgets, base?: string): string[] {
       }
     }
   }
+  errors.push(...checkForkHookDeltasHistory(root, uniqueRevisions));
   return errors;
 }
 
@@ -171,18 +178,23 @@ export function runBudgets(root: string, args: string[]): number {
   if (values.base === "") throw new Error("--base needs a git ref");
   const path = join(root, BASELINE);
   const caps = readBaseline(readFileSync(path, "utf8"));
+  const effectiveCaps = applyForkFunctionBudgetDeltas(caps, root);
   const raised = checkHistory(root, caps, values.base);
   if (raised.length) {
     console.error(raised.join("\n"));
     return 1;
   }
   const scan = scanRepo(root);
-  const { errors, next } = checkBudgets(scan, caps);
+  const { errors, next } = checkBudgets(scan, effectiveCaps);
   if (errors.length) {
     console.error(errors.join("\n"));
     return 1;
   }
   if (values.update) {
+    if (existsSync(join(root, FORK_HOOK_DELTAS_REL))) {
+      console.error(`Refusing to rewrite upstream ${BASELINE} while ${FORK_HOOK_DELTAS_REL} is active`);
+      return 1;
+    }
     const temp = path + "." + randomUUID() + ".tmp";
     try {
       writeFileSync(temp, renderBaseline(next), { flag: "wx" });
@@ -190,7 +202,7 @@ export function runBudgets(root: string, args: string[]): number {
     } finally {
       rmSync(temp, { force: true });
     }
-  } else if (renderBaseline(caps) !== renderBaseline(next)) {
+  } else if (renderBaseline(effectiveCaps) !== renderBaseline(next)) {
     console.error("Budgets shrank. Run bun run check:function-budgets --update");
     return 1;
   }

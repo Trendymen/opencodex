@@ -100,7 +100,7 @@ export function prepareLoopbackResponsesCompactRequest(
   };
 }
 
-export interface ResponsesHttpSidecarAdmission {
+interface ResponsesHttpSidecarAdmission {
   readonly inboundReq: Request;
   readonly forwardReq: Request;
   readonly ingress: string;

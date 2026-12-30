@@ -1,9 +1,9 @@
 import { isSafeResponseHeader, normalizeSafeResponseHeader, type ResponseMetadataContext } from "../server/safe-response-headers";
-import { CodexWsMetadata } from "../server/responses/codex-ws-metadata";
 import { ANTHROPIC_ERROR_CODES, ANTHROPIC_ERROR_TYPES, OPENAI_ERROR_CODES, OPENAI_ERROR_TYPES } from "../lib/client-error-body";
 import type { ConversionProtocol, ConversionTurn } from "./model-conversion-request";
+import { decimal, equalNumbers, jsonNumbers, rateLimitsFrame, rawNumber } from "./model-conversion-response-quota";
 
-export class ModelConversionResponseError extends Error {
+class ModelConversionResponseError extends Error {
   constructor() {
     super("Model response could not be restored safely");
     this.name = "ModelConversionResponseError";
@@ -57,55 +57,9 @@ const ENVELOPE_FIELDS = new Set([
 ]);
 const HEADER_VALUE = /^[\t\x20-\x7e]{0,8192}$/;
 const METADATA_NODE_LIMIT = 10_000;
-const jsonNumbers = JSON as typeof JSON & {
-  rawJSON?: (text: string) => unknown;
-  isRawJSON?: (value: unknown) => boolean;
-};
 
 function record(value: unknown): value is RecordValue {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function rawNumber(value: unknown): string | undefined {
-  if (!jsonNumbers.isRawJSON?.(value) || !record(value) || typeof value.rawJSON !== "string") return undefined;
-  return value.rawJSON;
-}
-
-type Decimal = { negative: boolean; digits: string; exponent: number };
-
-function decimal(source: string): Decimal | undefined {
-  if (source.length > 256) return undefined;
-  const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(source);
-  if (!match || (match[4]?.replace(/^[+-]/, "").length ?? 0) > 6) return undefined;
-  let digits = (match[2]! + (match[3] ?? "")).replace(/^0+/, "");
-  if (!digits) return { negative: false, digits: "0", exponent: 0 };
-  let exponent = Number(match[4] ?? "0") - (match[3]?.length ?? 0);
-  while (digits.endsWith("0")) { digits = digits.slice(0, -1); exponent++; }
-  return { negative: match[1] === "-", digits, exponent };
-}
-
-function equalNumbers(left: string, right: string): boolean {
-  const a = decimal(left), b = decimal(right);
-  return a !== undefined && b !== undefined && a.negative === b.negative
-    && a.digits === b.digits && a.exponent === b.exponent;
-}
-
-function validQuotaNumber(value: unknown, maximum: number, integer: boolean): boolean {
-  const raw = rawNumber(value);
-  const source = raw ?? (typeof value === "number" && Number.isFinite(value) ? JSON.stringify(value) : undefined);
-  const parsed = source === undefined ? undefined : decimal(source);
-  if (!parsed || parsed.negative || integer && parsed.exponent < 0) return false;
-  if (parsed.digits === "0") return true;
-  const limit = String(maximum);
-  const order = parsed.digits.length + parsed.exponent;
-  if (order !== limit.length) return order < limit.length;
-  const leading = parsed.digits.slice(0, limit.length).padEnd(limit.length, "0");
-  return leading < limit || leading === limit && !/[1-9]/.test(parsed.digits.slice(limit.length));
-}
-
-export function modelConversionTokenCount(value: unknown): number | undefined {
-  if (!validQuotaNumber(value, Number.MAX_SAFE_INTEGER, true)) return undefined;
-  return Number(rawNumber(value) ?? value);
 }
 
 function targetIdentifier(value: string, turn: ConversionTurn): boolean {
@@ -382,87 +336,75 @@ function nativeSteer(value: unknown, turn: ConversionTurn): RecordValue {
   return output;
 }
 
-function rateLimitsFrame(value: RecordValue): RecordValue {
-  let sourceLimits: RecordValue | undefined;
-  let event: RecordValue = value;
-  if (record(value.rate_limits)) {
-    sourceLimits = value.rate_limits;
-    const limits: RecordValue = { ...sourceLimits };
-    for (const name of ["primary", "secondary"]) {
-      const original = sourceLimits[name];
-      if (!record(original)) continue;
-      const window: RecordValue = { ...original };
-      for (const [field, maximum, integer] of [["used_percent", 100, false], ["window_minutes", 1e7, true], ["reset_at", 1e11, true]] as const) {
-        if (!Object.hasOwn(original, field)) continue;
-        const entry = original[field];
-        if (!validQuotaNumber(entry, maximum, integer)) throw new ModelConversionResponseError();
-        window[field] = Number(rawNumber(entry) ?? entry);
-      }
-      limits[name] = window;
-    }
-    event = { ...value, rate_limits: limits };
+function applyEnvelopeField(
+  output: RecordValue,
+  key: string,
+  entry: unknown,
+  value: RecordValue,
+  turn: ConversionTurn,
+  serviceMetadata: boolean,
+  context?: ModelConversionResponseContext,
+): void {
+  if (RETRY_FIELDS.has(key)) {
+    const safe = retryValue(key, entry);
+    if (safe !== undefined) output[key] = safe;
+    return;
   }
-  const safe = new CodexWsMetadata().consume(event, 0);
-  if (!safe) throw new ModelConversionResponseError();
-  const output = JSON.parse(safe) as RecordValue;
-  if (sourceLimits && record(output.rate_limits)) {
-    for (const name of ["primary", "secondary"]) {
-      const original = sourceLimits[name], projected = output.rate_limits[name];
-      if (!record(original) || !record(projected)) continue;
-      for (const field of ["used_percent", "window_minutes", "reset_at"]) {
-        if (Object.hasOwn(projected, field) && Object.hasOwn(original, field)) projected[field] = original[field];
-      }
-    }
+  if (MODEL_FIELDS.has(key)) {
+    if (typeof entry === "string") output[key] = turn.clientModel;
+    else if (entry === null) output[key] = null;
+    else throw new ModelConversionResponseError();
+    return;
   }
-  const balance = record(value.credits) && typeof value.credits.balance === "string"
-    ? normalizeSafeResponseHeader("x-codex-credits-balance", value.credits.balance) : undefined;
-  if (balance !== undefined && record(output.credits)) output.credits.balance = balance;
-  return output;
+  if (key === "system_fingerprint") return;
+  if (key === "metadata") { output[key] = serviceMetadata ? diagnostic(entry, turn, true) : userMetadata(entry, turn, context); return; }
+  if (DIAGNOSTIC_CONTAINERS.has(key)) { output[key] = diagnostic(entry, turn); return; }
+  if (key === "safety_buffering") { output[key] = typeof entry === "boolean" ? entry : diagnostic(entry, turn, true); return; }
+  if (key === "error" || key === "last_error") { output[key] = errorObject(entry, turn); return; }
+  if (key === "reasoning") { output[key] = reasoningObject(entry); return; }
+  if (key === "incomplete_details") { output[key] = incompleteDetails(entry, turn); return; }
+  if (key === "headers") { output[key] = metadataHeaders(entry, turn, context); return; }
+  applyEnvelopeTailField(output, key, entry, value, turn);
+}
+
+function applyEnvelopeTailField(
+  output: RecordValue,
+  key: string,
+  entry: unknown,
+  value: RecordValue,
+  turn: ConversionTurn,
+): void {
+  if (key === "steer") {
+    if (typeof value.type === "string" && value.type.startsWith("response.steer.")) output[key] = nativeSteer(entry, turn);
+  } else if (key === "required_input") {
+    if (value.type === "response.steer.pending") {
+      if (!Array.isArray(entry)) throw new ModelConversionResponseError();
+      for (const item of entry) assertItemIdentifiers(item, turn);
+      output[key] = entry;
+    }
+  } else if (key === "reason") {
+    if (value.type === "response.steer.pending" && typeof entry === "string") output[key] = replaceTarget(entry, turn);
+  } else if (OPAQUE_IDENTIFIERS.has(key) && typeof entry === "string" && targetIdentifier(entry, turn)) {
+    throw new ModelConversionResponseError();
+  } else if (key === "item") {
+    assertItemIdentifiers(entry, turn);
+    output[key] = entry;
+  } else if (key === "output" && Array.isArray(entry)) {
+    for (const item of entry) assertItemIdentifiers(item, turn);
+    output[key] = entry;
+  } else if ((key === "message" || key === "code" || key === "param") && typeof entry === "string" && typeof value.type === "string"
+    && (value.type === "error" || value.type.endsWith(".failed"))) {
+    output[key] = errorString(key, entry, turn);
+  } else {
+    output[key] = entry;
+  }
 }
 
 function envelope(value: RecordValue, turn: ConversionTurn, serviceMetadata: boolean, context?: ModelConversionResponseContext): RecordValue {
   const output: RecordValue = {};
   for (const [key, entry] of Object.entries(value)) {
     if (!ENVELOPE_FIELDS.has(key)) continue;
-    if (RETRY_FIELDS.has(key)) {
-      const safe = retryValue(key, entry);
-      if (safe !== undefined) output[key] = safe;
-    } else if (MODEL_FIELDS.has(key)) {
-      if (typeof entry === "string") output[key] = turn.clientModel;
-      else if (entry === null) output[key] = null;
-      else if (entry !== null) throw new ModelConversionResponseError();
-    } else if (key === "system_fingerprint") continue;
-    else if (key === "metadata") output[key] = serviceMetadata ? diagnostic(entry, turn, true) : userMetadata(entry, turn, context);
-    else if (DIAGNOSTIC_CONTAINERS.has(key)) output[key] = diagnostic(entry, turn);
-    else if (key === "safety_buffering") output[key] = typeof entry === "boolean" ? entry : diagnostic(entry, turn, true);
-    else if (key === "error" || key === "last_error") output[key] = errorObject(entry, turn);
-    else if (key === "reasoning") output[key] = reasoningObject(entry);
-    else if (key === "incomplete_details") output[key] = incompleteDetails(entry, turn);
-    else if (key === "headers") output[key] = metadataHeaders(entry, turn, context);
-    else if (key === "steer") {
-      if (typeof value.type === "string" && value.type.startsWith("response.steer.")) output[key] = nativeSteer(entry, turn);
-    }
-    else if (key === "required_input") {
-      if (value.type === "response.steer.pending") {
-        if (!Array.isArray(entry)) throw new ModelConversionResponseError();
-        for (const item of entry) assertItemIdentifiers(item, turn);
-        output[key] = entry;
-      }
-    }
-    else if (key === "reason") {
-      if (value.type === "response.steer.pending" && typeof entry === "string") output[key] = replaceTarget(entry, turn);
-    }
-    else if (OPAQUE_IDENTIFIERS.has(key) && typeof entry === "string" && targetIdentifier(entry, turn)) {
-      throw new ModelConversionResponseError();
-    }
-    else if (key === "item") { assertItemIdentifiers(entry, turn); output[key] = entry; }
-    else if (key === "output" && Array.isArray(entry)) {
-      for (const item of entry) assertItemIdentifiers(item, turn);
-      output[key] = entry;
-    }
-    else if ((key === "message" || key === "code" || key === "param") && typeof entry === "string" && typeof value.type === "string"
-      && (value.type === "error" || value.type.endsWith(".failed"))) output[key] = errorString(key, entry, turn);
-    else output[key] = entry;
+    applyEnvelopeField(output, key, entry, value, turn, serviceMetadata, context);
   }
   return output;
 }

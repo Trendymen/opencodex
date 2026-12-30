@@ -5,7 +5,7 @@ import { REDACTED_SECRET } from "../lib/redact";
 import type { InboundWire } from "../providers/registry/types";
 import type { CodexPassthroughPermissions } from "./codex-passthrough-contract";
 
-export type CodexOverloadSafety = { unsafe: boolean };
+type CodexOverloadSafety = { unsafe: boolean };
 export type CodexOverloadSource = {
   safety?: CodexOverloadSafety;
   retryAfter: string | null;
@@ -91,7 +91,7 @@ export function markCodexWebsocketSafety(response: Response, safety: CodexOverlo
   websocketSafety.set(response, safety);
 }
 
-export function codexWebsocketSafety(response: Response): CodexOverloadSafety | undefined {
+function codexWebsocketSafety(response: Response): CodexOverloadSafety | undefined {
   return websocketSafety.get(response);
 }
 
@@ -111,7 +111,7 @@ export function carryCodexOverloadSource(source: Response, target: Response): vo
 }
 
 // 构造流式直通响应的 Codex 过载重试来源信息。
-export function resolveCodexOverloadSource(input: {
+function resolveCodexOverloadSource(input: {
   enabled: boolean;
   isWebsocketUpstream: boolean;
   upstreamResponse: Response;
