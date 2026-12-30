@@ -1,6 +1,6 @@
 /** Ark quota presentation compatibility for the relay fork. */
 
-export type ArkQuotaClientError = Readonly<{
+type ArkQuotaClientError = Readonly<{
   body: string;
   status: 400;
 }>;

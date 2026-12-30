@@ -61,14 +61,11 @@ function credentials(entry: unknown, now: number, nextExpiry: { value: number })
   return result;
 }
 
-function compileFileSnapshot(
-  rows: readonly unknown[],
+function indexRuntimeCredentials(
   runtimeEntries: readonly unknown[],
-  previous: ReadonlyMap<string, readonly ModelConversionRule[]>,
   now: number,
   nextExpiry: { value: number },
-  sources: Map<string, "generated" | "explicit">,
-): ReadonlyMap<string, readonly ModelConversionRule[]> {
+): { owners: Map<string, Set<string>>; runtimeIds: Set<string> } {
   const runtimeCounts = new Map<string, number>();
   for (const entry of runtimeEntries) {
     if (record(entry) && typeof entry.id === "string" && entry.id) {
@@ -88,23 +85,63 @@ function compileFileSnapshot(
       owners.set(secret, ids);
     }
   }
+  return { owners, runtimeIds };
+}
 
+type FileConversionEntry = {
+  id: string | undefined;
+  namedOwner: string | undefined;
+  candidates: Set<string>;
+  owner: string | undefined;
+  parsed: OcxApiKeyEntry | undefined;
+};
+
+function matchFileEntriesToOwners(
+  fileEntries: readonly FileConversionEntry[],
+  fileIdCounts: ReadonlyMap<string, number>,
+  nextSources: ReadonlyMap<string, "generated" | "explicit">,
+): { matched: Map<string, Record<string, unknown>>; invalidIds: Set<string> } {
+  const invalidIds = new Set<string>();
+  const matched = new Map<string, Record<string, unknown>>();
+  for (const { id, namedOwner, candidates, owner, parsed } of fileEntries) {
+    const generatedId = owner && namedOwner && nextSources.get(owner) === "generated"
+      && nextSources.get(namedOwner) === "generated";
+    if ((id && fileIdCounts.get(id) !== 1) || candidates.size > 1
+      || (namedOwner && candidates.size > 0 && !candidates.has(namedOwner) && !generatedId)) {
+      for (const candidate of candidates) invalidIds.add(candidate);
+      if (namedOwner) invalidIds.add(namedOwner);
+      continue;
+    }
+    if (!owner) {
+      if (namedOwner) invalidIds.add(namedOwner);
+      continue;
+    }
+    if (!parsed || matched.has(owner)) {
+      invalidIds.add(owner);
+      continue;
+    }
+    matched.set(owner, { ...parsed, id: owner });
+  }
+  return { matched, invalidIds };
+}
+
+function compileFileSnapshot(
+  rows: readonly unknown[],
+  runtimeEntries: readonly unknown[],
+  previous: ReadonlyMap<string, readonly ModelConversionRule[]>,
+  now: number,
+  nextExpiry: { value: number },
+  sources: Map<string, "generated" | "explicit">,
+): ReadonlyMap<string, readonly ModelConversionRule[]> {
+  const { owners, runtimeIds } = indexRuntimeCredentials(runtimeEntries, now, nextExpiry);
   const fileIdCounts = new Map<string, number>();
   for (const row of rows) {
     if (record(row) && typeof row.id === "string" && row.id) {
       fileIdCounts.set(row.id, (fileIdCounts.get(row.id) ?? 0) + 1);
     }
   }
-  const invalidIds = new Set<string>();
-  const matched = new Map<string, Record<string, unknown>>();
   const ownerCounts = new Map<string, number>();
-  const fileEntries: Array<{
-    id: string | undefined;
-    namedOwner: string | undefined;
-    candidates: Set<string>;
-    owner: string | undefined;
-    parsed: OcxApiKeyEntry | undefined;
-  }> = [];
+  const fileEntries: FileConversionEntry[] = [];
   for (const row of rows) {
     if (!record(row)) continue;
     const id = typeof row.id === "string" && row.id ? row.id : undefined;
@@ -127,25 +164,7 @@ function compileFileSnapshot(
     else if (entry.id === entry.owner) nextSources.set(entry.owner, "explicit");
   });
 
-  for (const { id, namedOwner, candidates, owner, parsed } of fileEntries) {
-    const generatedId = owner && namedOwner && nextSources.get(owner) === "generated"
-      && nextSources.get(namedOwner) === "generated";
-    if ((id && fileIdCounts.get(id) !== 1) || candidates.size > 1
-      || (namedOwner && candidates.size > 0 && !candidates.has(namedOwner) && !generatedId)) {
-      for (const candidate of candidates) invalidIds.add(candidate);
-      if (namedOwner) invalidIds.add(namedOwner);
-      continue;
-    }
-    if (!owner) {
-      if (namedOwner) invalidIds.add(namedOwner);
-      continue;
-    }
-    if (!parsed || matched.has(owner)) {
-      invalidIds.add(owner);
-      continue;
-    }
-    matched.set(owner, { ...parsed, id: owner });
-  }
+  const { matched, invalidIds } = matchFileEntriesToOwners(fileEntries, fileIdCounts, nextSources);
   const entries = [...matched].filter(([id]) => !invalidIds.has(id)).map(([, entry]) => entry);
   const snapshot = compileSnapshot(entries, previous, invalidIds);
   sources.clear();

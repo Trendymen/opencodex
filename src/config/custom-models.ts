@@ -6,7 +6,7 @@ import type { OcxCustomModel } from "../types";
 const INPUT_MODALITIES = new Set(["text", "image", "audio"]);
 const TOOL_MODES = new Set(["code_mode_only", "shell"]);
 
-export type CustomModelSalvageResult = Readonly<{
+type CustomModelSalvageResult = Readonly<{
   value: OcxCustomModel[] | undefined;
   changed: boolean;
   droppedRows: number;
@@ -162,73 +162,69 @@ function invalid(field: string, detail: string): string {
   return `customModels.${field}: ${detail}`;
 }
 
+function isNonEmptyTrimmedString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value === value.trim();
+}
+
+function validateCustomModelEntry(
+  entry: unknown,
+  index: number,
+  ids: Set<string>,
+  slugs: Set<string>,
+): string | null {
+  if (!isPlainRecord(entry)) return invalid(String(index), "must be an object");
+  for (const field of ["id", "provider", "modelId"] as const) {
+    if (field === "id" && entry.id === undefined) continue;
+    if (!isNonEmptyTrimmedString(entry[field])) return invalid(`${index}.${field}`, "must be a non-empty trimmed string");
+  }
+  if (entry.displayName !== undefined && (!isNonEmptyTrimmedString(entry.displayName) || entry.displayName.includes("/"))) {
+    return invalid(`${index}.displayName`, "must be a non-empty trimmed string without /");
+  }
+  if (entry.contextWindow !== undefined
+    && (typeof entry.contextWindow !== "number" || !Number.isSafeInteger(entry.contextWindow) || entry.contextWindow <= 0)) {
+    return invalid(`${index}.contextWindow`, "must be a positive integer");
+  }
+  if (entry.inputModalities !== undefined) {
+    if (!Array.isArray(entry.inputModalities)) return invalid(`${index}.inputModalities`, "must be an array");
+    if (entry.inputModalities.some(m => typeof m !== "string" || !INPUT_MODALITIES.has(m))) {
+      return invalid(`${index}.inputModalities`, "contains an unsupported modality");
+    }
+  }
+  let ladder: string[] | undefined;
+  if (entry.reasoningEfforts !== undefined) {
+    if (!Array.isArray(entry.reasoningEfforts)) return invalid(`${index}.reasoningEfforts`, "must be an array");
+    if (entry.reasoningEfforts.some(e => typeof e !== "string" || !isListableReasoningLevel(e))) {
+      return invalid(`${index}.reasoningEfforts`, "contains an unsupported effort");
+    }
+    ladder = canonicalizeListedReasoningLevels(entry.reasoningEfforts as string[]);
+  }
+  if (entry.defaultReasoningEffort !== undefined
+    && (typeof entry.defaultReasoningEffort !== "string" || !ladder?.length || !ladder.includes(entry.defaultReasoningEffort))) {
+    return invalid(`${index}.defaultReasoningEffort`, "must belong to a non-empty reasoningEfforts ladder");
+  }
+  if (entry.codexToolMode !== undefined && (typeof entry.codexToolMode !== "string" || !TOOL_MODES.has(entry.codexToolMode))) {
+    return invalid(`${index}.codexToolMode`, "must be code_mode_only or shell");
+  }
+  if (entry.addedAt !== undefined && !isNonEmptyTrimmedString(entry.addedAt)) {
+    return invalid(`${index}.addedAt`, "must be a non-empty trimmed string");
+  }
+  const id = entry.id as string | undefined;
+  const slug = routedSlug(entry.provider as string, entry.modelId as string);
+  if (id !== undefined && ids.has(id)) return invalid(`${index}.id`, "duplicate id");
+  if (slugs.has(slug)) return invalid(`${index}.modelId`, "duplicate routed identity");
+  if (id !== undefined) ids.add(id);
+  slugs.add(slug);
+  return null;
+}
+
 export function customModelsCandidateError(value: unknown): string | null {
   if (value === undefined) return null;
   if (!Array.isArray(value)) return "customModels must be an array";
   const ids = new Set<string>();
   const slugs = new Set<string>();
   for (let index = 0; index < value.length; index += 1) {
-    const entry = value[index];
-    if (!isPlainRecord(entry)) return invalid(String(index), "must be an object");
-    for (const field of ["id", "provider", "modelId"] as const) {
-      if (field === "id" && entry.id === undefined) continue;
-      if (typeof entry[field] !== "string" || entry[field].length === 0 || entry[field] !== entry[field].trim()) {
-        return invalid(`${index}.${field}`, "must be a non-empty trimmed string");
-      }
-    }
-    if (entry.displayName !== undefined
-      && (typeof entry.displayName !== "string"
-        || entry.displayName.length === 0
-        || entry.displayName !== entry.displayName.trim()
-        || entry.displayName.includes("/"))) {
-      return invalid(`${index}.displayName`, "must be a non-empty trimmed string without /");
-    }
-    if (entry.contextWindow !== undefined
-      && (typeof entry.contextWindow !== "number"
-        || !Number.isFinite(entry.contextWindow)
-        || !Number.isInteger(entry.contextWindow)
-        || entry.contextWindow <= 0)) {
-      return invalid(`${index}.contextWindow`, "must be a positive integer");
-    }
-    if (entry.inputModalities !== undefined) {
-      if (!Array.isArray(entry.inputModalities)) return invalid(`${index}.inputModalities`, "must be an array");
-      for (const modality of entry.inputModalities) {
-        if (typeof modality !== "string" || !INPUT_MODALITIES.has(modality)) {
-          return invalid(`${index}.inputModalities`, "contains an unsupported modality");
-        }
-      }
-    }
-    let ladder: string[] | undefined;
-    if (entry.reasoningEfforts !== undefined) {
-      if (!Array.isArray(entry.reasoningEfforts)) return invalid(`${index}.reasoningEfforts`, "must be an array");
-      for (const effort of entry.reasoningEfforts) {
-        if (typeof effort !== "string" || !isListableReasoningLevel(effort)) {
-          return invalid(`${index}.reasoningEfforts`, "contains an unsupported effort");
-        }
-      }
-      ladder = canonicalizeListedReasoningLevels(entry.reasoningEfforts as string[]);
-    }
-    if (entry.defaultReasoningEffort !== undefined
-      && (typeof entry.defaultReasoningEffort !== "string"
-        || !ladder
-        || ladder.length === 0
-        || !ladder.includes(entry.defaultReasoningEffort))) {
-      return invalid(`${index}.defaultReasoningEffort`, "must belong to a non-empty reasoningEfforts ladder");
-    }
-    if (entry.codexToolMode !== undefined
-      && (typeof entry.codexToolMode !== "string" || !TOOL_MODES.has(entry.codexToolMode))) {
-      return invalid(`${index}.codexToolMode`, "must be code_mode_only or shell");
-    }
-    if (entry.addedAt !== undefined
-      && (typeof entry.addedAt !== "string" || entry.addedAt.length === 0 || entry.addedAt !== entry.addedAt.trim())) {
-      return invalid(`${index}.addedAt`, "must be a non-empty trimmed string");
-    }
-    const id = entry.id as string | undefined;
-    const slug = routedSlug(entry.provider as string, entry.modelId as string);
-    if (id !== undefined && ids.has(id)) return invalid(`${index}.id`, "duplicate id");
-    if (slugs.has(slug)) return invalid(`${index}.modelId`, "duplicate routed identity");
-    if (id !== undefined) ids.add(id);
-    slugs.add(slug);
+    const error = validateCustomModelEntry(value[index], index, ids, slugs);
+    if (error) return error;
   }
   return null;
 }

@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { readVersionSources } from "../../scripts/release-version-sources";
 import { compareVersions, devReleaseVersion } from "../../scripts/version-line";
-import { forkBaseVersion, forkVersionTagError } from "../../src/fork/version-policy.mjs";
+import { forkVersionTagError } from "../../scripts/fork-version-policy";
+import { forkBaseVersion } from "../../src/fork/version-policy.mjs";
 import { repoRoot } from "../helpers/repo-root";
 
 function git(...args: string[]): string {

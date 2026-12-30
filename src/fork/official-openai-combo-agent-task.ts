@@ -9,7 +9,7 @@ import { routeConcreteModel, type RouteResult } from "../router";
 import { resolveWireProtocolOverride } from "../server/adapter-resolve";
 import { parseSyntheticRowId } from "../server/fast-row";
 import { agentTaskRecoveryConfig } from "../server/responses/agent-task-recovery";
-import { hasStrictBackendEncryptedAgentTask } from "../server/responses/encrypted-payload";
+import { hasStrictBackendEncryptedAgentTask } from "./encrypted-agent-task";
 import type { OcxComboStrategy, OcxConfig } from "../types";
 
 export function isOfficialOpenAiComboAgentTaskRoute(route: RouteResult, inboundWire: InboundWire): boolean {
@@ -23,7 +23,7 @@ export function isOfficialOpenAiComboAgentTaskRoute(route: RouteResult, inboundW
   return isOfficialOpenAiKeyResponsesDestination(provider);
 }
 
-export function officialOpenAiComboAgentTaskFallbackTargets(
+function officialOpenAiComboAgentTaskFallbackTargets(
   config: OcxConfig,
   targets: readonly NormalizedComboTarget[],
   inboundWire: InboundWire,
@@ -51,7 +51,7 @@ export function officialOpenAiComboAgentTaskFallbackTargets(
   return fallbackTargets;
 }
 
-export interface OfficialApiComboFallbackPolicyParams {
+interface OfficialApiComboFallbackPolicyParams {
   config: OcxConfig;
   liveConfig: OcxConfig;
   comboId: string;
@@ -62,16 +62,14 @@ export interface OfficialApiComboFallbackPolicyParams {
   unreadableTask: boolean;
 }
 
-export interface OfficialApiComboFallbackPolicy {
-  readonly strictFallbackDecryptNeeded: boolean;
-  canFallbackDecrypt(target: NormalizedComboTarget, route: RouteResult): boolean;
-  officialApiAgentTaskFallbackIsCurrent(target: NormalizedComboTarget): (() => boolean) | undefined;
-}
-
 /** 构造官方 OpenAI 密钥的加密任务后备策略。 */
 export function createOfficialApiComboFallbackPolicy(
   params: OfficialApiComboFallbackPolicyParams,
-): OfficialApiComboFallbackPolicy {
+): {
+  readonly strictFallbackDecryptNeeded: boolean;
+  canFallbackDecrypt(target: NormalizedComboTarget, route: RouteResult): boolean;
+  officialApiAgentTaskFallbackIsCurrent(target: NormalizedComboTarget): (() => boolean) | undefined;
+} {
   const { config, liveConfig, comboId, inboundWire } = params;
   const requestComboDefinition = config.combos?.[comboId];
   const liveComboDefinition = liveConfig.combos?.[comboId];

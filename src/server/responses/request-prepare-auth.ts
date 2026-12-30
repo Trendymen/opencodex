@@ -35,7 +35,7 @@ import { admittedRouteSelectionConfig, comboExpectedBindingRemoval } from "./com
 import { comboStillHasTarget, comboToolLoopLane, pinnedRouteStillResolves } from "./combo-tool-loop-pin";
 import { withClaudeNativeSession } from "./core-auth";
 import { codexLogAccountId } from "./core-codex-account";
-import { clientCancelledResponse, comboMeteredConsentRefused, ComboToolTargetUnavailableError } from "./core-errors";
+import { clientCancelledResponse, comboMeteredConsentRefused, ComboToolTargetUnavailableError, unreadableEncryptedAgentTaskResponse } from "./core-errors";
 import { applyFinalRouteRequestNormalization } from "./core-normalize";
 import type { HandleResponsesOptions, ResponsesAdmissionState, ResponsesRequestContext } from "./core-options";
 import { preparedInputRefusal } from "./input-admission-response";
@@ -48,8 +48,13 @@ import { requireSendAdmission } from "./send-admission";
 import type { responseTurnMembership } from "./turn-membership";
 import type { CodexPassthroughPermissions } from "../../fork/codex-passthrough-contract";
 import { routedCodexPassthroughPermissions } from "../../fork/codex-passthrough-routing";
+import { finalizeCanonicalCodexTurnPreparation } from "../../fork/codex-passthrough-request";
+import { enforcePostRecoveryContinuationGuards } from "./request-prepare-subagent";
+import { commandCodeDecisionRouteRefusal } from "./command-code-decision-refusal";
+import { disabledRouteResponse } from "./vibe-acp-preflight";
+import type { PersistedUsageAttempt } from "../../usage/log";
 
-export async function applyPreparedRouteNormalization(args: {
+async function applyPreparedRouteNormalization(args: {
   parsed: OcxParsedRequest;
   route: RouteResult;
   config: OcxConfig;
@@ -80,7 +85,7 @@ export async function applyPreparedRouteNormalization(args: {
   return { deferredGuidanceReasoning };
 }
 
-export function validatePreparedRoutePostCanonical(args: {
+function validatePreparedRoutePostCanonical(args: {
   parsed: OcxParsedRequest;
   route: RouteResult;
   config: OcxConfig;
@@ -144,6 +149,83 @@ export function validatePreparedRoutePostCanonical(args: {
   const aliasLimit = inputRefusal();
   if (aliasLimit) return aliasLimit;
   return { scopedDestination, inputRefusal };
+}
+
+export function initialRouteRefusal(
+  route: RouteResult,
+  options: ResponsesRequestContext["options"],
+  logCtx: RequestLogContext,
+): Response | null {
+  const switchedOff = disabledRouteResponse(route, logCtx);
+  if (switchedOff) return switchedOff;
+  if (options.abortSignal?.aborted) return null;
+  return commandCodeDecisionRouteRefusal(route.provider, route.modelId, logCtx) ?? null;
+}
+
+export async function normalizeAndFinalizePreparedRoute(args: {
+  getParsed: () => OcxParsedRequest;
+  adoptParsedRequest: (next: OcxParsedRequest) => void;
+  route: RouteResult;
+  config: OcxConfig;
+  req: Request;
+  logCtx: RequestLogContext;
+  options: ResponsesRequestContext["options"];
+  admissionState: ResponsesAdmissionState;
+  inboundWire: NonNullable<HandleResponsesOptions["inboundWire"]>;
+  inboundSelector: ClientFacingModelLabel;
+  policyScope: PolicyRequestScope;
+  admissionScope: AdmissionModelScope | undefined;
+  clientRequestedStream: boolean;
+  replayThreadId: string | undefined;
+  replayOwnerKey: string | null | undefined;
+  skillsSnapshotScopeKey: string | null;
+  deferredReplayFailure: Parameters<typeof finalizeCanonicalCodexTurnPreparation>[0]["deferredReplayFailure"];
+  strictReplay: Parameters<typeof finalizeCanonicalCodexTurnPreparation>[0]["strictReplay"];
+  recoveryAttempts: PersistedUsageAttempt[] | undefined;
+  linkExpansionBody: unknown;
+  hasUnexpandedPreviousResponse: boolean;
+}) {
+  const {
+    getParsed, adoptParsedRequest, route, config, req, logCtx, options, admissionState,
+    inboundWire, inboundSelector, policyScope, admissionScope, clientRequestedStream,
+  } = args;
+  const initialParsed = getParsed();
+  const normalized = await applyPreparedRouteNormalization({
+    parsed: initialParsed, route, config, req, logCtx, options, inboundWire, policyScope,
+  });
+  if (normalized instanceof Response) return normalized;
+  const canonicalPrep = await finalizeCanonicalCodexTurnPreparation({
+    turn: options.codexPassthroughTurn, req, config, route, logCtx, inboundWire, translatorBudget: options.translatorBudget,
+    replayThreadId: args.replayThreadId, replayOwnerKey: args.replayOwnerKey,
+    skillsScopeKey: args.skillsSnapshotScopeKey ?? undefined,
+    previousParsed: initialParsed, modelOverride: initialParsed._wireModelOverride ?? route.modelId,
+    deferredGuidanceReasoning: normalized.deferredGuidanceReasoning, abortSignal: options.abortSignal,
+    deferredReplayFailure: args.deferredReplayFailure, strictReplay: args.strictReplay,
+    recoveryAttempts: args.recoveryAttempts, linkTurn: options.linkTurn, linkExpansionBody: args.linkExpansionBody,
+    hasComboReplaySnapshot: options.comboReplaySnapshot !== undefined,
+    hasUnexpandedPreviousResponse: args.hasUnexpandedPreviousResponse,
+    onPermissions: permissions => { admissionState.codexPassthroughPermissions = permissions; },
+    onCancelled: clientCancelledResponse,
+    onRecoveredInputUnavailable: () => unreadableEncryptedAgentTaskResponse("input_changed"),
+    adoptParsedRequest,
+  });
+  if (!canonicalPrep.ok) return canonicalPrep.response;
+  const parsed = getParsed();
+  const continuationRefusal = enforcePostRecoveryContinuationGuards({
+    parsed, route, inboundWire, logCtx, recoveryAttempts: args.recoveryAttempts,
+    hasUnexpandedPreviousResponse: canonicalPrep.hasUnexpandedPreviousResponse,
+  });
+  if (continuationRefusal) return continuationRefusal;
+  const validated = validatePreparedRoutePostCanonical({
+    parsed, route, config, req, logCtx, options, inboundWire, inboundSelector,
+    policyScope, admissionScope, clientRequestedStream, translatorBudget: options.translatorBudget,
+  });
+  if (validated instanceof Response) return validated;
+  return {
+    ...validated,
+    codexPermissions: canonicalPrep.codexPermissions,
+    commitCanonicalEffects: canonicalPrep.commitCanonicalEffects,
+  };
 }
 
 interface PreparedAuthCommon {

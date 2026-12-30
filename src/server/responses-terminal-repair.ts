@@ -10,7 +10,7 @@ export interface ResponsesTerminalRepairScheduler {
 }
 
 /** Observe original upstream bytes before terminal repair adds any synthetic event. */
-export interface ResponsesTerminalRepairRawTap {
+interface ResponsesTerminalRepairRawTap {
   onChunk?(chunk: Uint8Array): void;
   onFinish?(): void;
   onDispose?(): void;

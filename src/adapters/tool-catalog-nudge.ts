@@ -26,7 +26,7 @@ export function isBareShellBridgeTool(tool: Pick<OcxTool, "namespace" | "name">)
   return !tool.namespace && (CODEX_SHELL_BRIDGE_TOOL_NAMES as readonly string[]).includes(tool.name);
 }
 
-export function isCodexApplyPatchTool(tool: Pick<OcxTool, "namespace" | "name">): boolean {
+function isCodexApplyPatchTool(tool: Pick<OcxTool, "namespace" | "name">): boolean {
   return !tool.namespace && tool.name === CODEX_APPLY_PATCH_TOOL_NAME;
 }
 

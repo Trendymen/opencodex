@@ -4,7 +4,7 @@ import { isOpenAiGptFamilyModel } from "./openai-model-identity";
 
 export { CODEX_FORWARD_BASE_URL, isCanonicalOpenAiForwardProvider } from "./openai-forward-destination";
 
-export interface OpenAiDestinationShape {
+interface OpenAiDestinationShape {
   readonly adapter?: string;
   readonly authMode?: string;
   readonly baseUrl?: string;
@@ -56,7 +56,7 @@ export function isOfficialOpenAiKeyResponsesDestination(provider: OpenAiDestinat
     && isOfficialOpenAiResponsesUrl(resolvedResponsesEndpoint(provider));
 }
 
-export function isOfficialOpenAiApiBaseUrl(baseUrl: string | undefined): boolean {
+function isOfficialOpenAiApiBaseUrl(baseUrl: string | undefined): boolean {
   return normalizedOpenAiBaseUrl(baseUrl) === OPENAI_API_BASE_URL;
 }
 

@@ -16,7 +16,7 @@ type Rec = Record<string, unknown>;
 type MessagePhase = "commentary" | "final_answer";
 type PhaseSource = "upstream" | "inferred_work";
 
-export interface ResponsesMessagePhaseInferenceProvider {
+interface ResponsesMessagePhaseInferenceProvider {
   adapter?: OcxProviderConfig["adapter"];
   authMode?: OcxProviderConfig["authMode"];
   baseUrl?: string;
@@ -173,7 +173,7 @@ function rewriteCompletedResponseDocument(response: Rec): Rec {
   return changed ? { ...response, output } : response;
 }
 
-export function rewriteResponsesMessagePhasesInJson(value: unknown): unknown {
+function rewriteResponsesMessagePhasesInJson(value: unknown): unknown {
   if (!isRec(value)) return value;
   if (value.type === "response.completed" && isRec(value.response)) {
     const response = rewriteCompletedResponseDocument(value.response);

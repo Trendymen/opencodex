@@ -4,12 +4,12 @@ export type NestedExecRepairPlan = Readonly<{
   repairWebRun: boolean;
 }>;
 
-export type NestedExecRepairResult = Readonly<{
+type NestedExecRepairResult = Readonly<{
   value: unknown;
   outcome: "unchanged" | "repaired" | "rejected";
 }>;
 
-export type NestedExecCallRepairResult = Readonly<{
+type NestedExecCallRepairResult = Readonly<{
   name: string;
   arguments: string;
   outcome: "unchanged" | "repaired" | "rejected";
@@ -72,10 +72,6 @@ export function findUniqueCurrentTurnExecDeclaration(body: unknown): CurrentTurn
   const declarations = execDeclarations(responseToolSpecs(body));
   if (declarations.length !== 1 || !declarations[0]!.isCodeModeExec) return undefined;
   return { kind: declarations[0]!.kind };
-}
-
-export function hasCurrentTurnNestedExecSurface(body: unknown): boolean {
-  return findUniqueCurrentTurnExecDeclaration(body) !== undefined;
 }
 
 export function buildNestedExecRepairPlan(args: {

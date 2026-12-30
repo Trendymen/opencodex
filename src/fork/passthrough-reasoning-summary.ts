@@ -3,10 +3,8 @@
 import type { TranslatorBudget } from "../lib/translator-budget";
 import { isThirdPartyNonGptResponsesRoute } from "../providers/openai-tiers-destination";
 import type { InboundWire } from "../providers/registry/types";
-import {
-  createReasoningSummaryChannelBlockRewrite,
-  rewriteReasoningSummaryInJson,
-} from "../server/responses-reasoning-summary-rewrite";
+import { createReasoningSummaryChannelBlockRewrite } from "./reasoning-summary-stream-rewrite";
+import { rewriteReasoningSummaryInJson } from "../server/responses-reasoning-summary-rewrite";
 import type { SseBlockRewrite } from "../server/sse-payload-rewrite";
 import type { OcxProviderConfig } from "../types";
 
@@ -15,7 +13,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /** Check whether a third-party non-GPT Responses route opts into summary projection. */
-export function shouldProjectPassthroughReasoningSummary(
+function shouldProjectPassthroughReasoningSummary(
   rawBody: unknown,
   provider: OcxProviderConfig,
   modelId: string,
@@ -30,18 +28,6 @@ export function shouldProjectPassthroughReasoningSummary(
   return true;
 }
 
-/** Build the SSE block rewrite when a third-party non-GPT passthrough route opts in. */
-export function createPassthroughReasoningSummaryBlockRewrite(
-  rawBody: unknown,
-  provider: OcxProviderConfig,
-  modelId: string,
-  inboundWire: InboundWire,
-  translatorBudget?: TranslatorBudget,
-): SseBlockRewrite | undefined {
-  if (!shouldProjectPassthroughReasoningSummary(rawBody, provider, modelId, inboundWire)) return undefined;
-  return createReasoningSummaryChannelBlockRewrite({ translatorBudget });
-}
-
 function rewriteReasoningSummaryJsonText(json: string): string {
   let parsed: unknown;
   try {
@@ -51,18 +37,6 @@ function rewriteReasoningSummaryJsonText(json: string): string {
   }
   const rewritten = rewriteReasoningSummaryInJson(parsed);
   return rewritten !== parsed ? JSON.stringify(rewritten) : json;
-}
-
-/** Project non-streaming JSON reasoning items when a third-party non-GPT passthrough route opts in. */
-export function rewritePassthroughReasoningSummaryJsonString(
-  json: string,
-  rawBody: unknown,
-  provider: OcxProviderConfig,
-  modelId: string,
-  inboundWire: InboundWire,
-): string {
-  if (!shouldProjectPassthroughReasoningSummary(rawBody, provider, modelId, inboundWire)) return json;
-  return rewriteReasoningSummaryJsonText(json);
 }
 
 /** Build paired SSE and JSON summary projection handlers for a passthrough turn. */

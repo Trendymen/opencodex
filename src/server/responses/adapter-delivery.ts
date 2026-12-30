@@ -17,8 +17,8 @@ import { trackStreamLifetime } from "../lifecycle";
 import { relaySseWithBlockRewrite } from "../sse-payload-rewrite";
 import { awaitThoughtSignatureDurability } from "../../responses/thought-signature-replay";
 import { adapterResponseReachedServingTerminal } from "./core-replay";
+import { createReasoningSummaryChannelBlockRewrite } from "../../fork/reasoning-summary-stream-rewrite";
 import {
-  createReasoningSummaryChannelBlockRewrite,
   rewriteReasoningSummaryInJson,
   shouldProjectContentChannelReasoning,
 } from "../responses-reasoning-summary-rewrite";

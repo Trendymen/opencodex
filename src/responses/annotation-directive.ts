@@ -1,24 +1,6 @@
 /**
- * Codex annotation directives that arrive wrapped in a code span.
- *
- * The desktop client renders `:codex-annotation{index="N"}` as an annotation chip, but its
- * Markdown pass only offers directives outside `code` / `codespan` nodes: one inside a code span
- * is skipped by the chip builder and stays literal inline code. The client injects its annotation
- * instructions as a user message that shows the directive in backticks, so models reproduce that
- * shape and the chip never renders.
- *
- * OpenCodex is the last stop before that client, and the shape worth correcting is narrow: one
- * code span, on one line, whose entire content is a single directive the client accepts.
- * Everything else passes through byte-identical — a span holding anything besides the directive
- * (including the double-backtick form a model uses to exhibit the syntax), a fenced block, an
- * indented code block, an index the client would reject, and text outside a code span.
- *
- * Boundaries worth naming: backticks are paired within a line, so a run on an earlier line that the
- * client would pair with one here is not seen; and fence detection covers the containers models
- * actually write (top level, block quotes, list items) rather than every CommonMark nesting.
- *
- * Scope: the routed adapter path, which builds Responses SSE in bridge.ts. The native passthrough
- * forwards upstream Responses verbatim and does not run through this filter.
+ * Unwrap `:codex-annotation{index="N"}` directives trapped in single-line code spans on the routed
+ * adapter path, while leaving fenced/indented code, multi-item spans, and native passthrough intact.
  */
 
 /** The one directive the client both injects in its instructions and renders as a chip. */
@@ -30,13 +12,7 @@ const COMPLETE_DIRECTIVE = /^:codex-annotation\{index="([1-9][0-9]*)"\}$/;
 /** The character that opens and closes a code span. */
 const BACKTICK = "`";
 
-/**
- * An opening fence: three or more of one fence character, indented at most three spaces.
- *
- * A backtick fence's info string may not contain another backtick, which is what keeps a line
- * like ```js `x` from opening a block that would swallow every later line. The tail captured here
- * starts after the run, so the check in createLineProcessor reads the info string, not the fence.
- */
+/** Opening fence (3+ fence chars, <=3 spaces indent); tail after run checks backtick info strings. */
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})([^\n]*)/;
 
 /** An opening fence behind a list marker, which is how a fence inside a bullet or step opens. */
@@ -45,16 +21,7 @@ const FENCE_OPEN_AFTER_MARKER = /^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+(`{3,}|~{3,})
 /** A line of fence characters only, which is how a fence of that character closes. */
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*\r?\n?$/;
 
-/**
- * Longest span either reader will consider, and the longest tail the streaming filter keeps for a
- * backtick run it cannot resolve yet.
- *
- * A directive is under 40 characters, so a run whose closer sits further away than this cannot be
- * part of one; the rest of the line is text. Both readers apply that bound, which is what keeps a
- * stray backtick near the start of a very long line from being paired with a late closer in one
- * reading and not the other. For the streaming reader it is also the point where it stops keeping
- * and re-scanning the tail, so the work per delta stays bounded.
- */
+/** Max span length considered and max tail withheld per line so streaming work stays bounded. */
 const MAX_HELD_TAIL = 4_096;
 
 type DirectiveMatch = "full" | "prefix" | "no";
@@ -76,12 +43,7 @@ function isCanonicalIndex(digits: string): boolean {
   return /^[1-9][0-9]*$/.test(digits) && Number.isSafeInteger(Number(digits));
 }
 
-/**
- * Classify a code-span body.
- *
- * "full" is a directive the client renders. "prefix" could still become one, so the streaming
- * filter withholds it until the next delta decides. "no" can never become one, whatever follows.
- */
+/** Classify a code-span body as a complete directive, valid prefix, or non-match. */
 function classifyDirective(body: string): DirectiveMatch {
   const complete = COMPLETE_DIRECTIVE.exec(body);
   if (complete) return isCanonicalIndex(complete[1]) ? "full" : "no";
@@ -92,14 +54,7 @@ function classifyDirective(body: string): DirectiveMatch {
   return isCanonicalIndex(digits) ? "prefix" : "no";
 }
 
-/**
- * Length of the backtick run starting at `at`, or 0 for anything else.
- *
- * A backslash before the run makes it literal text rather than a code-span delimiter. Inside a
- * code span CommonMark ignores backslash escapes, but this scanner never has to: a run it has
- * already entered is emitted or unwrapped as a whole, so the only escapes that matter are the
- * ones that decide whether a run opens a span at all.
- */
+/** Length of an unescaped backtick run at `at`, or 0 otherwise. */
 function backtickRunAt(line: string, at: number): number {
   if (line[at] !== BACKTICK || line[at - 1] === "\\") return 0;
   let end = at;
@@ -122,26 +77,14 @@ function nextClosingRun(line: string, from: number, length: number): number {
   return -1;
 }
 
-/**
- * Drop backticks and backslashes that end the text.
- *
- * The next delta can extend a trailing run, and a run that grows is a different delimiter: two
- * adjacent spans read as a run of two as soon as they are joined. A trailing backslash matters for
- * the same reason, because it is what escapes the backtick that follows it. Nothing before either
- * one changes, so the streaming filter scans this text and keeps the tail for later.
- */
+/** Trim trailing backticks/backslashes whose meaning can change once the next delta arrives. */
 function dropTrailingContext(text: string): string {
   let end = text.length;
   while (end > 0 && (text[end - 1] === BACKTICK || text[end - 1] === "\\")) end -= 1;
   return end === text.length ? text : text.slice(0, end);
 }
 
-/**
- * Drop block-quote markers, so a fence inside a quote is still a fence.
- *
- * Each marker is up to three spaces of indent, a `>`, and one optional space. Anything else ends
- * the prefix. Only classification reads this: what gets emitted is always the original line.
- */
+/** Strip block-quote prefixes for fence/code classification without altering emitted text. */
 function stripQuotePrefix(line: string): string {
   let at = 0;
   while (at < line.length) {
@@ -161,26 +104,12 @@ function stripQuotePrefix(line: string): string {
   return line.slice(at);
 }
 
-/**
- * True for a line the client renders as code without a fence: four spaces of indent, or a tab,
- * before any content.
- *
- * A list item's continuation paragraph indented this far is a paragraph in CommonMark and this
- * misreads it as code. That is the safe direction: leaving a directive wrapped keeps the words the
- * model wrote, while unwrapping one the client renders as code changes what that block says.
- */
+/** True for indented code (4+ spaces or tab); safe bias leaves list continuations wrapped. */
 function isIndentedCode(line: string): boolean {
   return /^(?: {4,}|\t)\S/.test(stripQuotePrefix(line));
 }
 
-/**
- * Unwrap annotation directives on one line.
- *
- * A backtick run opens a code span only when a run of the same length closes it, so a run of two
- * around a directive is a code span as well, and a shorter run inside it is content. Runs that
- * stay open hold the tail: the client pairs them with a later run, and that pairing decides how
- * every later run on the line is read, so nothing from an open run on is final yet.
- */
+/** Unwrap single-line annotation directive code spans, holding open runs when allowed. */
 function scanLine(line: string, allowHold: boolean): LineScan {
   let out = "";
   let i = 0;
@@ -245,11 +174,7 @@ function createLineProcessor(): LineProcessor {
   };
 }
 
-/**
- * Remove the code span around an annotation directive in a whole message.
- *
- * Lines are walked in order because a fenced block changes what the lines inside it mean.
- */
+/** Remove code spans around annotation directives across a full message, respecting fences. */
 export function stripAnnotationDirectiveCodeSpans(text: string): string {
   if (!text.includes(BACKTICK)) return text;
   const lines = createLineProcessor();
@@ -272,19 +197,8 @@ export interface AnnotationDirectiveCodeSpanFilter {
 }
 
 /**
- * Streaming filter.
- *
- * A code span can straddle a delta boundary, with the opening run in one chunk and the closer in
- * the next, so a stateless per-delta strip would emit a directive it never recognized. This emits
- * the part of an open line that no later delta can change and holds the rest. The contract is
- * that everything `push` returned plus `flush` equals what `stripAnnotationDirectiveCodeSpans`
- * returns for the same text: a line is read in full when its newline arrives, and the emitted
- * prefix of an open line is the part of that reading that is already settled, so the reader never
- * sees a rewrite the closing text does not carry.
- *
- * Two things keep the emitted prefix settled: the text stops before the first open run, and it
- * stops before a run that ends the text, because the next delta can lengthen that one into a
- * different delimiter and re-pair the runs before it.
+ * Streaming filter emitting settled prefixes and holding open or trailing-delimiter spans so
+ * `push` + `flush` matches `stripAnnotationDirectiveCodeSpans`.
  */
 export function createAnnotationDirectiveCodeSpanFilter(): AnnotationDirectiveCodeSpanFilter {
   const lines = createLineProcessor();

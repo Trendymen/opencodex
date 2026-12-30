@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
+import { applyForkFileSizeDeltas } from "./fork-hook-deltas";
 import { withoutGitRepositoryEnv } from "./git-repository-env";
 import { countRawLines, scanSource } from "./lib/source-scan";
 
@@ -294,12 +295,13 @@ if (import.meta.main) {
     console.log(`wrote ${BASELINE_REL} (${Object.keys(next.files).length} caps, ${ms} ms)`);
     process.exit(0);
   }
-  const offenders = evaluate(current, baseline).filter(isOffender);
+  const effectiveBaseline = applyForkFileSizeDeltas(baseline, repoRoot);
+  const offenders = evaluate(current, effectiveBaseline).filter(isOffender);
   const ms = Math.round(performance.now() - started);
   if (offenders.length > 0) {
     console.error(`file-size ratchet failed (${offenders.length} offender(s), ${ms} ms):`);
     console.error(formatOffenders(offenders));
     process.exit(1);
   }
-  console.log(`file-size ratchet passed (${current.length} files, ${Object.keys(baseline.files).length} frozen caps, ${ms} ms)`);
+  console.log(`file-size ratchet passed (${current.length} files, ${Object.keys(effectiveBaseline.files).length} frozen caps, ${ms} ms)`);
 }

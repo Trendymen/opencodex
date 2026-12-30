@@ -13,7 +13,6 @@ import { hasOwnProvider } from "../config/provider-name";
 import { MAX_COMPATIBILITY_REQUIRED_SUITES } from "./compatibility/types";
 import { POLICY_NAMESPACE } from "./profile-namespace";
 import { isReservedNativeOpenAiAlias } from "../providers/openai-model-identity";
-export { NATIVE_OPENAI_FAMILY_PATTERN } from "../providers/openai-model-identity";
 
 export { POLICY_NAMESPACE };
 

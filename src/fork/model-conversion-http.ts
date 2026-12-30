@@ -13,7 +13,8 @@ import { overlayConvertedJson } from "./model-conversion-json";
 import { applyConversionSpans, ConversionScanFallback, conversionStreamByteLength, conversionStreamSettled, scanConversionJson } from "./model-conversion-json-scan";
 import { readConversionBytes } from "./model-conversion-read";
 import { convertModelRequest, type ConversionProtocol, type ConversionTurn } from "./model-conversion-request";
-import { modelConversionTokenCount, parseModelConversionJson, restoreModelHeaders, restoreModelJsonPayload, type ModelConversionResponseContext } from "./model-conversion-response";
+import { parseModelConversionJson, restoreModelHeaders, restoreModelJsonPayload, type ModelConversionResponseContext } from "./model-conversion-response";
+import { modelConversionTokenCount } from "./model-conversion-response-quota";
 
 export type ModelConversionFetch<T> = (req: Request, server: Server<T>) => Response | undefined | Promise<Response | undefined>;
 export type ModelConversionDeps = {
