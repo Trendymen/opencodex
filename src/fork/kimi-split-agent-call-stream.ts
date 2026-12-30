@@ -311,13 +311,14 @@ function checkPendingFunctionPreviewBlock(
   if (typeof frame.item_id === "string" && frame.item_id !== snapshot.id) return false;
   if (item && (item.id !== snapshot.id || item.name !== snapshot.name
     || (item.namespace ?? "") !== (snapshot.namespace ?? "") || item.call_id !== snapshot.call_id)) return false;
-  return updatePendingPreviewState(frame, item, index, snapshot.arguments, previews);
+  return updatePendingPreviewState(frame, item, index, snapshot.id, snapshot.arguments, previews);
 }
 
 function updatePendingPreviewState(
   frame: KimiSplitRecord,
   item: KimiSplitRecord | undefined,
   index: number,
+  snapshotId: string,
   snapshotArguments: string,
   previews: Map<number, PendingPreview>,
 ): boolean {
@@ -331,11 +332,11 @@ function updatePendingPreviewState(
   }
   if (frame.type === "response.output_item.done" && item && (!completedSplitRecord(item) || item.arguments !== snapshotArguments)) return false;
   if (frame.type === "response.function_call_arguments.done") {
-    if (preview.done || frame.arguments !== snapshotArguments) return false;
+    if (frame.item_id !== snapshotId || preview.done || frame.arguments !== snapshotArguments) return false;
     preview.done = true;
   }
   if (frame.type === "response.function_call_arguments.delta") {
-    if (typeof frame.delta !== "string") return false;
+    if (frame.item_id !== snapshotId || typeof frame.delta !== "string") return false;
     preview.direct = preview.direct >= 0 && snapshotArguments.startsWith(frame.delta, preview.direct) ? preview.direct + frame.delta.length : -1;
     preview.added = preview.added >= 0 && snapshotArguments.startsWith(frame.delta, preview.added) ? preview.added + frame.delta.length : -1;
     preview.seen = true;

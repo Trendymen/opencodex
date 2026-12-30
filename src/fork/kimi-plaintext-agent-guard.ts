@@ -290,7 +290,8 @@ function updateWaitingForFunctionEvent(state: GuardState, payload: Record<string
 }
 
 function updateWaitingForItemOrResponseDone(state: GuardState, payload: Record<string, unknown>, priorIdentities: readonly Identity[]): void {
-  if (payload.type === "response.output_item.done" && isRecord(payload.item)) {
+  if (payload.type === "response.output_item.done") {
+    if (!isRecord(payload.item)) return;
     const key = coordinates(payload.item.id, payload.output_index);
     const previous = state.waiting.find(entry => identityMatches(entry, key));
     const known = priorIdentities.find(entry => identityMatches(entry, key));
