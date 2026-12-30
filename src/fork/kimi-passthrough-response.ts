@@ -12,6 +12,19 @@ import { createKimiSplitAgentCallRepair } from "./kimi-split-agent-call-stream";
 
 type ReplayResponse = { id?: unknown; output?: unknown; status?: unknown };
 
+function createKimiReplayRemember(scopeRef: { scope: OcxReasoningReplayScopeRef | undefined }) {
+  return (
+    accepted: unknown,
+    response: { status?: unknown },
+    rememberPassthroughResponse: ((response: ReplayResponse) => void) | undefined,
+  ): void => {
+    if (response.status === "completed" && scopeRef.scope) {
+      rememberKimiNativeReasoning((accepted as ReplayResponse | null)?.output, scopeRef.scope);
+    }
+    rememberPassthroughResponse?.(accepted as ReplayResponse);
+  };
+}
+
 export function bindKimiLocalReplayRequest(
   parsed: OcxParsedRequest,
   options: HandleResponsesOptions,
@@ -31,14 +44,15 @@ export function createKimiPassthroughReplay(
     url: string;
   },
 ) {
-  let servedScope: OcxReasoningReplayScopeRef | undefined;
+  const scopeRef: { scope: OcxReasoningReplayScopeRef | undefined } = { scope: undefined };
   let servedBody: BodyInit | null | undefined;
   let retainedReasoning: boolean | undefined;
   const capture = (body: BodyInit | null | undefined, url?: string): void => {
     const { parsed, route, url: currentUrl } = state();
-    servedScope = route.provider.authMode !== "forward" && route.provider.arkKimiResponsesModels?.includes(route.modelId)
+    const scope = route.provider.authMode !== "forward" && route.provider.arkKimiResponsesModels?.includes(route.modelId)
       ? kimiReplayScopeForEndpoint(parsed._reasoningReplayScope, url ?? currentUrl) : undefined;
-    servedBody = body;
+    scopeRef.scope = scope;
+    servedBody = scope ? body : undefined;
     retainedReasoning = undefined;
   };
   const track = (next?: () => void) => (body?: BodyInit | null): void => guard.sendHandler(() => {
@@ -50,21 +64,14 @@ export function createKimiPassthroughReplay(
     capture(body, request.url);
   };
   track.hasRetainedReasoning = (body: string | undefined): boolean => {
-    if (!servedScope || state().parsed._stripReasoningEncryptedContent !== true
+    if (!scopeRef.scope || state().parsed._stripReasoningEncryptedContent !== true
       || typeof servedBody !== "string" || servedBody !== body) return false;
     if (retainedReasoning !== undefined) return retainedReasoning;
     let parsedBody: unknown;
     try { parsedBody = JSON.parse(servedBody); } catch { return retainedReasoning = false; }
-    return retainedReasoning = containsRetainedKimiNativeReasoning(parsedBody, servedScope);
+    return retainedReasoning = containsRetainedKimiNativeReasoning(parsedBody, scopeRef.scope);
   };
-  track.remember = (
-    accepted: unknown,
-    response: { status?: unknown },
-    rememberPassthroughResponse: ((response: ReplayResponse) => void) | undefined,
-  ): void => {
-    if (response.status === "completed" && servedScope) rememberKimiNativeReasoning((accepted as ReplayResponse | null)?.output, servedScope);
-    rememberPassthroughResponse?.(accepted as ReplayResponse);
-  };
+  track.remember = createKimiReplayRemember(scopeRef);
   return track;
 }
 

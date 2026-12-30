@@ -5,7 +5,7 @@ import { markProxyError } from "../../lib/client-error-body";
 import { isLocalUpstream } from "../../lib/local-upstream";
 import { createProviderOfflineResendWait } from "../../lib/offline-resend";
 import { applyUpstreamRecoveryInit, errorDestinationLabel, fetchWithTransientRetry, hasUpstreamReplayRefusal, isAutomaticReplayBlocked, isNonReplayableResponse, isReplayRefusalResponse, preserveCodexReplacementFailure, refetchAfterProtocolSafeReset, SendBudgetExhaustedError } from "../../lib/upstream-retry";
-import { codexPassthroughProviderFetch } from "../../fork/codex-passthrough-fetch";
+import { codexPassthroughProviderFetch as providerFetch } from "../../fork/codex-passthrough-fetch";
 import { codexPrivateRetryBodyReader } from "../../fork/codex-passthrough-secrets";
 import { codexPassthroughStreamPolicy, resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
 import { maybeRecoverNativeEncryptedAgentTask } from "../../fork/passthrough-agent-task-recovery";
@@ -62,7 +62,7 @@ function createPassthroughNativeTransport(env: PassthroughDispatchEnv, codexWsCa
     onRecoveryPhysicalDispatch: () => void;
     replayOverride?: boolean;
     preOutputRefusalHold?: ReturnType<typeof subscriptionPreOutputRefusalHold>;
-  }) => codexPassthroughProviderFetch(route.provider, options.codexWsRuntimeIdentity, {
+  }) => providerFetch(route.provider, options.codexWsRuntimeIdentity, {
     account: accountRoute, codexWsCooldown: env.codexWsCooldown, codexPassthroughPermissions: env.currentCodexPermissions(), httpOnly: env.canonicalBufferedJson, codexWsCaller,
     captureCodexWsRecovery: capturePhysicalSendRecovery,
     onRecoveryPhysicalDispatch: opts.onRecoveryPhysicalDispatch,

@@ -442,7 +442,7 @@ export async function prepareResponsesRequest(
     deferredReplayFailure: expanded.deferredReplayFailure, strictReplay: expanded.strictReplay,
     recoveryAttempts, linkExpansionBody: expanded.linkExpansionBody, hasUnexpandedPreviousResponse,
   });
-  if (validated instanceof Response) return validated;
+  if (validated instanceof Response) return validated; // includes previous_response_not_found refusal
   const { codexPermissions, commitCanonicalEffects } = validated;
   const preAuthHostKey = preAuthUpstreamHostCircuitKey(route, config);
   if (preAuthHostKey) {
