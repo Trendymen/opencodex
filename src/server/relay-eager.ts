@@ -221,8 +221,7 @@ export function relaySseEagerBounded(
       frameBufferBytes += value.byteLength;
     }
     if (lateLineFeed && (!synthesizeTerminalFailure || !terminalBoundary.terminalSeen())) {
-      const lf = rewriteEncoder!.encode("\n");
-      out.push(synthesizeTerminalFailure ? terminalBoundary.feed(lf) : lf);
+      out.push(feedBoundary(rewriteEncoder!.encode("\n")));
     }
     let framesThisChunk = 0;
     for (;;) {
@@ -249,10 +248,7 @@ export function relaySseEagerBounded(
       pendingLineFeedVisible = outBlocks.length > 0;
       let rewritten = "";
       for (const outBlock of outBlocks) rewritten += outBlock + next.delimiter;
-      if (rewritten.length > 0) {
-        const encoded = rewriteEncoder!.encode(rewritten);
-        out.push(synthesizeTerminalFailure ? terminalBoundary.feed(encoded) : encoded);
-      }
+      if (rewritten.length > 0) out.push(feedBoundary(rewriteEncoder!.encode(rewritten)));
     }
     if (rewriteBudget) {
       const remaining = rewriteEncoder!.encode(frameBuffer).byteLength;
@@ -263,9 +259,12 @@ export function relaySseEagerBounded(
     }
     return joinAllUint8Arrays(out);
   };
-  const observeClientBytes = (value: Uint8Array): void => {
-    if (!hooks.onClientChunk) return;
-    try { hooks.onClientChunk(value); } catch { /* diagnostics must not break relaying */ }
+  const observeClientBytes = (value: Uint8Array): void => observeRelayClientBytes(hooks.onClientChunk, value);
+  const feedBoundary = (chunk: Uint8Array): Uint8Array => (synthesizeTerminalFailure ? terminalBoundary.feed(chunk) : chunk);
+  const enqueueObserved = (chunk: Uint8Array): void => {
+    observeClientBytes(chunk);
+    queuedBytes += chunk.byteLength;
+    try { controllerRef?.enqueue(chunk); } catch { /* client already gone */ }
   };
   /**
    * Flush any trailing partial block at upstream end (rewrite applied, matching the pull relay).
@@ -274,16 +273,7 @@ export function relaySseEagerBounded(
   const flushRewriteTail = (): Uint8Array => {
     if (!activeRewrite) return new Uint8Array(0);
     let tail = frameBuffer + rewriteDecoder!.decode();
-    if (synthesizeTerminalFailure && terminalBoundary.terminalSeen()) {
-      tail = "";
-    } else {
-      const rewritten = tail.length > 0 ? activeRewrite(tail) : [];
-      const flushed = activeRewrite.flush?.() ?? [];
-      const delimiter = tail.includes("\r\n") ? "\r\n\r\n" : "\n\n";
-      const rewrittenText = rewritten.join(delimiter);
-      const flushedText = flushed.map(block => block + delimiter).join("");
-      tail = rewrittenText + (rewrittenText && flushedText ? delimiter : "") + flushedText;
-    }
+    tail = synthesizeTerminalFailure && terminalBoundary.terminalSeen() ? "" : formatRewrittenTailBlocks(activeRewrite, tail);
     frameBuffer = "";
     if (rewriteBudget && frameBufferBytes > 0) {
       rewriteBudget.releaseRetained(frameBufferBytes, { kind: "live_transient" });
@@ -394,36 +384,24 @@ export function relaySseEagerBounded(
             : rewrittenTail;
           const clientTail = rewriteFailed ? new Uint8Array(0) : boundedTail;
           if (rewriteFailed) {
-            if (!synthesizeTerminalFailure || rewriteError instanceof CodexPrivateCredentialProtectionError) {
-              if (canDeliver()) {
-                try { controllerRef?.error(rewriteError); } catch { /* client already gone */ }
-                deliveryFallbackSent = true;
-                if (!hooks.sawTerminal()) syntheticKind = "failed";
-              }
+            if (shouldForwardRawRelayError(rewriteError, synthesizeTerminalFailure)) {
+              const raw = deliverRawRelayError({ controllerRef, canDeliver, sawTerminal: hooks.sawTerminal, error: rewriteError });
+              if (raw.deliveryFallbackSent) deliveryFallbackSent = true;
+              if (raw.syntheticFailed) syntheticKind = "failed";
               break;
             }
             const safeTail = encodeFailedTail(rewriteError);
             if (safeTail && canDeliver()) {
               if (!hooks.sawTerminal()) syntheticKind = "failed";
-              observeClientBytes(safeTail);
-              queuedBytes += safeTail.byteLength;
-              try { controllerRef?.enqueue(safeTail); } catch { /* client already torn down */ }
+              enqueueObserved(safeTail);
               try { controllerRef?.close(); } catch { /* client already gone */ }
             }
             break;
           }
-          if (clientTail.byteLength > 0 && canDeliver()) {
-            observeClientBytes(clientTail);
-            queuedBytes += clientTail.byteLength;
-            try { controllerRef?.enqueue(clientTail); } catch { /* client already gone */ }
-          }
+          if (clientTail.byteLength > 0 && canDeliver()) enqueueObserved(clientTail);
           if (!synthesizeTerminalFailure) { if (!hooks.sawTerminal()) syntheticKind = "incomplete"; }
           else if (terminalBoundary.terminalSeen()) {
-            if (!terminalBoundary.doneSeen() && canDeliver()) {
-              observeClientBytes(terminalSentinel);
-              queuedBytes += terminalSentinel.byteLength;
-              try { controllerRef?.enqueue(terminalSentinel); } catch { /* client already gone */ }
-            }
+            if (!terminalBoundary.doneSeen() && canDeliver()) enqueueObserved(terminalSentinel);
           } else if (!hooks.sawTerminal() && canDeliver()) {
             // A clean 200 EOF without a Responses terminal preserves a
             // structured error first, then a usable bare upstream error.
@@ -502,11 +480,7 @@ export function relaySseEagerBounded(
           // The Responses terminal event ends the turn even when a compatible
           // gateway keeps its HTTP connection alive. Add the conventional
           // sentinel and stop the single-reader relay at that protocol boundary.
-          if (synthesizeTerminalFailure && !terminalBoundary.doneSeen()) {
-            observeClientBytes(terminalSentinel);
-            queuedBytes += terminalSentinel.byteLength;
-            try { controllerRef?.enqueue(terminalSentinel); } catch { /* client already gone */ }
-          }
+          if (synthesizeTerminalFailure && !terminalBoundary.doneSeen()) enqueueObserved(terminalSentinel);
           reader.cancel("Responses terminal event received").catch(() => {});
           break;
         }
@@ -516,13 +490,11 @@ export function relaySseEagerBounded(
       }
     } catch (err) {
       if (clientGoneSignal?.aborted) markClientGone();
-      if (!synthesizeTerminalFailure || err instanceof CodexPrivateCredentialProtectionError) {
-        try { hooks.finishInspection(); } catch { /* preserve the read failure */ }
-        if (canDeliver()) {
-          try { controllerRef?.error(err); } catch { /* client already gone */ }
-        }
-        if (!hooks.sawTerminal()) syntheticKind = "failed";
-        deliveryFallbackSent = true; return;
+      if (shouldForwardRawRelayError(err, synthesizeTerminalFailure)) {
+        const raw = deliverRawRelayError({ controllerRef, canDeliver, sawTerminal: hooks.sawTerminal, error: err, finishInspection: hooks.finishInspection });
+        if (raw.syntheticFailed) syntheticKind = "failed";
+        deliveryFallbackSent = raw.deliveryFallbackSent;
+        return;
       }
       // Upstream read failure. Distinguish genuine mid-stream reset from
       // abort-driven teardown (shutdown/cancel-expiry) — audit M3.
@@ -558,16 +530,12 @@ export function relaySseEagerBounded(
         // the bounded failed tail instead of letting cleanup throw again.
       }
       const clientTail: Uint8Array<ArrayBufferLike> = rewriteFailed ? new Uint8Array(0) : boundedTail;
-      if (clientTail.byteLength > 0 && canDeliver()) {
-        observeClientBytes(clientTail);
-        queuedBytes += clientTail.byteLength;
-        try { controllerRef?.enqueue(clientTail); } catch { /* client already torn down */ }
-      }
+      if (clientTail.byteLength > 0 && canDeliver()) enqueueObserved(clientTail);
       if (rewriteFailed && canDeliver()) {
-        if (rewriteError instanceof CodexPrivateCredentialProtectionError) {
-          try { controllerRef?.error(rewriteError); } catch { /* client already gone */ }
-          deliveryFallbackSent = true;
-          if (!hooks.sawTerminal()) syntheticKind = "failed";
+        if (shouldForwardRawRelayError(rewriteError, true)) {
+          const raw = deliverRawRelayError({ controllerRef, canDeliver, sawTerminal: hooks.sawTerminal, error: rewriteError });
+          deliveryFallbackSent = raw.deliveryFallbackSent;
+          if (raw.syntheticFailed) syntheticKind = "failed";
           return;
         }
         // Never bypass a client rewrite after it fails: boundedTail can contain
@@ -579,17 +547,11 @@ export function relaySseEagerBounded(
         if (safeTail && canDeliver()) {
           if (!hooks.sawTerminal()) syntheticKind = "failed";
           deliveryFallbackSent = true;
-          observeClientBytes(safeTail);
-          queuedBytes += safeTail.byteLength;
-          try { controllerRef?.enqueue(safeTail); } catch { /* client already torn down */ }
+          enqueueObserved(safeTail);
           try { controllerRef?.close(); } catch { /* client already gone */ }
         }
       } else if (tailTerminal && canDeliver()) {
-        if (!tailDone) {
-          observeClientBytes(terminalSentinel);
-          queuedBytes += terminalSentinel.byteLength;
-          try { controllerRef?.enqueue(terminalSentinel); } catch { /* client already gone */ }
-        }
+        if (!tailDone) enqueueObserved(terminalSentinel);
       } else if (!tailTerminal && canDeliver()) {
         // Serializing `err` can run user-defined accessors (Error.message
         // getters, toString) that re-entrantly cancel the client or abort the
@@ -689,4 +651,4 @@ function joinAllUint8Arrays(parts: readonly Uint8Array[]): Uint8Array {
   return joined;
 }
 
-import { CodexPrivateCredentialProtectionError } from "../fork/codex-passthrough-secrets";
+import { deliverRawRelayError, formatRewrittenTailBlocks, observeRelayClientBytes, shouldForwardRawRelayError } from "../fork/relay-eager-hooks";

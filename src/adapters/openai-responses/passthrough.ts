@@ -178,7 +178,7 @@ function appendedUtf8Bytes(previousBytes: number, lastCodeUnit: number, fragment
   return previousBytes + Buffer.byteLength(fragment, "utf8") - (joinsSurrogatePair ? 2 : 0);
 }
 
-export function applyConfiguredResponsesMaxOutputTokens(
+function applyConfiguredResponsesMaxOutputTokens(
   body: unknown,
   provider: Pick<OcxProviderConfig, "contextWindow" | "defaultMaxOutputTokens" | "modelContextWindows" | "modelMaxOutputTokens"> & { authMode?: OcxProviderConfig["authMode"] },
   modelId: string,

@@ -26,7 +26,7 @@ export type KimiToolSchemaLoweringDiagnostic = Readonly<{
   }>>;
 }>;
 
-export type GlmKimiOutboundCompatibilityResult = Readonly<{
+type GlmKimiOutboundCompatibilityResult = Readonly<{
   body: unknown;
   threadIdTag?: string;
   kimiToolSchemaLowering?: KimiToolSchemaLoweringDiagnostic;
@@ -42,7 +42,7 @@ export function usesVolcengineAgentPlanResponses(provider: OcxProviderConfig): b
     && provider.baseUrl.replace(/\/+$/, "") === ARK_AGENT_PLAN_V3;
 }
 
-export function isVolcengineAgentPlanKimi(provider: OcxProviderConfig, modelId: string): boolean {
+function isVolcengineAgentPlanKimi(provider: OcxProviderConfig, modelId: string): boolean {
   return modelId === "kimi-k3" && usesVolcengineAgentPlanResponses(provider);
 }
 

@@ -1,6 +1,6 @@
 /** Provider-neutral user-visible progress guidance for routed tool-using models. */
 
-export const ROUTED_PROGRESS_CONTRACT_SENTINEL =
+const ROUTED_PROGRESS_CONTRACT_SENTINEL =
   "ordinary assistant text message before the first tool call";
 
 export const ROUTED_PROGRESS_CONTRACT = [

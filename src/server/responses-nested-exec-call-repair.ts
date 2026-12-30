@@ -1,5 +1,4 @@
 import type { TranslatorBudget } from "../lib/translator-budget";
-import { debugProviderDiagnostic } from "../lib/debug";
 import {
   buildNestedExecRepairPlan,
   findUniqueCurrentTurnExecDeclaration,
@@ -10,7 +9,6 @@ import {
 import { repairNestedExecAdapterEvents } from "../responses/nested-exec-adapter-events";
 import type { AdapterEvent } from "../types";
 import {
-  replaceSseDataPayload,
   sseDataPayload,
   type SseBlockRewrite,
 } from "./sse-payload-rewrite";
@@ -21,13 +19,11 @@ import {
   hasExplicitWireToolCatalog,
 } from "./responses-undeclared-tool-guard";
 
-export const NESTED_EXEC_MAX_BARRIER_BYTES = 256 * 1024;
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function parseBlock(block: string): Record<string, unknown> | undefined {
+export function parseBlock(block: string): Record<string, unknown> | undefined {
   const payload = sseDataPayload(block);
   if (payload === null || payload === "[DONE]") return undefined;
   try {
@@ -38,43 +34,13 @@ function parseBlock(block: string): Record<string, unknown> | undefined {
   }
 }
 
-function replaceEventName(block: string, type: string): string {
-  const newline = block.includes("\r\n") ? "\r\n" : "\n";
-  let replaced = false;
-  return block.split(/\r?\n/).map(line => {
-    if (!replaced && line.startsWith("event:")) {
-      replaced = true;
-      return `event: ${type}`;
-    }
-    return line;
-  }).join(newline);
-}
-
-function replaceBlock(block: string, type: string, payload: Record<string, unknown>): string {
-  return replaceSseDataPayload(replaceEventName(block, type), JSON.stringify({ ...payload, type }));
-}
-
-function stableJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (!isPlainObject(value)) return JSON.stringify(value);
-  return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`;
-}
-
-function equivalentArguments(left: string, right: string): boolean {
-  try {
-    return stableJson(JSON.parse(left)) === stableJson(JSON.parse(right));
-  } catch {
-    return false;
-  }
-}
-
-function candidateName(name: unknown, plan: NestedExecRepairPlan): string | undefined {
+export function candidateName(name: unknown, plan: NestedExecRepairPlan): string | undefined {
   if (name === "web__run" && plan.repairWebRun) return "web__run";
   if (name === "functions.exec" && plan.repairFunctionsExec) return "functions.exec";
   return undefined;
 }
 
-function eventIdentity(payload: Record<string, unknown>): {
+export function eventIdentity(payload: Record<string, unknown>): {
   itemId?: string;
   outerItemId?: string;
   innerItemId?: string;
@@ -99,32 +65,11 @@ function eventIdentity(payload: Record<string, unknown>): {
   };
 }
 
-function identityKey(identity: { itemId?: string; outputIndex?: number }): string | undefined {
+export function identityKey(identity: { itemId?: string; outputIndex?: number }): string | undefined {
   if (identity.itemId !== undefined) return `id:${identity.itemId}`;
   if (identity.outputIndex !== undefined) return `index:${identity.outputIndex}`;
   return undefined;
 }
-
-type RetainedBlock = {
-  block: string;
-  bytes: number;
-};
-
-type Candidate = {
-  key: string;
-  name: string;
-  itemId?: string;
-  outerItemId?: string;
-  innerItemId?: string;
-  outputIndex?: number;
-  callId?: string;
-  itemType?: string;
-  argumentDoneIndex?: number;
-  argumentDoneText?: string;
-  normalizedArguments?: string;
-  normalizedDoneItem?: Record<string, unknown>;
-  complete: boolean;
-};
 
 export type NestedExecRepairCoordinator = Readonly<{
   stageCacheCandidate(response: unknown, remember: (response: unknown) => void): void;
@@ -133,7 +78,7 @@ export type NestedExecRepairCoordinator = Readonly<{
   dispose(): void;
 }>;
 
-export function createNestedExecRepairCoordinator(
+function createNestedExecRepairCoordinator(
   budget?: TranslatorBudget,
 ): NestedExecRepairCoordinator {
   let state: "pending" | "committed" | "rejected" = "pending";
@@ -185,277 +130,22 @@ export function createNestedExecRepairCoordinator(
   };
 }
 
-function terminalType(type: unknown): boolean {
+export function terminalType(type: unknown): boolean {
   return type === "response.completed" || type === "response.incomplete" || type === "response.failed";
 }
 
-export function createNestedExecCallRepairBlockRewrite(
-  plan: NestedExecRepairPlan,
-  coordinator: NestedExecRepairCoordinator,
-  budget?: TranslatorBudget,
-): SseBlockRewrite {
-  let retained: RetainedBlock[] = [];
-  let retainedBytes = 0;
-  let candidates = new Map<string, Candidate>();
-  let disposed = false;
-
-  const release = (): void => {
-    if (retainedBytes > 0) budget?.releaseRetained(retainedBytes, { kind: "retained_collectors" });
-    retained = [];
-    retainedBytes = 0;
-    candidates = new Map();
-  };
-
-  const fallback = (): readonly string[] => {
-    const original = retained.map(entry => entry.block);
-    coordinator.reject();
-    release();
-    return original;
-  };
-
-  const retain = (block: string): boolean => {
-    const bytes = Buffer.byteLength(block, "utf8");
-    if (retainedBytes + bytes > NESTED_EXEC_MAX_BARRIER_BYTES) return false;
-    try {
-      if (bytes > 0) budget?.chargeRetained(bytes, { kind: "retained_collectors" });
-    } catch {
-      return false;
-    }
-    retained.push({ block, bytes });
-    retainedBytes += bytes;
-    return true;
-  };
-
-  const candidateFor = (payload: Record<string, unknown>): Candidate | "conflict" | undefined => {
-    const identity = eventIdentity(payload);
-    if (identity.itemIdConflict) return "conflict";
-    if (identity.itemId !== undefined) {
-      const direct = candidates.get(`id:${identity.itemId}`);
-      if (direct) {
-        if (identity.outerItemId !== undefined && identity.outerItemId !== direct.itemId) return "conflict";
-        if (identity.innerItemId !== undefined && identity.innerItemId !== direct.itemId) return "conflict";
-        if (identity.outputIndex !== undefined && direct.outputIndex !== undefined
-          && identity.outputIndex !== direct.outputIndex) return "conflict";
-        return direct;
-      }
-      if (identity.outputIndex !== undefined
-        && [...candidates.values()].some(candidate => candidate.outputIndex === identity.outputIndex)) {
-        return "conflict";
-      }
-      return undefined;
-    }
-    if (identity.outputIndex !== undefined) {
-      const matches = [...candidates.values()].filter(candidate => candidate.outputIndex === identity.outputIndex);
-      if (matches.length > 1) return "conflict";
-      return matches[0];
-    }
-    return undefined;
-  };
-
-  const registerCandidate = (payload: Record<string, unknown>): Candidate | "conflict" | undefined => {
-    if (payload.type !== "response.output_item.added" || !isPlainObject(payload.item)) return undefined;
-    const name = candidateName(payload.item.name, plan);
-    if (!name) return undefined;
-    const identity = eventIdentity(payload);
-    if (identity.itemIdConflict) return "conflict";
-    const key = identityKey(identity);
-    if (!key || candidates.has(key)) return "conflict";
-    if (identity.outputIndex !== undefined
-      && [...candidates.values()].some(candidate => candidate.outputIndex === identity.outputIndex)) {
-      return "conflict";
-    }
-    const candidate: Candidate = {
-      key,
-      name,
-      ...(identity.itemId !== undefined ? { itemId: identity.itemId } : {}),
-      ...(identity.outerItemId !== undefined ? { outerItemId: identity.outerItemId } : {}),
-      ...(identity.innerItemId !== undefined ? { innerItemId: identity.innerItemId } : {}),
-      ...(identity.outputIndex !== undefined ? { outputIndex: identity.outputIndex } : {}),
-      ...(typeof payload.item.call_id === "string" ? { callId: payload.item.call_id } : {}),
-      ...(typeof payload.item.type === "string" ? { itemType: payload.item.type } : {}),
-      complete: false,
-    };
-    candidates.set(key, candidate);
-    return candidate;
-  };
-
-  const analyze = (payload: Record<string, unknown>, blockIndex: number): "ok" | "fallback" => {
-    if (registerCandidate(payload) === "conflict") {
-      debugProviderDiagnostic("nested-exec", "fallback", { reason: "duplicate-candidate", type: payload.type, identity: eventIdentity(payload) });
-      return "fallback";
-    }
-    const type = payload.type;
-    const match = candidateFor(payload);
-    if (match === "conflict") {
-      debugProviderDiagnostic("nested-exec", "fallback", { reason: "identity-match-conflict", type, identity: eventIdentity(payload) });
-      return "fallback";
-    }
-    const candidate = match;
-    if (type === "response.function_call_arguments.done" && candidate) {
-      if (candidate.argumentDoneIndex !== undefined || typeof payload.arguments !== "string") return "fallback";
-      candidate.argumentDoneIndex = blockIndex;
-      candidate.argumentDoneText = payload.arguments;
-    }
-    if (type === "response.output_item.done" && candidate && isPlainObject(payload.item)) {
-      if (candidate.complete) return "fallback";
-      const doneShape = { id: payload.item.id, callId: payload.item.call_id, name: payload.item.name, itemType: payload.item.type };
-      const addedShape = { id: candidate.itemId, callId: candidate.callId, name: candidate.name, itemType: candidate.itemType };
-      if (candidate.itemId !== undefined && payload.item.id !== candidate.itemId) {
-        debugProviderDiagnostic("nested-exec", "fallback", { reason: "done-item-id", addedShape, doneShape });
-        return "fallback";
-      }
-      if (candidate.callId !== undefined && payload.item.call_id !== candidate.callId) {
-        debugProviderDiagnostic("nested-exec", "fallback", { reason: "done-call-id", addedShape, doneShape });
-        return "fallback";
-      }
-      if (candidate.itemType !== undefined && payload.item.type !== candidate.itemType) {
-        debugProviderDiagnostic("nested-exec", "fallback", { reason: "done-item-type", addedShape, doneShape });
-        return "fallback";
-      }
-      if (candidateName(payload.item.name, plan) !== candidate.name) {
-        debugProviderDiagnostic("nested-exec", "fallback", { reason: "done-alias", addedShape, doneShape });
-        return "fallback";
-      }
-      const itemArguments = typeof payload.item.arguments === "string" ? payload.item.arguments : undefined;
-      if (candidate.argumentDoneText !== undefined && itemArguments !== undefined
-        && !equivalentArguments(candidate.argumentDoneText, itemArguments)) return "fallback";
-      const source = itemArguments ?? candidate.argumentDoneText;
-      if (source === undefined) return "fallback";
-      const repaired = repairNestedExecCallsInPayload({ ...payload.item, arguments: source }, plan);
-      if (repaired.outcome !== "repaired" || !isPlainObject(repaired.value)
-        || typeof repaired.value.arguments !== "string") return "fallback";
-      candidate.normalizedArguments = repaired.value.arguments;
-      candidate.normalizedDoneItem = repaired.value;
-      candidate.complete = true;
-    }
-    return "ok";
-  };
-
-  const normalizedArgumentBlocks = (sourceBlock: string, candidate: Candidate): string[] => {
-    const base = {
-      ...(candidate.itemId !== undefined ? { item_id: candidate.itemId } : {}),
-      ...(candidate.outputIndex !== undefined ? { output_index: candidate.outputIndex } : {}),
-    };
-    const deltaType = "response.function_call_arguments.delta";
-    const doneType = "response.function_call_arguments.done";
-    return [
-      replaceBlock(sourceBlock, deltaType, { ...base, delta: candidate.normalizedArguments! }),
-      replaceBlock(sourceBlock, doneType, { ...base, arguments: candidate.normalizedArguments! }),
-    ];
-  };
-
-  const flushSuccess = (): readonly string[] => {
-    const output: string[] = [];
-    for (let index = 0; index < retained.length; index++) {
-      const source = retained[index]!.block;
-      const payload = parseBlock(source);
-      if (!payload) {
-        output.push(source);
-        continue;
-      }
-      const match = candidateFor(payload);
-      const candidate = match === "conflict" ? undefined : match;
-      if (!candidate) {
-        const repaired = terminalType(payload.type) ? repairNestedExecCallsInPayload(payload, plan) : undefined;
-        output.push(repaired?.outcome === "repaired"
-          ? replaceSseDataPayload(source, JSON.stringify(repaired.value))
-          : source);
-        continue;
-      }
-      if (payload.type === "response.output_item.added" && isPlainObject(payload.item)) {
-        output.push(replaceSseDataPayload(source, JSON.stringify({
-          ...payload,
-          item: { ...payload.item, name: plan.execWireName },
-        })));
-        continue;
-      }
-      if (payload.type === "response.function_call_arguments.delta") continue;
-      if (payload.type === "response.function_call_arguments.done") {
-        output.push(...normalizedArgumentBlocks(source, candidate));
-        continue;
-      }
-      if (payload.type === "response.output_item.done") {
-        if (candidate.argumentDoneIndex === undefined) {
-          output.push(...normalizedArgumentBlocks(source, candidate));
-        }
-        output.push(replaceSseDataPayload(source, JSON.stringify({
-          ...payload,
-          item: candidate.normalizedDoneItem,
-        })));
-        continue;
-      }
-      output.push(source);
-    }
-    release();
-    return output;
-  };
-
-  const rewrite: SseBlockRewrite = (block: string) => {
-    if (disposed) return [block];
-    const payloadText = sseDataPayload(block);
-    const payload = parseBlock(block);
-    if (retained.length === 0) {
-      if (payload && payload.type === "response.output_item.added" && isPlainObject(payload.item)
-        && candidateName(payload.item.name, plan)) {
-        if (!retain(block)) return [block];
-        if (registerCandidate(payload) === "conflict") return fallback();
-        return [];
-      }
-      if (payload && payload.type === "response.output_item.done" && isPlainObject(payload.item)
-        && candidateName(payload.item.name, plan)) {
-        const syntheticAdded = replaceBlock(block, "response.output_item.added", {
-          ...payload,
-          item: { ...payload.item, status: "in_progress", arguments: undefined },
-        });
-        if (!retain(syntheticAdded) || !retain(block)) return fallback();
-        const addedPayload = parseBlock(syntheticAdded)!;
-        if (registerCandidate(addedPayload) === "conflict") return fallback();
-        if (analyze(payload, 1) === "fallback") return fallback();
-        return flushSuccess();
-      }
-      if (payload && terminalType(payload.type)) {
-        const repaired = repairNestedExecCallsInPayload(payload, plan);
-        if (repaired.outcome === "repaired") {
-          return [replaceSseDataPayload(block, JSON.stringify(repaired.value))];
-        }
-        if (repaired.outcome === "rejected") coordinator.reject();
-      }
-      return [block];
-    }
-
-    if (!retain(block)) {
-      retained.push({ block, bytes: 0 });
-      return fallback();
-    }
-    const blockIndex = retained.length - 1;
-    if (payload && analyze(payload, blockIndex) === "fallback") return fallback();
-    if (payloadText === "[DONE]" || (payload && terminalType(payload.type))) return fallback();
-    if (candidates.size > 0 && [...candidates.values()].every(candidate => candidate.complete)) {
-      return flushSuccess();
-    }
-    return [];
-  };
-  rewrite.dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    if (retained.length > 0) coordinator.reject();
-    release();
-  };
-  return rewrite;
-}
-
-export type NestedExecInspectionDecision = Readonly<{
+type NestedExecInspectionDecision = Readonly<{
   action: "defer" | "inspect" | "reject";
   value?: unknown;
 }>;
 
-export type NestedExecInspectionState = Readonly<{
+type NestedExecInspectionState = Readonly<{
   notePayload(payload: unknown): NestedExecInspectionDecision;
   prepareResponseForCache(response: unknown): NestedExecInspectionDecision;
   dispose(): void;
 }>;
 
-export function createNestedExecInspectionState(
+function createNestedExecInspectionState(
   plan: NestedExecRepairPlan,
   coordinator: NestedExecRepairCoordinator,
   budget?: TranslatorBudget,
@@ -566,7 +256,7 @@ export function createNestedExecClientOutcomeBlockRewrite(
 }
 
 /** Client tool-catalog facts plus the adapter-event repair plan derived from them. */
-export type NestedExecAdapterEventRepair = Readonly<{
+type NestedExecAdapterEventRepair = Readonly<{
   clientToolAuthorizationBody: unknown;
   clientExplicitWireToolCatalog: boolean;
   clientDeclaredWireToolNames: ReadonlySet<string>;
@@ -619,7 +309,7 @@ export function createNestedExecAdapterEventRepair(args: {
 }
 
 /** Passthrough-side nested-exec repair trio: plan + coordinator + inspection state. */
-export type NestedExecPassthroughRepair = Readonly<{
+type NestedExecPassthroughRepair = Readonly<{
   plan: NestedExecRepairPlan | undefined;
   coordinator: NestedExecRepairCoordinator | undefined;
   inspection: NestedExecInspectionState | undefined;

@@ -34,18 +34,16 @@ import { blueAccountSelection, prepareDaybreakSelection } from "./codex-daybreak
 import { buildToolBridgeMaps } from "./collaboration";
 import { resolveResponsesCodexAuth } from "./core-auth";
 import { preAuthUpstreamHostCircuitKey, upstreamHostCircuitOpenResponse } from "./core-codex-account";
-import { clientCancelledResponse, unreadableEncryptedAgentTaskResponse } from "./core-errors";
+import { clientCancelledResponse } from "./core-errors";
 import { canPassThroughEncryptedV2AgentTask, resolveSubagentFallbackModelEligibility } from "./core-normalize";
 import type { HandleResponsesOptions, ResponsesAdmissionState, ResponsesDispatchers, ResponsesRequestContext } from "./core-options";
-import { commandCodeDecisionRouteRefusal } from "./command-code-decision-refusal";
 import { acpResumeOwner, httpAcpClientScope, httpAcpResumeOwner } from "./replay-owner";
-import { annotateParsedRequestConversationAndLog, applyPreparedRouteNormalization, finalizeResolvedCodexAuth, validatePreparedRoutePostCanonical } from "./request-prepare-auth";
+import { annotateParsedRequestConversationAndLog, finalizeResolvedCodexAuth, initialRouteRefusal, normalizeAndFinalizePreparedRoute } from "./request-prepare-auth";
 import { leaveDirectLaneIfRerouted, restoreDirectRequestConversation } from "./request-prepare-direct-lane";
 import { createInboundRouteResolver, decodeAndApplyIngressOverrides, mapRouteResolutionError, type SubagentFallback } from "./request-prepare-routing";
-import { computeCodexPreviewOwnership, enforcePostRecoveryContinuationGuards, enforcePostRecoveryEncryptedGuards, expandAndSanitizeRequestHistory, recordSubagentFallbackLog, runEncryptedAgentTaskRecovery } from "./request-prepare-subagent";
+import { computeCodexPreviewOwnership, enforcePostRecoveryEncryptedGuards, expandAndSanitizeRequestHistory, recordSubagentFallbackLog, runEncryptedAgentTaskRecovery } from "./request-prepare-subagent";
 import { refreshConversationProvider } from "./shadow-follow-conversation";
 import { disabledRouteResponse } from "./vibe-acp-preflight";
-import { finalizeCanonicalCodexTurnPreparation } from "../../fork/codex-passthrough-request";
 import { hasUnreadableOrStrictEncryptedAgentTask } from "../../fork/passthrough-agent-task-recovery";
 
 function applySyntheticRowOverrides(parsed: OcxParsedRequest, config: OcxConfig): void {
@@ -414,11 +412,8 @@ export async function prepareResponsesRequest(
   });
   if (initialFallback instanceof Response) return initialFallback;
   let { route, credentialDomainWasRewritten, subagentFallbackSelected, subagentQuotaFailureModel } = initialFallback;
-  const switchedOff = disabledRouteResponse(route, logCtx); if (switchedOff) return switchedOff;
-  if (!options.abortSignal?.aborted) {
-    const decisionRefusal = commandCodeDecisionRouteRefusal(route.provider, route.modelId, logCtx);
-    if (decisionRefusal) return decisionRefusal;
-  }
+  const routeRefusal = initialRouteRefusal(route, options, logCtx);
+  if (routeRefusal) return routeRefusal;
   const parentThreadId = req.headers.get("x-codex-parent-thread-id")?.trim() ?? null;
 
   const recoveredTask = await maybeRecoverEncryptedTaskAndFallback({
@@ -438,36 +433,23 @@ export async function prepareResponsesRequest(
   if (encryptedGuard instanceof Response) return encryptedGuard;
   const { officialApiComboAgentTask } = encryptedGuard;
   const clientRequestedStream = parsed.stream;
-  const normalized = await applyPreparedRouteNormalization({ parsed, route, config, req, logCtx, options, inboundWire, policyScope });
-  if (normalized instanceof Response) return normalized;
-  const canonicalPrep = await finalizeCanonicalCodexTurnPreparation({
-    turn: options.codexPassthroughTurn, req, config, route, logCtx, inboundWire, translatorBudget: options.translatorBudget,
-    replayThreadId: expanded.replayThreadId, replayOwnerKey: expanded.replayOwnerKey,
-    skillsScopeKey: expanded.skillsSnapshotScopeKey ?? undefined,
-    previousParsed: parsed, modelOverride: parsed._wireModelOverride ?? route.modelId,
-    deferredGuidanceReasoning: normalized.deferredGuidanceReasoning, abortSignal: options.abortSignal,
-    deferredReplayFailure: expanded.deferredReplayFailure, strictReplay: expanded.strictReplay,
-    recoveryAttempts, linkTurn: options.linkTurn, linkExpansionBody: expanded.linkExpansionBody,
-    hasComboReplaySnapshot: options.comboReplaySnapshot !== undefined, hasUnexpandedPreviousResponse,
-    onPermissions: permissions => { admissionState.codexPassthroughPermissions = permissions; },
-    onCancelled: clientCancelledResponse,
-    onRecoveredInputUnavailable: () => unreadableEncryptedAgentTaskResponse("input_changed"),
+  const validated = await normalizeAndFinalizePreparedRoute({
+    getParsed: () => parsed,
     adoptParsedRequest(next) {
       adoptParsedRequest(next); body = next._rawBody;
       options.translatorBudget.releaseRetained(toolBridgeRetainedBytes, { kind: "retained_collectors" });
       toolBridgeMaps = buildToolBridgeMaps(next, options.translatorBudget);
       rebindCacheDiagnosticBody(body, logCtx.cacheDiagnosticDraft);
     },
-  });
-  if (!canonicalPrep.ok) return canonicalPrep.response;
-  const { codexPermissions, commitCanonicalEffects } = canonicalPrep;
-  hasUnexpandedPreviousResponse = canonicalPrep.hasUnexpandedPreviousResponse;
-  const continuationRefusal = enforcePostRecoveryContinuationGuards({ parsed, route, inboundWire, logCtx, recoveryAttempts, hasUnexpandedPreviousResponse });
-  if (continuationRefusal) return continuationRefusal;
-  const validated = validatePreparedRoutePostCanonical({
-    parsed, route, config, req, logCtx, options, inboundWire, inboundSelector, policyScope, admissionScope, clientRequestedStream, translatorBudget: options.translatorBudget,
+    route, config, req, logCtx, options, admissionState, inboundWire, inboundSelector,
+    policyScope, admissionScope, clientRequestedStream,
+    replayThreadId: expanded.replayThreadId, replayOwnerKey: expanded.replayOwnerKey,
+    skillsSnapshotScopeKey: expanded.skillsSnapshotScopeKey,
+    deferredReplayFailure: expanded.deferredReplayFailure, strictReplay: expanded.strictReplay,
+    recoveryAttempts, linkExpansionBody: expanded.linkExpansionBody, hasUnexpandedPreviousResponse,
   });
   if (validated instanceof Response) return validated;
+  const { codexPermissions, commitCanonicalEffects } = validated;
   const preAuthHostKey = preAuthUpstreamHostCircuitKey(route, config);
   if (preAuthHostKey) {
     const admission = acquireUpstreamHostAdmission(preAuthHostKey, config.upstreamHostCircuitThreshold);

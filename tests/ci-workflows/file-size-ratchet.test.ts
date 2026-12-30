@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { applyForkFileSizeDeltas } from "../../scripts/fork-hook-deltas";
 import { checkBaselines } from "../../scripts/check-baseline-tamper";
 import {
   CSS_LINE_CAP,
@@ -342,8 +343,9 @@ describe("file-size ratchet: scan filter", () => {
 
 describe("file-size ratchet: repository", () => {
   test("저장소 스캔: 커밋된 기준선 대비 offender가 없다", () => {
-    const baseline = loadBaseline(
-      readFileSync(repoPath("tests/fixtures/file-size-baseline.json"), "utf8"),
+    const baseline = applyForkFileSizeDeltas(
+      loadBaseline(readFileSync(repoPath("tests/fixtures/file-size-baseline.json"), "utf8")),
+      repoRoot(),
     );
     expect(baseline.exempt).toEqual([...EXEMPT_PATHS]);
 

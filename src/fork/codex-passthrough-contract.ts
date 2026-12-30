@@ -27,8 +27,8 @@ export const CODEX_PASSTHROUGH_CATALOG = [
 ] as const satisfies readonly PermissionDescriptor[];
 
 type Descriptor = typeof CODEX_PASSTHROUGH_CATALOG[number];
-export type CodexPassthroughCompatKey = Exclude<Descriptor, { group: "localErrors" }>["key"];
-export type CodexLocalErrorPolicyKey = Extract<Descriptor, { group: "localErrors" }>["key"];
+type CodexPassthroughCompatKey = Exclude<Descriptor, { group: "localErrors" }>["key"];
+type CodexLocalErrorPolicyKey = Extract<Descriptor, { group: "localErrors" }>["key"];
 export type PermissionPath = CodexPassthroughCompatKey | `localErrorPolicies.${CodexLocalErrorPolicyKey}`;
 export type CodexPassthroughConfig = Partial<Record<CodexPassthroughCompatKey, boolean>> & {
   localErrorPolicies?: Partial<Record<CodexLocalErrorPolicyKey, boolean>>;

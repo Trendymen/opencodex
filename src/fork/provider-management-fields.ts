@@ -1,7 +1,7 @@
 import { nonBlankStringArrayConfigError, normalizeNonBlankStringArray } from "../config/provider-validation";
 import type { OcxProviderConfig } from "../types";
 
-export interface ProviderForkPostSample {
+interface ProviderForkPostSample {
   readonly submittedInferResponsesMessagePhaseModels: boolean;
   readonly submittedAgentMessageFormat: boolean;
 }

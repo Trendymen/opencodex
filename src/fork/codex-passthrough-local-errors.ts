@@ -6,7 +6,7 @@ export type ClassifiedLocalFailure =
   | { kind: "transport"; reason: "reset" | "timeout" | "connection" }
   | { kind: "protected"; reason: "real-upstream" | "agent-task-recovery" | "hard-budget" | "auth" | "identity" | "account-policy" };
 
-export type CodexLocalErrorDecision =
+type CodexLocalErrorDecision =
   | { kind: "legacy" }
   | { kind: "bypass-optional" }
   | { kind: "gateway"; status: 502 | 504; addCodexExplanation: boolean; source: "local-transport" };

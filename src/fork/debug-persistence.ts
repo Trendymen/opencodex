@@ -1,70 +1,48 @@
-/**
- * Bounded provider debug persistence for the relay fork.
- *
- * Ownership registration is bookkeeping, never a gate. The ledger is re-read from
- * disk on every registration and fails closed (see `config-ownership.ts`), so a home
- * whose manifest outgrows the metadata read limit used to stop collecting its own
- * local capture with no way back. The root a write lands in is still refused for an
- * unsafe path state — symlinks, non-regular files, containment escapes, cleanup
- * failures, size limits — while the sibling root stays best-effort: what cannot be
- * pruned there leaves that call's budget, and a root that cannot be enumerated is
- * left out of it, instead of either one gating the capture.
- */
+/** Bounded provider debug capture groups and durable persistence for the relay fork. */
 
 import {
   closeSync,
   constants,
   existsSync,
   fchmodSync,
-  fstatSync,
   lstatSync,
-  mkdirSync,
   openSync,
-  readdirSync,
   readFileSync,
-  renameSync,
-  realpathSync,
   rmSync,
-  statSync,
   truncateSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { getConfigDir } from "../config/paths";
-import {
-  recordOwnedConfigPath,
-} from "../lib/config-ownership";
 import type { DebugLogEntry } from "../lib/debug-log-buffer";
+import {
+  GROUP_DIRECTORY,
+  PROVIDER_DEBUG_MAX_FILE_BYTES,
+  ensureDirectories,
+  safeSegments,
+  validateRoot,
+  validatedExistingFile,
+  writeProviderDebugFile,
+  type ProviderDebugPersistenceOptions,
+} from "./debug-persistence-file";
+import {
+  GROUP_CAPACITY_BYTES,
+  GROUP_PENDING_MAX_AGE_MS,
+  artifactGroupDirectory,
+  collectStoredGroups,
+  groupBytes,
+  groupDirectory,
+  pruneStoredGroups,
+  repairPendingJournalTail,
+  type StoredGroup,
+} from "./debug-persistence-groups";
 
-export const PROVIDER_DEBUG_MAX_FILE_BYTES = 4 * 1024 * 1024;
-export const PROVIDER_DEBUG_MAX_TOTAL_BYTES = 20 * 1024 * 1024 * 1024;
-export const PROVIDER_DEBUG_MAX_FILES = Number.POSITIVE_INFINITY;
-export const PROVIDER_DEBUG_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-
-const GROUP_DIRECTORY = "groups";
 const GROUP_PREFIX = "segment-";
 const GROUP_RESERVE_JOURNAL_BYTES = 1024 * 1024;
-const GROUP_PENDING_MAX_AGE_MS = 5 * 60 * 1000;
-const GROUP_ID = /^segment-\d{13}-[0-9a-f-]{36}$/;
-const GROUP_CAPACITY_BYTES = PROVIDER_DEBUG_MAX_FILE_BYTES;
 
-const DEBUG_ROOTS = new Set(["provider-debug", "provider-debug-artifacts"]);
-
-type DebugFile = { path: string; bytes: number; mtimeMs: number };
-
-export type ProviderDebugPersistenceOptions = {
-  append?: boolean;
-  maxFileBytes?: number;
-  maxTotalBytes?: number;
-  maxFiles?: number;
-  maxAgeMs?: number;
-  now?: number;
-  removeFile?: (path: string) => void;
-};
-
-export type ProviderDebugCaptureGroup = {
+type ProviderDebugCaptureGroup = {
   readonly id: string;
   readonly day: string;
   readonly hour: string;
@@ -81,561 +59,6 @@ export type ProviderDebugCaptureGroup = {
 let activeCaptureGroup: ProviderDebugCaptureGroup | undefined;
 let lastGroupCleanupAt = 0;
 let cachedCaptureGroup: StoredGroup | undefined;
-let unmanagedDebugStorageWarned = false;
-let retentionTestLimits: { maxTotalBytes: number; maxAgeMs: number } | undefined;
-
-function retentionLimits(): { maxTotalBytes: number; maxAgeMs: number } {
-  return retentionTestLimits ?? {
-    maxTotalBytes: PROVIDER_DEBUG_MAX_TOTAL_BYTES,
-    maxAgeMs: PROVIDER_DEBUG_MAX_AGE_MS,
-  };
-}
-
-/** Test-only deterministic retention limits; production always uses the exported constants. */
-export function setProviderDebugRetentionLimitsForTests(limits?: Partial<{ maxTotalBytes: number; maxAgeMs: number }>): void {
-  retentionTestLimits = limits
-    ? { maxTotalBytes: limits.maxTotalBytes ?? PROVIDER_DEBUG_MAX_TOTAL_BYTES, maxAgeMs: limits.maxAgeMs ?? PROVIDER_DEBUG_MAX_AGE_MS }
-    : undefined;
-}
-
-/** Test isolation for process-local capture state. */
-export function resetProviderDebugPersistenceForTests(): void {
-  activeCaptureGroup = undefined;
-  cachedCaptureGroup = undefined;
-  lastGroupCleanupAt = 0;
-  unmanagedDebugStorageWarned = false;
-}
-
-function warnUnmanagedDebugStorage(): void {
-  if (unmanagedDebugStorageWarned) return;
-  unmanagedDebugStorageWarned = true;
-  console.warn("[opencodex] provider debug storage contains an unsafe sibling that is retained outside managed cleanup capacity.");
-}
-
-export function providerDebugLogPath(): string {
-  const day = new Date().toISOString().slice(0, 10);
-  const hour = String(new Date().getUTCHours()).padStart(2, "0");
-  const configDir = resolve(getConfigDir());
-  const groupsDir = join(configDir, "provider-debug", day, hour, GROUP_DIRECTORY);
-  try {
-    const newest = readdirSync(groupsDir)
-      .filter(name => GROUP_ID.test(name))
-      .map(name => join(groupsDir, name, "provider-debug.jsonl"))
-      .map(path => validatedExistingFile(validateRoot(configDir) ?? "", path))
-      .filter((file): file is DebugFile => !!file)
-      .sort((left, right) => right.mtimeMs - left.mtimeMs || right.path.localeCompare(left.path))[0];
-    if (newest) return newest.path;
-  } catch {
-    /* the legacy path remains readable while no current group exists */
-  }
-  return join(configDir, "provider-debug", day, "provider-debug.jsonl");
-}
-
-function inside(root: string, candidate: string): boolean {
-  const rel = relative(root, candidate);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
-}
-
-function safeSegments(relativePath: string): string[] | null {
-  if (!relativePath || isAbsolute(relativePath) || relativePath.includes("\\")) return null;
-  const segments = relativePath.split("/");
-  if (!DEBUG_ROOTS.has(segments[0] ?? "")
-    || segments.some(segment => !segment || segment === "." || segment === "..")) return null;
-  return segments;
-}
-
-function validateRoot(configDir: string): string | null {
-  try {
-    const stat = lstatSync(configDir);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
-    return realpathSync.native(configDir);
-  } catch {
-    return null;
-  }
-}
-
-function ensureDirectories(configDir: string, rootReal: string, segments: string[]): string | null {
-  let current = configDir;
-  for (const segment of segments) {
-    current = join(current, segment);
-    registerOwnedConfigPathQuietly(configDir, current);
-    if (!existsSync(current)) {
-      try {
-        mkdirSync(current, { mode: 0o700 });
-      } catch {
-        return null;
-      }
-    }
-    try {
-      const stat = lstatSync(current);
-      if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
-      if (!inside(rootReal, realpathSync.native(current))) return null;
-    } catch {
-      return null;
-    }
-  }
-  return current;
-}
-
-/**
- * Register an owned path when the ledger can take it. Failure is swallowed on
- * purpose: the capture is local diagnostics, and an unreadable or oversized
- * manifest must not decide whether this home keeps logging.
- */
-function registerOwnedConfigPathQuietly(configDir: string, path: string): void {
-  try {
-    recordOwnedConfigPath(configDir, path);
-  } catch {
-    /* bookkeeping only */
-  }
-}
-
-function collectFiles(rootReal: string, directory: string, files: DebugFile[]): boolean {
-  if (!existsSync(directory)) return true;
-  let entries;
-  try {
-    const stat = lstatSync(directory);
-    if (!stat.isDirectory() || stat.isSymbolicLink()
-      || !inside(rootReal, realpathSync.native(directory))) return false;
-    entries = readdirSync(directory, { withFileTypes: true });
-  } catch {
-    return false;
-  }
-  for (const entry of entries) {
-    const path = join(directory, entry.name);
-    try {
-      const stat = lstatSync(path);
-      if (stat.isSymbolicLink()) return false;
-      if (stat.isDirectory()) {
-        // Group transactions own their index and references together. The compatibility writer
-        // must never descend into them and delete one referenced file independently.
-        if (entry.name === GROUP_DIRECTORY) continue;
-        if (!collectFiles(rootReal, path, files)) return false;
-        continue;
-      }
-      if (!stat.isFile() || !inside(rootReal, realpathSync.native(path))) return false;
-      files.push({ path, bytes: stat.size, mtimeMs: stat.mtimeMs });
-    } catch {
-      return false;
-    }
-  }
-  return true;
-}
-
-function validatedExistingFile(rootReal: string, path: string): DebugFile | null {
-  try {
-    const stat = lstatSync(path);
-    if (!stat.isFile() || stat.isSymbolicLink()) return null;
-    if (!inside(rootReal, realpathSync.native(path))) return null;
-    return { path, bytes: stat.size, mtimeMs: stat.mtimeMs };
-  } catch {
-    return null;
-  }
-}
-
-function rotationPath(relativePath: string, now: number): string {
-  const parent = dirname(relativePath).replaceAll("\\", "/");
-  const stamp = new Date(now).toISOString().replace(/[:.]/g, "-");
-  return `${parent}/provider-debug-${stamp}-${randomUUID()}.jsonl`;
-}
-
-function latestWritableRotation(
-  rootReal: string,
-  parent: string,
-  maxFileBytes: number,
-  appendedBytes: number,
-): DebugFile | null {
-  try {
-    const candidates = readdirSync(parent)
-      .filter(name => /^provider-debug-[A-Za-z0-9-]+\.jsonl$/.test(name))
-      .map(name => validatedExistingFile(rootReal, join(parent, name)))
-      .filter((file): file is DebugFile => !!file && file.bytes + appendedBytes <= maxFileBytes)
-      .sort((left, right) => right.mtimeMs - left.mtimeMs || right.path.localeCompare(left.path));
-    return candidates[0] ?? null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Persist one JSONL payload under the two provider-debug roots. Any uncertain
- * link, containment, cleanup, or capacity state refuses the write; ownership
- * registration runs alongside as bookkeeping only.
- */
-function writeProviderDebugFile(
-  relativePath: string,
-  content: string,
-  options: ProviderDebugPersistenceOptions = {},
-): boolean {
-  const inputSegments = safeSegments(relativePath);
-  if (!inputSegments) return false;
-  const bytes = Buffer.byteLength(content, "utf8");
-  const maxFileBytes = options.maxFileBytes ?? PROVIDER_DEBUG_MAX_FILE_BYTES;
-  const maxTotalBytes = options.maxTotalBytes ?? PROVIDER_DEBUG_MAX_TOTAL_BYTES;
-  const maxFiles = options.maxFiles ?? PROVIDER_DEBUG_MAX_FILES;
-  const maxAgeMs = options.maxAgeMs ?? PROVIDER_DEBUG_MAX_AGE_MS;
-  const now = options.now ?? Date.now();
-  const removeFile = options.removeFile ?? unlinkSync;
-  if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > maxFileBytes || bytes > maxTotalBytes
-    || maxFiles < 1 || maxAgeMs < 0) return false;
-
-  const configDir = resolve(getConfigDir());
-  const rootReal = validateRoot(configDir);
-  if (!rootReal) return false;
-  registerOwnedConfigPathQuietly(configDir, join(configDir, inputSegments[0]!));
-
-  let segments = inputSegments;
-  let parent = ensureDirectories(configDir, rootReal, segments.slice(0, -1));
-  if (!parent) return false;
-  let target = join(parent, segments.at(-1)!);
-  const existing = existsSync(target) ? validatedExistingFile(rootReal, target) : null;
-  if (existsSync(target) && !existing) return false;
-  if (options.append && existing && existing.bytes + bytes > maxFileBytes) {
-    const rotation = latestWritableRotation(rootReal, parent, maxFileBytes, bytes);
-    if (rotation) {
-      target = rotation.path;
-    } else {
-      segments = safeSegments(rotationPath(relativePath, now))!;
-      parent = ensureDirectories(configDir, rootReal, segments.slice(0, -1));
-      if (!parent) return false;
-      target = join(parent, segments.at(-1)!);
-    }
-  }
-  registerOwnedConfigPathQuietly(configDir, target);
-  if (existsSync(target) && !validatedExistingFile(rootReal, target)) return false;
-
-  const targetRoot = join(configDir, inputSegments[0]!);
-  const files: DebugFile[] = [];
-  for (const debugRoot of DEBUG_ROOTS) {
-    const rootFiles: DebugFile[] = [];
-    if (!collectFiles(rootReal, join(configDir, debugRoot), rootFiles)) {
-      if (join(configDir, debugRoot) === targetRoot) return false;
-      continue;
-    }
-    files.push(...rootFiles);
-  }
-  files.sort((left, right) => left.mtimeMs - right.mtimeMs || left.path.localeCompare(right.path));
-  const targetExisting = files.find(file => file.path === target);
-  let totalBytes = files.reduce((total, file) => total + file.bytes, 0);
-  let fileCount = files.length;
-
-  const remove = (file: DebugFile): boolean => {
-    try {
-      const current = validatedExistingFile(rootReal, file.path);
-      if (!current || current.bytes !== file.bytes || statSync(file.path).mtimeMs !== file.mtimeMs) return false;
-      removeFile(file.path);
-      totalBytes -= file.bytes;
-      fileCount -= 1;
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
-  const droppedFromBudget = new Set<string>();
-  /**
-   * Stop counting an entry this call could not verify or delete, without touching it.
-   * Idempotent per path: the age pass and the capacity pass can both reach the same
-   * undeletable sibling entry, and it must only leave the budget once.
-   */
-  const dropFromBudget = (file: DebugFile): void => {
-    if (droppedFromBudget.has(file.path)) return;
-    droppedFromBudget.add(file.path);
-    totalBytes -= file.bytes;
-    fileCount -= 1;
-  };
-
-  /**
-   * `refused` keeps the fail-closed contract for the root being written; `skipped`
-   * covers the sibling root, where a foreign entry must not become a write gate.
-   */
-  const prune = (file: DebugFile): "removed" | "skipped" | "refused" => {
-    if (remove(file)) return "removed";
-    return inside(targetRoot, file.path) ? "refused" : "skipped";
-  };
-
-  for (const file of files) {
-    if (file.path === target || now - file.mtimeMs <= maxAgeMs) continue;
-    const outcome = prune(file);
-    if (outcome === "refused") return false;
-    if (outcome === "skipped") dropFromBudget(file);
-  }
-
-  const activeFiles = files.filter(file => existsSync(file.path));
-  let index = 0;
-  while (totalBytes + bytes > maxTotalBytes || fileCount + (targetExisting ? 0 : 1) > maxFiles) {
-    const candidate = activeFiles.slice(index).find(file => file.path !== target && existsSync(file.path));
-    if (!candidate) return false;
-    index = activeFiles.indexOf(candidate) + 1;
-    const outcome = prune(candidate);
-    if (outcome === "refused") return false;
-    if (outcome === "skipped") dropFromBudget(candidate);
-  }
-
-  const parentReal = validateRoot(parent);
-  if (!parentReal || !inside(rootReal, parentReal)) return false;
-  const noFollow = (constants as unknown as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0;
-  const targetExists = existsSync(target);
-  if (targetExists && (!options.append || !validatedExistingFile(rootReal, target))) return false;
-  const flags = constants.O_WRONLY
-    | noFollow
-    | (options.append ? constants.O_APPEND : 0)
-    | (targetExists ? 0 : constants.O_CREAT | constants.O_EXCL);
-  let fd: number | undefined;
-  const created = !targetExists;
-  try {
-    fd = openSync(target, flags, 0o600);
-    const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.size + bytes > maxFileBytes) throw new Error("unsafe debug file");
-    fchmodSync(fd, 0o600);
-    const buffer = Buffer.from(content, "utf8");
-    let offset = 0;
-    while (offset < buffer.length) offset += writeSync(fd, buffer, offset);
-    return true;
-  } catch {
-    if (created) {
-      try { unlinkSync(target); } catch { /* best-effort cleanup */ }
-    }
-    return false;
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* best-effort close */ }
-    }
-  }
-}
-
-function groupDirectory(configDir: string, day: string, hour: string, id: string): string {
-  return join(configDir, "provider-debug", day, hour, GROUP_DIRECTORY, id);
-}
-
-function artifactGroupDirectory(configDir: string, day: string, hour: string, id: string): string {
-  return join(configDir, "provider-debug-artifacts", day, hour, GROUP_DIRECTORY, id);
-}
-
-function groupBytes(rootReal: string, directory: string): number | null {
-  const files: DebugFile[] = [];
-  return collectFiles(rootReal, directory, files) ? files.reduce((total, file) => total + file.bytes, 0) : null;
-}
-
-type StoredGroup = {
-  id: string;
-  day: string;
-  hour: string;
-  journalPath: string;
-  groupDirectory: string;
-  artifactDirectory: string;
-  bytes: number;
-  mtimeMs: number;
-  pending: boolean;
-  sealed: boolean;
-  legacyIndexes?: string[];
-  legacyFiles?: string[];
-};
-
-function reservedGroupBytes(group: StoredGroup): number {
-  return group.legacyIndexes ? group.bytes : Math.max(group.bytes, GROUP_CAPACITY_BYTES);
-}
-
-function collectStoredGroups(configDir: string, rootReal: string): StoredGroup[] | null {
-  const base = join(configDir, "provider-debug");
-  const groups: StoredGroup[] = [];
-  const artifactBase = join(configDir, "provider-debug-artifacts");
-  const listDays = (directory: string, sibling: boolean): string[] | null => {
-    try { return readdirSync(directory).filter(name => /^\d{4}-\d{2}-\d{2}$/.test(name)); }
-    catch (error) {
-      if ((error as { code?: string }).code === "ENOENT") return [];
-      if (sibling) { warnUnmanagedDebugStorage(); return []; }
-      return null;
-    }
-  };
-  const mainDays = listDays(base, false);
-  const artifactDays = listDays(artifactBase, true);
-  if (!mainDays || !artifactDays) return null;
-  const days = [...new Set([...mainDays, ...artifactDays])];
-  for (const day of days.filter(name => /^\d{4}-\d{2}-\d{2}$/.test(name))) {
-    const dayDir = join(base, day);
-    const legacyFiles: DebugFile[] = [];
-    const legacyArtifacts = join(configDir, "provider-debug-artifacts", day);
-    const legacyArtifactsSafe = collectFiles(rootReal, legacyArtifacts, legacyFiles);
-    if (!collectFiles(rootReal, dayDir, legacyFiles)) return null;
-    if (!legacyArtifactsSafe) {
-      warnUnmanagedDebugStorage();
-      legacyFiles.length = 0;
-      collectFiles(rootReal, dayDir, legacyFiles);
-    }
-    if (legacyFiles.length > 0) {
-      const relevant = legacyFiles.filter(file => !file.path.includes(`${sep}${GROUP_DIRECTORY}${sep}`));
-      if (relevant.length > 0) {
-        const legacyIndexes = relevant.filter(file => /^provider-debug(?:-[A-Za-z0-9-]+)?\.jsonl$/.test(file.path.split(sep).at(-1) ?? ""));
-        groups.push({
-          id: `legacy:${day}`,
-          day,
-          hour: "legacy",
-          journalPath: legacyIndexes[0]?.path ?? join(dayDir, "provider-debug.jsonl"),
-          groupDirectory: dayDir,
-          artifactDirectory: legacyArtifacts,
-          bytes: relevant.reduce((sum, file) => sum + file.bytes, 0),
-          mtimeMs: Math.min(...relevant.map(file => file.mtimeMs)),
-          pending: false,
-          sealed: false,
-          legacyIndexes: legacyIndexes.map(file => file.path),
-          legacyFiles: relevant.map(file => file.path),
-        });
-      }
-    }
-    const artifactDayDir = join(artifactBase, day);
-    const listHours = (directory: string, sibling: boolean): string[] | null => {
-      try { return readdirSync(directory).filter(name => /^\d{2}$/.test(name)); }
-      catch (error) {
-        if ((error as { code?: string }).code === "ENOENT") return [];
-        if (sibling) { warnUnmanagedDebugStorage(); return []; }
-        return null;
-      }
-    };
-    const mainHours = listHours(dayDir, false);
-    const artifactHours = listHours(artifactDayDir, true);
-    if (!mainHours || !artifactHours) return null;
-    for (const hour of new Set([...mainHours, ...artifactHours])) {
-      const groupsDir = join(dayDir, hour, GROUP_DIRECTORY);
-      const artifactGroupsDir = join(artifactDayDir, hour, GROUP_DIRECTORY);
-      const listIds = (directory: string, sibling: boolean): string[] | null => {
-        try { return readdirSync(directory).filter(name => GROUP_ID.test(name)); }
-        catch (error) {
-          if ((error as { code?: string }).code === "ENOENT") return [];
-          if (sibling) { warnUnmanagedDebugStorage(); return []; }
-          return null;
-        }
-      };
-      const mainIds = listIds(groupsDir, true);
-      const artifactIds = listIds(artifactGroupsDir, true);
-      if (!mainIds || !artifactIds) return null;
-      for (const id of new Set([...mainIds, ...artifactIds])) {
-        const directory = groupDirectory(configDir, day, hour, id);
-        const journalPath = join(directory, "provider-debug.jsonl");
-        const journal = validatedExistingFile(rootReal, journalPath);
-        const pendingPath = join(directory, ".pending");
-        const pending = existsSync(pendingPath);
-        const sealed = existsSync(join(directory, ".sealed"));
-        const mainBytes = groupBytes(rootReal, directory);
-        const artifactBytes = groupBytes(rootReal, artifactGroupDirectory(configDir, day, hour, id));
-        if (mainBytes === null) return null;
-        if (artifactBytes === null) {
-          warnUnmanagedDebugStorage();
-          continue;
-        }
-        if (!journal && !pending && mainBytes + artifactBytes === 0) continue;
-        let marker = pending ? validatedExistingFile(rootReal, pendingPath) : journal;
-        if (!marker) {
-          try {
-            const markerPath = existsSync(directory)
-              ? directory
-              : artifactGroupDirectory(configDir, day, hour, id);
-            const stat = lstatSync(markerPath);
-            if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
-            const files: DebugFile[] = [];
-            if (!collectFiles(rootReal, markerPath, files)) return null;
-            marker = {
-              path: markerPath,
-              bytes: 0,
-              mtimeMs: files.length > 0 ? Math.min(...files.map(file => file.mtimeMs)) : stat.mtimeMs,
-            };
-          } catch { return null; }
-        }
-        groups.push({
-          id,
-          day,
-          hour,
-          journalPath,
-          groupDirectory: directory,
-          artifactDirectory: artifactGroupDirectory(configDir, day, hour, id),
-          bytes: mainBytes + artifactBytes,
-          mtimeMs: marker?.mtimeMs ?? 0,
-          pending,
-          sealed,
-        });
-      }
-    }
-  }
-  return groups;
-}
-
-function removeStoredGroup(rootReal: string, group: StoredGroup): boolean {
-  if (group.legacyIndexes) {
-    for (const path of group.legacyIndexes) {
-      if (!validatedExistingFile(rootReal, path)) return false;
-      try { unlinkSync(path); } catch { return false; }
-    }
-    try {
-      for (const path of group.legacyFiles ?? []) {
-        if (group.legacyIndexes.includes(path)) continue;
-        if (validatedExistingFile(rootReal, path)) unlinkSync(path);
-      }
-    } catch { return false; }
-    return true;
-  }
-  const journal = validatedExistingFile(rootReal, group.journalPath);
-  if (journal) {
-    try { unlinkSync(group.journalPath); } catch { return false; }
-  } else if (group.pending) {
-    return false;
-  }
-  try { rmSync(group.groupDirectory, { recursive: true, force: true }); } catch { return false; }
-  try { rmSync(group.artifactDirectory, { recursive: true, force: true }); } catch { return false; }
-  if (cachedCaptureGroup?.id === group.id) cachedCaptureGroup = undefined;
-  return true;
-}
-
-function pruneStoredGroups(
-  configDir: string,
-  rootReal: string,
-  now: number,
-  reserveBytes: number,
-  protectedId?: string,
-): boolean {
-  const limits = retentionLimits();
-  const groups = collectStoredGroups(configDir, rootReal);
-  if (!groups) return false;
-  let total = groups.reduce((sum, group) => sum + reservedGroupBytes(group), 0);
-  const expired = groups
-    .filter(group => group.id !== protectedId && !group.pending && now - group.mtimeMs > limits.maxAgeMs)
-    .sort((left, right) => left.mtimeMs - right.mtimeMs || left.id.localeCompare(right.id));
-  for (const group of expired) {
-    if (!removeStoredGroup(rootReal, group)) return false;
-    total -= reservedGroupBytes(group);
-  }
-  const stalePending = groups
-    .filter(group => group.id !== protectedId && group.pending && now - group.mtimeMs > GROUP_PENDING_MAX_AGE_MS)
-    .sort((left, right) => left.mtimeMs - right.mtimeMs || left.id.localeCompare(right.id));
-  for (const group of stalePending) {
-    // The root lock lets recovery distinguish an unfinished write from a complete journal;
-    // a complete journal is retained after its partial tail is repaired.
-    if (validatedExistingFile(rootReal, group.journalPath)) {
-      if (!repairPendingJournalTail(group.journalPath)) return false;
-      try { renameSync(join(group.groupDirectory, ".pending"), join(group.groupDirectory, ".sealed")); } catch { return false; }
-      group.pending = false;
-      group.sealed = true;
-      if (now - group.mtimeMs > limits.maxAgeMs) {
-        if (!removeStoredGroup(rootReal, group)) return false;
-        total -= reservedGroupBytes(group);
-      }
-    } else {
-      try { rmSync(group.groupDirectory, { recursive: true, force: true }); } catch { return false; }
-      try { rmSync(group.artifactDirectory, { recursive: true, force: true }); } catch { return false; }
-      total -= reservedGroupBytes(group);
-    }
-  }
-  const candidates = groups
-    .filter(group => group.id !== protectedId && !group.pending && now - group.mtimeMs <= limits.maxAgeMs)
-    .sort((left, right) => left.mtimeMs - right.mtimeMs || left.id.localeCompare(right.id));
-  const forceOneCapacityEviction = total + reserveBytes >= limits.maxTotalBytes;
-  for (const group of candidates) {
-    if (!forceOneCapacityEviction && total + reserveBytes <= limits.maxTotalBytes) break;
-    if (forceOneCapacityEviction && total + reserveBytes <= limits.maxTotalBytes && total < limits.maxTotalBytes) break;
-    if (!removeStoredGroup(rootReal, group)) continue;
-    total -= reservedGroupBytes(group);
-  }
-  return total + reserveBytes <= limits.maxTotalBytes;
-}
 
 function acquireCaptureLock(configDir: string): number | null {
   const lock = join(configDir, ".provider-debug-capture.lock");
@@ -675,22 +98,6 @@ function releaseCaptureLock(group: ProviderDebugCaptureGroup): void {
   try { unlinkSync(group.lockPath); } catch { /* best-effort release */ }
 }
 
-function repairPendingJournalTail(path: string): boolean {
-  try {
-    const content = readFileSync(path);
-    const end = content.lastIndexOf(0x0a);
-    if (end === content.length - 1) return true;
-    if (end < 0) {
-      truncateSync(path, 0);
-      return true;
-    }
-    truncateSync(path, end + 1);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function beginProviderDebugCaptureGroup(reserveBytes: number): ProviderDebugCaptureGroup | undefined {
   if (!Number.isSafeInteger(reserveBytes) || reserveBytes < 0 || reserveBytes > PROVIDER_DEBUG_MAX_FILE_BYTES) return undefined;
   if (activeCaptureGroup) return undefined;
@@ -717,7 +124,8 @@ export function beginProviderDebugCaptureGroup(reserveBytes: number): ProviderDe
       } else cachedCaptureGroup = undefined;
     }
     if (!reusable || now - lastGroupCleanupAt > 60 * 60 * 1000) {
-      if (!pruneStoredGroups(configDir, rootReal, now, needed, reusable?.id)) throw new Error("debug capacity unavailable");
+      const clearCached = (removedId: string) => { if (cachedCaptureGroup?.id === removedId) cachedCaptureGroup = undefined; };
+      if (!pruneStoredGroups(configDir, rootReal, now, needed, reusable?.id, clearCached)) throw new Error("debug capacity unavailable");
       lastGroupCleanupAt = now;
     }
     if (!reusable) {
@@ -889,12 +297,7 @@ function appendGroupJournal(group: ProviderDebugCaptureGroup, content: string): 
 
 let refusedWriteWarned = false;
 
-/**
- * Callers swallow the boolean, so a home whose capture path is unusable collects
- * nothing and reports nothing. One line per process keeps that visible without
- * touching the request path: the message names the root and the class of obstacle
- * an operator can act on, and the first refusal is the only one they ever see.
- */
+/** Warn once per process when provider debug capture is refused. */
 function warnRefusedWrite(relativePath: string): void {
   if (refusedWriteWarned) return;
   refusedWriteWarned = true;
@@ -904,11 +307,6 @@ function warnRefusedWrite(relativePath: string): void {
     + `the ${root} root under ${getConfigDir()} needs real directories, `
     + `regular files, and room under the capture size limits.`,
   );
-}
-
-/** Test isolation: the refusal notice is process-wide. */
-export function resetProviderDebugWarningForTests(): void {
-  refusedWriteWarned = false;
 }
 
 export function persistProviderDebugFile(

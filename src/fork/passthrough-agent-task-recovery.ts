@@ -4,7 +4,8 @@ import { hasUpstreamReplayRefusal, isAutomaticReplayBlocked, isTransientUpstream
 import { markBodyNonPersistable } from "../responses/state";
 import { parseRequest } from "../responses/parser";
 import { agentTaskRecoveryConfig, recoverEncryptedAgentTask } from "../server/responses/agent-task-recovery";
-import { hasStrictBackendEncryptedAgentTask, hasUnreadableEncryptedAgentTask } from "../server/responses/encrypted-payload";
+import { hasStrictBackendEncryptedAgentTask } from "./encrypted-agent-task";
+import { hasUnreadableEncryptedAgentTask } from "../server/responses/encrypted-payload";
 
 export function hasUnreadableOrStrictEncryptedAgentTask(body: unknown, includeStrict: boolean): boolean {
   const unreadable = hasUnreadableEncryptedAgentTask((body as { input?: unknown } | undefined)?.input);

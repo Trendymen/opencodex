@@ -738,10 +738,10 @@ jobs:
       - name: Report tests that leave the Windows release set
         if: github.event_name == 'pull_request'
         run: bun scripts/ci/windows-test-set.ts --left 'HEAD^1'
+      - name: Prepare Fork release history
+        run: node .github/scripts/fork-prepare-release-history.cjs
       - name: Test release evidence, history and docs deployment
-        run: |
-          node .github/scripts/fork-prepare-release-history.cjs
-          node --test .github/scripts/*.test.cjs .github/workflows/deploy-docs.test.cjs
+        run: node --test .github/scripts/*.test.cjs .github/workflows/deploy-docs.test.cjs
       - name: Check release helper syntax
         run: bun build scripts/release.ts --target=bun --outdir=.tmp/ci-release-script-check
       - &cli_help

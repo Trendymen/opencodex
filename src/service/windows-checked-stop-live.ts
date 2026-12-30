@@ -27,7 +27,7 @@ import { decodeWindowsTextBytes } from "../lib/windows-text";
 import { parseScQcBinaryPathName, scBinaryPathNamesExecutable } from "../service-manager-probe";
 import { parseListenPidsFromNetstat, type ListenPidScan } from "../server/port-reclaim";
 import { dropWindowsTcpRowsForLocalPort } from "../server/windows-tcp-drop";
-import { isForkFastWindowsStopEnabled, scanWindowsListenPidsNative } from "../fork/windows-fast-stop-native";
+import { tryScanWindowsListenPidsFast } from "../fork/windows-fast-stop-native";
 import { TASK, windowsLauncherPaths, windowsServiceScriptPath } from "./state";
 import { ancestorWrapperPids } from "./windows-guarded-manager";
 import type { WindowsCheckedStopDeps, WindowsTaskEndResult, WindowsWinswScmState, WindowsWinswStopResult } from "./windows-checked-stop";
@@ -493,10 +493,8 @@ const WINDOWS_STOP_SCAN_MAX_BUFFER = 4 * 1024 * 1024;
 function scanWindowsStopListenPids(port: number, timeoutMs: number): Promise<ListenPidScan> {
   const whole = wholeTimeoutMs(timeoutMs);
   if (whole === null) return Promise.resolve({ ok: false, error: "no positive timeout to sample with" });
-  if (!windowsProcessPlatformSimulated() && isForkFastWindowsStopEnabled()) {
-    const nativePids = scanWindowsListenPidsNative(port);
-    if (nativePids !== null) return Promise.resolve({ ok: true, pids: nativePids });
-  }
+  const fastScan = tryScanWindowsListenPidsFast(port, windowsProcessPlatformSimulated());
+  if (fastScan) return Promise.resolve(fastScan);
   let netstat: string;
   try {
     netstat = join(resolveTrustedWindowsSystemDirectory(), "netstat.exe");
