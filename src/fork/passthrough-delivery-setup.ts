@@ -30,7 +30,7 @@ export function prepareForkPassthroughDelivery(args: {
   admissionState: ResponsesAdmissionState;
   requestState: PassthroughDeliveryRequestState;
   responseEffects: PassthroughDeliveryEffects;
-  requestMeta: Pick<PassthroughDeliveryExchange["request"], "headers" | "url" | "threadIdTag">;
+  requestMeta: Partial<Pick<PassthroughDeliveryExchange["request"], "headers" | "url" | "threadIdTag">>;
   nativeExchange: Omit<PassthroughDeliveryExchange, "request">;
   upstreamResponse: Response;
 }) {
