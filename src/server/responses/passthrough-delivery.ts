@@ -432,7 +432,7 @@ export async function deliverPassthroughResponse(
     canonicalBufferedJson, debugHelper, inferResponsesMessagePhases,
   } = prepareForkPassthroughDelivery({
     requestContext, admissionState, requestState, responseEffects,
-    requestMeta: { headers: request.headers, url: request.url, threadIdTag: request.threadIdTag },
+    requestMeta: { headers: request?.headers, url: request?.url, threadIdTag: request?.threadIdTag },
     nativeExchange, upstreamResponse,
   });
   const originalContentType = upstreamResponse.headers.get("content-type");
