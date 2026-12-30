@@ -29,6 +29,7 @@ on:
       - src/lib/upstream-retry.ts
       - src/fork/codex-passthrough-secrets.ts
       - src/fork/codex-passthrough-turn.ts
+      - src/fork/relay-eager-hooks.ts
       - src/adapters/cursor/discovery.ts
       - src/adapters/cursor/live-models.ts
       - src/adapters/identity.ts

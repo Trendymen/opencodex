@@ -141,6 +141,7 @@ export function applyForkFunctionBudgetDeltas(upstreamCaps: FunctionBudgets, rep
     throw new Error(`${FORK_HOOK_DELTAS_REL} functionBudgets hash does not match ${UPSTREAM_FUNCTION_BUDGET_BASELINE}`);
   }
   const effective: FunctionBudgets = { ...upstreamCaps };
+  const inheritedSources = new Set<string>();
   for (const [id, entry] of Object.entries(deltas.functionBudgets)) {
     if ("retired" in entry) {
       if (!Object.hasOwn(upstreamCaps, id)) {
@@ -153,12 +154,20 @@ export function applyForkFunctionBudgetDeltas(upstreamCaps: FunctionBudgets, rep
       if (Object.hasOwn(upstreamCaps, id)) {
         throw new Error(`${FORK_HOOK_DELTAS_REL} inherited function already exists in upstream baseline: ${id}`);
       }
-      if (!Object.hasOwn(upstreamCaps, entry.inheritedFrom)) {
+      const sourceCap = upstreamCaps[entry.inheritedFrom];
+      if (!sourceCap) {
         throw new Error(`${FORK_HOOK_DELTAS_REL} inheritedFrom target is not in upstream baseline: ${entry.inheritedFrom}`);
       }
       if (id.split("::", 1)[0] !== entry.inheritedFrom.split("::", 1)[0]) {
         throw new Error(`${FORK_HOOK_DELTAS_REL} inheritedFrom must be in the same file: ${id}`);
       }
+      if (inheritedSources.has(entry.inheritedFrom)) {
+        throw new Error(`${FORK_HOOK_DELTAS_REL} inheritedFrom source reused more than once: ${entry.inheritedFrom}`);
+      }
+      if (entry.lines > sourceCap.lines || entry.branches > sourceCap.branches) {
+        throw new Error(`${FORK_HOOK_DELTAS_REL} inherited budget exceeds source cap: ${id}`);
+      }
+      inheritedSources.add(entry.inheritedFrom);
       effective[id] = { lines: entry.lines, branches: entry.branches };
       continue;
     }
@@ -176,8 +185,11 @@ export function applyForkFunctionBudgetDeltas(upstreamCaps: FunctionBudgets, rep
   return effective;
 }
 
+function isTighteningFunctionDelta(entry: FunctionBudgetDelta): boolean {
+  return "retired" in entry || (!("inheritedFrom" in entry) && ((entry.linesDelta ?? 0) < 0 || (entry.branchesDelta ?? 0) < 0));
+}
+
 function compareFunctionDeltaRegression(
-  id: string,
   prev: FunctionBudgetDelta | undefined,
   next: FunctionBudgetDelta,
 ): boolean {
@@ -191,13 +203,31 @@ function compareFunctionDeltaRegression(
   return (next.linesDelta ?? 0) > (prev.linesDelta ?? 0) || (next.branchesDelta ?? 0) > (prev.branchesDelta ?? 0);
 }
 
-export function checkForkHookDeltasHistory(repoRoot: string, revisions: Iterable<string>): string[] {
+function defaultHistoryRevisions(repoRoot: string): Set<string> {
+  return new Set(git(repoRoot, "rev-list", "--parents", "-n", "1", "HEAD").trim().split(" ").filter(Boolean).slice(0, 2));
+}
+
+function currentUpstreamHash(repoRoot: string, relPath: string): string | undefined {
+  const fullPath = join(repoRoot, relPath);
+  return existsSync(fullPath) ? sha256OfText(readFileSync(fullPath, "utf8")) : undefined;
+}
+
+export function checkForkHookDeltasHistory(repoRoot: string, revisions?: Iterable<string>): string[] {
   const current = loadForkHookDeltas(repoRoot);
-  if (!current) return [];
+  const targetRevisions = revisions ?? defaultHistoryRevisions(repoRoot);
+  const fileSizeHash = currentUpstreamHash(repoRoot, UPSTREAM_FILE_SIZE_BASELINE);
+  const fnHash = currentUpstreamHash(repoRoot, UPSTREAM_FUNCTION_BUDGET_BASELINE);
   const errors: string[] = [];
-  for (const ref of revisions) {
+  for (const ref of targetRevisions) {
     if (!git(repoRoot, "ls-tree", "--name-only", ref, "--", FORK_HOOK_DELTAS_REL)) continue;
     const prior = parseForkHookDeltas(git(repoRoot, "show", `${ref}:${FORK_HOOK_DELTAS_REL}`));
+    if (!current) {
+      if ((fileSizeHash && prior.upstreamBaselines.fileSize === fileSizeHash)
+        || (fnHash && prior.upstreamBaselines.functionBudgets === fnHash)) {
+        errors.push(`${FORK_HOOK_DELTAS_REL} removed under unchanged upstream baseline since ${ref.slice(0, 12)}`);
+      }
+      continue;
+    }
     if (prior.upstreamBaselines.fileSize === current.upstreamBaselines.fileSize) {
       for (const [path, delta] of Object.entries(current.fileSize)) {
         const old = prior.fileSize[path];
@@ -208,8 +238,13 @@ export function checkForkHookDeltasHistory(repoRoot: string, revisions: Iterable
     }
     if (prior.upstreamBaselines.functionBudgets === current.upstreamBaselines.functionBudgets) {
       for (const [id, entry] of Object.entries(current.functionBudgets)) {
-        if (compareFunctionDeltaRegression(id, prior.functionBudgets[id], entry)) {
+        if (compareFunctionDeltaRegression(prior.functionBudgets[id], entry)) {
           errors.push(`${id} fork functionBudget delta added or raised since ${ref.slice(0, 12)}`);
+        }
+      }
+      for (const [id, prev] of Object.entries(prior.functionBudgets)) {
+        if (!Object.hasOwn(current.functionBudgets, id) && isTighteningFunctionDelta(prev)) {
+          errors.push(`${id} fork functionBudget tightening delta removed since ${ref.slice(0, 12)}`);
         }
       }
     }

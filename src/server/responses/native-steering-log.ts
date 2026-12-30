@@ -1,5 +1,5 @@
 import { inspectResponseLogSsePayload, usageFromResponsesPayload, type RequestLogContext } from "../request-log";
-import { createRawTerminalRollbackTracker } from "../../fork/codex-passthrough-response";
+import { createRawTerminalRollbackTracker } from "../../fork/raw-terminal-rollback";
 import type { OcxUsage } from "../../types";
 import { MAX_NATIVE_STEERING_RESPONSES } from "./native-steering";
 import { rememberConfigurationUpdateEffortForLog } from "./configuration-update-effort";
