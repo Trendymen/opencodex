@@ -5,9 +5,9 @@ import type { OcxConfig } from "../../types";
 import { boundedBodyDecodeFailure, readBoundedResponseBody } from "../../lib/bounded-body";
 import { isTransientUpstreamStatus, retryBackoffDelayMs, sleepWithAbort } from "../../lib/upstream-retry";
 import { hasBlockingRelayRecoveryHeader, isApiAuthRequired, isProxyAdmissionSecret } from "../auth-cors";
+import { hasStrictBackendEncryptedAgentTask } from "../../fork/encrypted-agent-task";
 import {
   backendTaskCiphertextRuns,
-  hasStrictBackendEncryptedAgentTask,
   isBackendTaskCiphertext,
   MAX_AGENT_TASK_CIPHERTEXT_BYTES,
   MAX_AGENT_TASK_ENCRYPTED_PARTS,

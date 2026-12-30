@@ -44,7 +44,7 @@ const REWRITTEN_INSTRUCTIONS = "# Response annotations:\n"
   + "backticks: the client renders a chip only when the directive is not inside a code span, and a "
   + "backticked directive reaches the reader as literal code. Do not use unstructured annotation labels.";
 
-export interface AnnotationInstructionRewrite {
+interface AnnotationInstructionRewrite {
   /** Messages whose instruction block was replaced. */
   rewritten: number;
   /** Messages carrying the heading in a wording this module does not know. */

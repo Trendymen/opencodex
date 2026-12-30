@@ -4,6 +4,9 @@ import type { ResponsesTerminalStatus } from "../bridge";
 import type { CodexPassthroughPermissions } from "./codex-passthrough-contract";
 import { TRANSLATOR_MAX_SSE_EVENT_BYTES } from "../lib/translator-budget";
 import { responsesCompletionError } from "../lib/errors";
+import type { RequestLogContext } from "../server/request-log";
+import { upstreamErrorIsLocal } from "../server/request-log-failure-detail";
+import { snapshotTerminalClassifierState } from "../server/request-log-terminal-status";
 
 export function codexRawJsonTerminal(response: Record<string, unknown>, permissions?: CodexPassthroughPermissions):
   { payload: Record<string, unknown>; status: ResponsesTerminalStatus } | undefined {
@@ -44,22 +47,6 @@ export function codexDoneTerminalLogEvent(
   return { ...event, type: `response.${type}` };
 }
 
-/** Replay retained SSE in small views so the rewrite decoder never receives one 32 MiB chunk. */
-export function replayBufferedSse(bytes: Uint8Array): ReadableStream<Uint8Array> {
-  let offset = 0;
-  return new ReadableStream({
-    pull(controller) {
-      if (offset >= bytes.byteLength) {
-        controller.close();
-        return;
-      }
-      const end = Math.min(bytes.byteLength, offset + 64 * 1024);
-      controller.enqueue(bytes.subarray(offset, end));
-      offset = end;
-    },
-  });
-}
-
 export function relayUnmodifiedCodexSse(body: ReadableStream<Uint8Array>, upstream: AbortController,
   inspector: SseInspector, onClientGone?: (reason?: unknown) => void): ReadableStream<Uint8Array> {
   const reader = body.getReader(); let closed = false;
@@ -88,7 +75,7 @@ export function relayUnmodifiedCodexSse(body: ReadableStream<Uint8Array>, upstre
 }
 
 // 在客户端流改写阶段旁路采集已修复的响应续接快照。
-export function createPassthroughClientCacheBlockRewrite(inspector: SseInspector): SseBlockRewrite {
+function createPassthroughClientCacheBlockRewrite(inspector: SseInspector): SseBlockRewrite {
   const encoder = new TextEncoder();
   return Object.assign((block: string): readonly string[] => {
     inspector.feed(encoder.encode(`${block}\n\n`));
@@ -107,7 +94,7 @@ export function syncPassthroughUpstreamHttpStatus(
   } else delete logCtx.upstreamHttpStatus;
 }
 
-export function shouldApplyPassthroughClientCacheRewrite(input: {
+function shouldApplyPassthroughClientCacheRewrite(input: {
   canonicalBufferedJson: boolean;
   grokUpstreamEchoEnabled: boolean;
   hasKimiHandlers: boolean;
@@ -132,4 +119,41 @@ export function buildPassthroughClientCacheBlockRewrite(
   return shouldApplyPassthroughClientCacheRewrite(input)
     ? createPassthroughClientCacheBlockRewrite(createInspector())
     : undefined;
+}
+
+const RAW_TERMINAL_LOG_FIELDS = [
+  "observedTerminalStatus", "terminalHttpStatus", "terminalErrorCode", "terminalIncompleteReason",
+  "committedIncompleteReason", "terminalResetAt", "upstreamError", "upstreamErrorCode", "upstreamErrorType", "failureDetail",
+] as const;
+
+export function createRawTerminalRollbackTracker(logCtx: RequestLogContext): {
+  onBeforeLog(rawTransition?: "terminal" | "successor"): () => void;
+} {
+  const context = logCtx as unknown as Record<string, unknown>;
+  let resetRawTerminal: (() => void) | undefined;
+  return {
+    onBeforeLog(rawTransition?: "terminal" | "successor"): () => void {
+      if (rawTransition === "successor") {
+        if (!upstreamErrorIsLocal(logCtx) && logCtx.terminalSource !== "synthetic" && logCtx.localTerminalReason === undefined) {
+          resetRawTerminal?.();
+        }
+        resetRawTerminal = undefined;
+      }
+      if (rawTransition !== "terminal") return () => {};
+      const before = RAW_TERMINAL_LOG_FIELDS.map(field => context[field]);
+      const classifier = snapshotTerminalClassifierState(logCtx);
+      return () => {
+        const after = RAW_TERMINAL_LOG_FIELDS.map(field => context[field]);
+        const resetClassifier = classifier();
+        resetRawTerminal = () => {
+          RAW_TERMINAL_LOG_FIELDS.forEach((field, index) => {
+            if (Object.is(before[index], after[index]) || !Object.is(context[field], after[index])) return;
+            if (before[index] === undefined) delete context[field];
+            else context[field] = before[index];
+          });
+          resetClassifier();
+        };
+      };
+    },
+  };
 }

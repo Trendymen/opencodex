@@ -1,6 +1,5 @@
 import { inspectResponseLogSsePayload, usageFromResponsesPayload, type RequestLogContext } from "../request-log";
-import { upstreamErrorIsLocal } from "../request-log-failure-detail";
-import { snapshotTerminalClassifierState } from "../request-log-terminal-status";
+import { createRawTerminalRollbackTracker } from "../../fork/codex-passthrough-response";
 import type { OcxUsage } from "../../types";
 import { MAX_NATIVE_STEERING_RESPONSES } from "./native-steering";
 import { rememberConfigurationUpdateEffortForLog } from "./configuration-update-effort";
@@ -12,24 +11,12 @@ export function createNativeSteeringLogObserver(
 ): (payload: string, rawTransition?: "terminal" | "successor") => void {
   let outputSeen = false;
   const usages = new Map<string, OcxUsage>();
-  const terminalFields = [
-    "observedTerminalStatus", "terminalHttpStatus", "terminalErrorCode", "terminalIncompleteReason",
-    "committedIncompleteReason", "terminalResetAt", "upstreamError", "upstreamErrorCode", "upstreamErrorType", "failureDetail",
-  ] as const;
-  const context = logCtx as unknown as Record<string, unknown>;
-  let resetRawTerminal: (() => void) | undefined;
+  const rawTerminal = createRawTerminalRollbackTracker(logCtx);
   return (payload, rawTransition) => {
     let event: { type?: string; delta?: unknown; response?: { id?: string; status?: string; usage?: unknown; incomplete_details?: { reason?: string } } };
     try { event = JSON.parse(payload); } catch { return; }
     if (event.type?.startsWith("response.steer.") || event.type?.startsWith("response.inject.")) return;
-    if (rawTransition === "successor") {
-      if (!upstreamErrorIsLocal(logCtx) && logCtx.terminalSource !== "synthetic" && logCtx.localTerminalReason === undefined) {
-        resetRawTerminal?.();
-      }
-      resetRawTerminal = undefined;
-    }
-    const before = rawTransition === "terminal" ? terminalFields.map(field => context[field]) : undefined;
-    const classifier = rawTransition === "terminal" ? snapshotTerminalClassifierState(logCtx) : undefined;
+    const afterLog = rawTerminal.onBeforeLog(rawTransition);
     if (!outputSeen && event.type?.endsWith(".delta") && typeof event.delta === "string" && event.delta.length) {
       outputSeen = true; onFirstOutput?.();
     }
@@ -38,18 +25,7 @@ export function createNativeSteeringLogObserver(
     if (!(event.type === "response.incomplete" && event.response?.incomplete_details?.reason === "steered")) {
       inspectResponseLogSsePayload(logCtx, payload);
     }
-    if (before && classifier) {
-      const after = terminalFields.map(field => context[field]);
-      const resetClassifier = classifier();
-      resetRawTerminal = () => {
-        terminalFields.forEach((field, index) => {
-          if (Object.is(before[index], after[index]) || !Object.is(context[field], after[index])) return;
-          if (before[index] === undefined) delete context[field];
-          else context[field] = before[index];
-        });
-        resetClassifier();
-      };
-    }
+    afterLog();
     const terminal = ["response.completed", "response.done", "response.failed", "response.incomplete"].includes(event.type ?? "");
     if (terminal && typeof event.response?.id === "string") {
       const rememberable = (event.type === "response.completed" || event.type === "response.incomplete")

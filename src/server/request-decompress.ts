@@ -413,7 +413,7 @@ export type DecodedJsonCapture = {
   serializedBytes: number;
   takeTextLease(): () => void;
 };
-export type JsonReadOptions = {
+type JsonReadOptions = {
   emptyBodyFallback?: unknown;
   signal?: AbortSignal;
   onDecodedJson?: (capture: DecodedJsonCapture) => void;

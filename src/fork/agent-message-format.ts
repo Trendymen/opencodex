@@ -5,9 +5,9 @@ import {
 } from "../providers/openai-tiers-destination";
 import type { OcxProviderConfig } from "../types";
 
-export type AgentMessageConversionPhase = "early" | "late";
+type AgentMessageConversionPhase = "early" | "late";
 
-export type AgentMessageConversionOptions = Readonly<{
+type AgentMessageConversionOptions = Readonly<{
   allowStringContent: boolean;
 }>;
 

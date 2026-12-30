@@ -28,7 +28,8 @@ import { codexRouteCredentialDomainHeaders, codexRouteCredentialOwnership } from
 import { unreadableEncryptedAgentTaskResponse } from "./core-errors";
 import { canPassThroughEncryptedV2AgentTask } from "./core-normalize";
 import type { HandleResponsesOptions } from "./core-options";
-import { sanitizeEncryptedContentInPlace, strictBackendEncryptedAgentTaskContentPart, stripAgentMessageCiphertextInPlace, stripToolCallCiphertextArgumentsInPlace } from "./encrypted-payload";
+import { strictBackendEncryptedAgentTaskContentPart, stripToolCallCiphertextArgumentsInPlace } from "../../fork/encrypted-agent-task";
+import { sanitizeEncryptedContentInPlace, stripAgentMessageCiphertextInPlace } from "./encrypted-payload";
 import { codexAccountSoftPrecheckOptions } from "../../fork/codex-passthrough-local-errors";
 import { recordCodexContinuationRefusal, rewriteCodexAnnotationInstructions, sanitizeCanonicalCodexInput } from "../../fork/codex-passthrough-request";
 import { routedCodexPassthroughPermissions } from "../../fork/codex-passthrough-routing";

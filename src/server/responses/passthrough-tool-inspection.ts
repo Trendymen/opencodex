@@ -46,7 +46,7 @@ import type { ResponsesTransport } from "./request-transport";
 import type { ResponsesEffects } from "./response-effects";
 import { normalizeCodexResponseSnapshotJson } from "../../fork/codex-passthrough-snapshot";
 import { resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
-import { createInboundResponsesDebugObserver } from "../../fork/inbound-response-debug";
+import { createInboundResponsesDebugObserver } from "../../fork/inbound-response-debug-observer";
 import { bindKimiLocalReplayRequest } from "../../fork/kimi-passthrough-response";
 import { createKimiPlaintextAgentGuard } from "../../fork/kimi-plaintext-agent-guard";
 

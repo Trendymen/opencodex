@@ -33,7 +33,7 @@ export function forkBaseVersion(value) {
 }
 
 /** Exact equality, plus a stable release matching the current fork's upstream base. */
-export function isSameUpstreamVersion(latest, current) {
+function isSameUpstreamVersion(latest, current) {
   if (typeof latest !== "string" || typeof current !== "string") return false;
   const normalizedLatest = latest.trim();
   const normalizedCurrent = current.trim();
@@ -70,26 +70,4 @@ export function forkUpdateDecision(latest, current, channel = "latest") {
   if (latestFork[3] < currentFork[3]) return "older";
   if (latestFork[3] === currentFork[3]) return "same";
   return "proceed";
-}
-
-/** Validate the immutable, monotonic tag line for a recognized fork version. */
-export function forkVersionTagError(version, tags, tagIsAncestorOfHead = () => false) {
-  const base = forkBaseVersion(version);
-  if (!base) return undefined;
-  const baseTag = `v${base}`;
-  if (!tags.includes(baseTag)) return `fork version ${version} has no official ${baseTag} base tag`;
-
-  const revision = Number(FORK_VERSION_RE.exec(version.trim())[4]);
-  const highestRevision = Math.max(0, ...tags
-    .filter(tag => tag.startsWith("v") && forkBaseVersion(tag.slice(1)) === base)
-    .map(tag => Number(FORK_VERSION_RE.exec(tag.slice(1))[4]))
-    .filter(Number.isSafeInteger));
-  if (highestRevision > revision) {
-    return `fork revision ben.${revision} is behind existing ben.${highestRevision}`;
-  }
-
-  const currentTag = `v${version}`;
-  return tags.includes(currentTag) && !tagIsAncestorOfHead(currentTag)
-    ? `fork version ${version} tag is not on HEAD history`
-    : null;
 }

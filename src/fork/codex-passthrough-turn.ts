@@ -3,7 +3,7 @@ import type { InboundWire } from "../providers/registry/types";
 import { getProviderRegistryEntry } from "../providers/registry";
 import { CODEX_FORWARD_BASE_URL, isCanonicalOpenAiForwardProvider, normalizedOpenAiBaseUrl } from "../providers/openai-tiers-destination";
 import { readCodexPassthroughConfig, resolveCodexPassthroughPermissions, CODEX_PASSTHROUGH_DEFAULTS, type CodexPassthroughPermissions } from "./codex-passthrough-contract";
-import { retainCodexRequestSource, materializeCodexRequestSource, bindCodexRequestSourceItems, type CodexRequestSource } from "./codex-passthrough-source";
+import { retainCodexRequestSource, bindCodexRequestSourceItems, type CodexRequestSource } from "./codex-passthrough-source";
 import type { DecodedJsonCapture } from "../server/request-decompress";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import { carryCodexOverloadSource } from "./codex-overload-provenance";
@@ -26,7 +26,7 @@ function possibleProvider(name: string, provider: OcxProviderConfig): boolean {
     || !!entry && possibleDestination(entry.authKind, entry.baseUrl);
 }
 
-export function shouldRetainCodexRequestSource(providers: Readonly<Record<string, OcxProviderConfig>>, inboundWire: InboundWire): boolean {
+function shouldRetainCodexRequestSource(providers: Readonly<Record<string, OcxProviderConfig>>, inboundWire: InboundWire): boolean {
   if (inboundWire !== "responses") return false;
   const entries = Object.entries(providers);
   return entries.length === 0 || entries.some(([name, provider]) => possibleProvider(name, provider));
@@ -73,12 +73,6 @@ export function retainCodexPassthroughTurnSource(turn: CodexPassthroughTurn | un
   const source = retainCodexRequestSource(capture, budget);
   if (state.released) source.release();
   else state.source = source;
-}
-
-export function materializeCodexPassthroughTurnSource(turn: CodexPassthroughTurn | undefined, budget: TranslatorBudget): { body: unknown; release(): void } {
-  const state = turn && turns.get(turn);
-  if (!state?.source || state.released) throw new Error("Codex request source is unavailable");
-  return materializeCodexRequestSource(state.source, budget);
 }
 
 export function codexPassthroughRequestSource(turn: CodexPassthroughTurn | undefined): CodexRequestSource | undefined {

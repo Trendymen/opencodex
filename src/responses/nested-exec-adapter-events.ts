@@ -7,7 +7,7 @@ import {
   type NestedExecRepairPlan,
 } from "./nested-exec-call-repair";
 
-export const NESTED_EXEC_MAX_ADAPTER_EVENT_BARRIER_BYTES = 256 * 1024;
+const NESTED_EXEC_MAX_ADAPTER_EVENT_BARRIER_BYTES = 256 * 1024;
 
 type RetainedEvent = Readonly<{ event: AdapterEvent; bytes: number }>;
 

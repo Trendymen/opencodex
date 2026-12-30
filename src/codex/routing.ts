@@ -453,6 +453,15 @@ export function resolveCodexAccountForThread(
   return resolution.status === "selected" ? resolution.accountId : null;
 }
 
+function hasActiveCodexQuotaRefusal(
+  accountId: string,
+  quotaScope: CodexQuotaScope | undefined,
+  selectionOptions?: CodexAccountSelectionOptions,
+): boolean {
+  return selectionOptions?.skipOrdinaryCachedQuotaPrecheck !== true
+    && hasUnrecoveredCodexQuotaRefusal(accountId, quotaScope);
+}
+
 function previewReusableAffinityAccount(
   entry: ThreadAffinityEntry | undefined,
   config: OcxConfig,
@@ -470,7 +479,7 @@ function previewReusableAffinityAccount(
   if (
     !isThreadAffinityGenerationLive(entry)
     || !isCodexAccountSelectable(config, entry.accountId, now, quotaScope, selectionOptions)
-    || selectionOptions?.skipOrdinaryCachedQuotaPrecheck !== true && hasUnrecoveredCodexQuotaRefusal(entry.accountId, quotaScope)
+    || hasActiveCodexQuotaRefusal(entry.accountId, quotaScope, selectionOptions)
     || shouldFailover(config, entry.accountId, now)
   ) {
     // Preview must reach the same answer as resolve, including the transient detour, or the
@@ -488,12 +497,12 @@ function previewReusableAffinityAccount(
     // Resolve drops an expired model detour and checks ordinary affinity next.
     if (lane === "ordinary" && selectionOptions?.retainAccountForUploadedFiles === true
       && isTransientHoldExpired(entry, now) && isThreadAffinityGenerationLive(entry)
-      && (selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true || !hasUnrecoveredCodexQuotaRefusal(entry.accountId, quotaScope))) {
+      && !hasActiveCodexQuotaRefusal(entry.accountId, quotaScope, selectionOptions)) {
       const held = healthyTransientDetourAccount(config, entry, now, quotaScope, selectionOptions);
       if (held !== null) return pickIncludedUsageReplacement(config, held, now, quotaScope, selectionOptions) ?? held;
     }
     if (lane === "ordinary" && config.codexPool?.creditsLast && isTransientHoldExpired(entry, now)
-      && isThreadAffinityGenerationLive(entry) && (selectionOptions?.skipOrdinaryCachedQuotaPrecheck === true || !hasUnrecoveredCodexQuotaRefusal(entry.accountId, quotaScope))) {
+      && isThreadAffinityGenerationLive(entry) && !hasActiveCodexQuotaRefusal(entry.accountId, quotaScope, selectionOptions)) {
       const held = healthyTransientDetourAccount(config, entry, now, quotaScope, selectionOptions);
       if (held !== null) return pickIncludedUsageReplacement(config, held, now, quotaScope, selectionOptions);
     }

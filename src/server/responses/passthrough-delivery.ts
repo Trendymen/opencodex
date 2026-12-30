@@ -1,5 +1,4 @@
 import { formatErrorResponse, type ResponsesTerminalStatus } from "../../bridge";
-import { releaseCodexAuthContextProbeLease } from "../../codex/auth-context";
 import { isWin32EagerRewrite, selectEagerPath } from "../../lib/bun-stream-caps";
 import { carryProxyError } from "../../lib/client-error-body";
 import { clientFacingModelText } from "../../lib/error-destination";
@@ -7,20 +6,11 @@ import { hasResponseMediaType } from "../../lib/http-response-semantics";
 import { markPacedStream } from "../../lib/paced-stream";
 import type { AuxiliaryModelSend } from "../../lib/request-execution-budget";
 import { guardResponseBodyInactivity, isResponseBodyInactivityGuarded } from "../../lib/response-body-inactivity";
-import { applyTerminalRefusalClientHeaders, hasExplicitClientReplayVeto, isNonReplayableResponse, isReplayRefusalResponse, markResponseNonReplayable, requireClientReplayVeto } from "../../lib/upstream-retry";
+import { applyTerminalRefusalClientHeaders, hasExplicitClientReplayVeto, isNonReplayableResponse, isReplayRefusalResponse, requireClientReplayVeto } from "../../lib/upstream-retry";
 import { rendersArkQuotaAsClientError } from "../../fork/ark-quota-display";
 import { markCodexOverloadSource, resolvePassthroughCodexOverloadSource } from "../../fork/codex-overload-provenance";
-import { codexLocalFailure } from "../../fork/codex-passthrough-local-errors";
-import { relayUnmodifiedCodexSse, syncPassthroughUpstreamHttpStatus } from "../../fork/codex-passthrough-response";
-import { createCodexPassthroughPrivateDelivery } from "../../fork/codex-passthrough-secrets";
-import { resolveCodexPassthroughAttempt } from "../../fork/codex-passthrough-turn";
-import { createPassthroughResponsesDebugHelper } from "../../fork/inbound-response-debug";
-import { createKimiDeliveryHandlers } from "../../fork/kimi-passthrough-response";
-import { createPassthroughReasoningSummary } from "../../fork/passthrough-reasoning-summary";
-import { routeUsesResponsesMessagePhaseInference } from "../../fork/responses-message-phase";
+import { buildForkTeeClientBody, prepareForkPassthroughDelivery, readForkPassthroughUpstreamError } from "../../fork/passthrough-delivery-setup";
 import { stampMetaMusePlanRefusal } from "../../providers/meta-muse-plan-refusal";
-import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
-import { isXaiGrokOAuth } from "../../providers/xai-privacy-mode";
 import { isXaiGrokCliResponsesDestination, isXaiResponsesDestination } from "../../providers/xai-transport";
 import { explicitStallTimeoutMs, resolveStallTimeoutMs } from "../../stall-timeout";
 import { isUsageDebugEnabled } from "../../usage/debug";
@@ -30,7 +20,7 @@ import { createGrokUpstreamEnvelopeEchoBlockRewrite, responsesRequestMayReplayTo
 import { sliceChunks, teeWithBoundedInspection } from "../inspection-tee";
 import { registerTurn, trackStreamLifetime, unregisterTurn } from "../lifecycle";
 import { LINK_PACED_SLICE_BYTES, linkTurnPacesReads } from "../link-turn";
-import { consumeForInspection, consumeForResponseLogMetadata, createSseInspector, markEagerRelaySseResponse, markNativePassthroughSseResponse, relaySseWithFailedTail, relayWithAbort, sanitizePassthroughHeaders } from "../relay";
+import { consumeForInspection, consumeForResponseLogMetadata, createSseInspector, markEagerRelaySseResponse, markNativePassthroughSseResponse, relayWithAbort, sanitizePassthroughHeaders } from "../relay";
 import { relaySseEagerBounded } from "../relay-eager";
 import { noteUpstreamRequestId } from "../request-log";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
@@ -41,8 +31,6 @@ import { BUFFERED_RESPONSES_TOTAL_TIMEOUT_MS, bufferedResponsesReadOptions, coll
 import { guardBufferedComboRequiredTool } from "./combo-required-tool-contract";
 import { jsonContextOverflowResponse, streamingContextOverflowResponse } from "./context-overflow";
 import { liveMainQuotaDispatch } from "./core-codex-account";
-import { consumeComboFailure } from "./core-combo-failure";
-import { readDisplaySafeErrorText } from "./core-errors";
 import { linkAbortSignal } from "./core-lifetime";
 import type { ResponsesAdmissionState, ResponsesRequestContext } from "./core-options";
 import { ESTIMATED_USAGE_HEADER, estimatesMissingUsage } from "./estimated-usage";
@@ -63,7 +51,7 @@ import { discardResponseBody } from "./recovery-attempt-primitives";
 import type { ResponsesSidecarAuth } from "./request-sidecar-auth";
 import type { ResponsesTransport } from "./request-transport";
 import { attachResponseToolOwnership } from "./response-tool-ownership";
-import { isCodexWsPreludeProjection, isCodexWsUpstreamResponse } from "./ws-upstream";
+import { isCodexWsUpstreamResponse } from "./ws-upstream";
 
 let relayPlatformForTests: NodeJS.Platform | undefined;
 
@@ -386,21 +374,10 @@ function deliverTeePassthroughSse(args: PassthroughSseRelayArgs): Response {
   const rewrittenBody = clientBlockRewrite !== undefined
     ? relaySseWithBlockRewrite(nativeBody, clientBlockRewrite, translatorBudget)
     : nativeBody;
-  const clientBody = deps.debugHelper.observeDownstreamSse(deps.codexPermissions?.synthesizeTerminalFailure === false
-    ? relayUnmodifiedCodexSse(rewrittenBody, upstream, createSseInspector({ allowResponseDone: true }), reason => {
-      responseEffects.responseCompletionCancelled = true;
-      clientGone.abort(reason);
-    })
-    : relaySseWithFailedTail(
-      rewrittenBody,
-      upstream,
-      reason => { responseEffects.responseCompletionCancelled = true; clientGone.abort(reason); },
-      {
-        upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential: synthesizedCopyMask,
-        redactForwardedEvidence: forwardedEvidenceRedaction,
-        onSyntheticTail: (payload, verdict) => noteRelaySyntheticTail(logCtx, payload, verdict),
-      },
-    ));
+  const clientBody = buildForkTeeClientBody({
+    rewrittenBody, upstream, clientGone, responseEffects, logCtx, codexSafetyBufferingOptions,
+    synthesizedCopyMask, forwardedEvidenceRedaction, codexPermissions: deps.codexPermissions, debugHelper: deps.debugHelper,
+  });
   const result = markNativePassthroughSseResponse(new Response(clientBody, { status: upstreamResponse.status, headers }));
   if (overloadSource) markCodexOverloadSource(result, overloadSource);
   return result;
@@ -418,15 +395,8 @@ export async function deliverPassthroughResponse(
 ): Promise<Response> {
   const { request, ...nativeExchange } = exchange;
   const { logCtx, config, options, req } = requestContext;
-  const { parsed, route, clientRequestedStream, translatorBudget, inboundWire } = requestState;
+  const { parsed, route, clientRequestedStream, translatorBudget } = requestState;
   const { upstream, codexSafetyBufferingOptions, providerExecutedCallTypes } = nativeExchange;
-  const kimiDelivery = createKimiDeliveryHandlers({
-    provider: route.provider, modelId: route.modelId, plaintextDecision: parsed._plaintextV2Decision,
-    schemas: nativeExchange.functionRepairSchemas,
-    aliases: () => [responseEffects.routedNamespaceToolAliases, nativeExchange.authorizedBareNamespaceToolAliases],
-    budget: translatorBudget, logCtx,
-  });
-  const reasoningSummary = createPassthroughReasoningSummary(parsed._rawBody, route.provider, route.modelId, inboundWire, translatorBudget);
   const arrivalMainDispatch = liveMainQuotaDispatch(admissionState.authCtx, route.provider, nativeExchange.upstreamResponse);
   const estimateUsage = estimatesMissingUsage(route.provider, options);
   let usageInputEstimate: number | undefined;
@@ -439,26 +409,11 @@ export async function deliverPassthroughResponse(
     const verdict = await guardBufferedComboRequiredTool(candidate, parsed._rawBody, route.provider.adapter);
     return verdict.ok ? undefined : verdict;
   };
-  syncPassthroughUpstreamHttpStatus(logCtx, upstreamResponse.status, !isReplayRefusalResponse(upstreamResponse)
-    && !codexLocalFailure(upstreamResponse) && !isCodexWsPreludeProjection(upstreamResponse) && !isCodexWsUpstreamResponse(upstreamResponse));
-  const codexPermissions = resolveCodexPassthroughAttempt(options.codexPassthroughTurn, { providerName: route.providerName, provider: route.provider, inboundWire });
-  const privateDelivery = createCodexPassthroughPrivateDelivery({
-    enabled: codexPermissions !== undefined, outboundHeaders: request?.headers, callerHeaders: req.headers,
-    authCtx: admissionState.authCtx, substituteMainCredential: requestState.substituteMainCredential,
-    configuredHeaders: route.provider.headers, translatorBudget,
-    privateErrorBodyReadDeadline: codexPermissions?.privateErrorBodyReadDeadline,
-    privateSseReadDeadline: codexPermissions?.privateSseReadDeadline,
-    stallTimeoutMs: resolveStallTimeoutMs(config.stallTimeoutSec, { localUpstream: nativeExchange.localUpstream }),
-    upstream, clientSignal: options.abortSignal ?? req.signal, logCtx,
-    onNativePassthroughTerminal: options.onNativePassthroughTerminal,
-    onAbortCleanup: () => { releaseCodexAuthContextProbeLease(admissionState.authCtx); nativeExchange.nestedExecInspection?.dispose(); nativeExchange.nestedExecRepairCoordinator?.dispose(); },
-    markNonReplayable: markResponseNonReplayable,
-  });
-  const canonicalBufferedJson = clientRequestedStream !== true && isCanonicalOpenAiForwardProvider(route.provider)
-    && codexPermissions?.normalizeRequestParameters !== false;
-  const debugHelper = createPassthroughResponsesDebugHelper({
-    inboundObserver: nativeExchange.inboundDebugObserver, requestUrl: request?.url,
-    model: route.modelId, threadIdTag: request?.threadIdTag, httpStatus: upstreamResponse.status,
+  const {
+    kimiDelivery, reasoningSummary, codexPermissions, privateDelivery,
+    canonicalBufferedJson, debugHelper, inferResponsesMessagePhases,
+  } = prepareForkPassthroughDelivery({
+    requestContext, admissionState, requestState, responseEffects, request, nativeExchange, upstreamResponse,
   });
   const originalContentType = upstreamResponse.headers.get("content-type");
   if (isUsageDebugEnabled() && originalContentType) logCtx.usageDebugContentType = originalContentType;
@@ -495,7 +450,6 @@ export async function deliverPassthroughResponse(
   const isEventStream = hasResponseMediaType(headers, "text/event-stream")
     || (responseEffects.plaintextV2AgentMessageToolNames.size === 0 && upstreamResponse.ok && !!upstreamResponse.body && !passthroughCt && (parsed.stream || canonicalBufferedJson));
   exchange.isEventStream = Boolean(isEventStream);
-  const inferResponsesMessagePhases = codexPermissions?.backfillResponseFields !== false && routeUsesResponsesMessagePhaseInference(route.provider, route.modelId);
   const terminalRecorder = await recordPassthroughArrivalQuotaAndOutcome({
     requestContext, admissionState, requestState, nativeExchange, upstreamResponse, isEventStream, arrivalMainDispatch,
   });
@@ -505,25 +459,11 @@ export async function deliverPassthroughResponse(
   if (earlyExit) return earlyExit;
 
   if (!upstreamResponse.ok) {
-    if (codexPermissions?.redactUpstreamErrors === false && !(upstreamResponse.status === 413 && codexPermissions.synthesizeTerminalFailure)) {
-      return await privateDelivery.buildProtectedResponse(upstreamResponse, headers, () => relayWithAbort(upstreamResponse.body, upstream));
-    }
-    const grokOAuth = isXaiGrokOAuth(route.providerName, route.provider);
-    const comboPrivate = privateDelivery.comboArgs(passthroughCt, headers);
-    if (options.comboAttempt) {
-      const comboCause: Pick<typeof logCtx, "causeHint"> = {};
-      const failureResult = await privateDelivery.runProtected(() =>
-        consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, grokOAuth, comboPrivate?.protect, comboPrivate?.headers, comboPrivate?.deadlines));
-      if (!failureResult.ok) return failureResult.failed;
-      const failure = failureResult.value;
-      if (comboCause.causeHint) logCtx.causeHint = comboCause.causeHint;
-      options.onConsumedComboFailure?.(failure);
-      return failure.response;
-    }
-    const errorTextResult = await privateDelivery.runProtected(() =>
-      privateDelivery.readErrorText(upstreamResponse, () => readDisplaySafeErrorText(upstreamResponse, upstream.signal, "")));
-    if (!errorTextResult.ok) return errorTextResult.failed;
-    const errorText = errorTextResult.value;
+    const upstreamError = await readForkPassthroughUpstreamError({
+      upstreamResponse, headers, passthroughCt, requestContext, requestState, upstream, codexPermissions, privateDelivery,
+    });
+    if (upstreamError.kind === "response") return upstreamError.response;
+    const { errorText, grokOAuth } = upstreamError;
     const refusal = projectResponsesUpstreamRefusal(upstreamResponse, errorText, grokOAuth ? logCtx : undefined);
     if (refusal) return refusal;
     if (upstreamResponse.status === 413 && codexPermissions?.synthesizeTerminalFailure !== false) {
