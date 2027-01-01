@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { useT } from "../../i18n/shared";
+import { useT } from "../../i18n/translation-context";
 import type { TKey } from "../../i18n/en";
 import {
   CODEX_PASSTHROUGH_CATALOG, resolveCodexPassthroughPermissions,
