@@ -98,6 +98,34 @@ function readPostedCustomModelToolMode(
   return { value: body.codexToolMode as "code_mode_only" | "shell" };
 }
 
+function applyUpdatedCustomModelScalarFields(body: Record<string, unknown>, cm: OcxCustomModel): string | null {
+  if (Object.hasOwn(body, "modelId")) {
+    if (typeof body.modelId !== "string" || body.modelId.length === 0 || body.modelId !== body.modelId.trim()) {
+      return "modelId must be a non-empty trimmed string";
+    }
+    cm.modelId = body.modelId;
+  }
+  if (Object.hasOwn(body, "displayName")) {
+    if (body.displayName === "") cm.displayName = undefined;
+    else if (typeof body.displayName !== "string" || body.displayName !== body.displayName.trim() || body.displayName.includes("/")) {
+      return "displayName must be a trimmed string without /, or empty to clear";
+    } else cm.displayName = body.displayName;
+  }
+  if (Object.hasOwn(body, "contextWindow")) {
+    if (body.contextWindow === null) cm.contextWindow = undefined;
+    else if (typeof body.contextWindow !== "number" || !Number.isFinite(body.contextWindow) || !Number.isInteger(body.contextWindow) || body.contextWindow <= 0) {
+      return "contextWindow must be a positive integer, or null to clear";
+    } else cm.contextWindow = body.contextWindow;
+  }
+  if (Object.hasOwn(body, "codexToolMode")) {
+    if (body.codexToolMode === null) delete cm.codexToolMode;
+    else if (typeof body.codexToolMode === "string" && CUSTOM_MODEL_TOOL_MODES.has(body.codexToolMode)) {
+      cm.codexToolMode = body.codexToolMode as "code_mode_only" | "shell";
+    } else return "codexToolMode must be code_mode_only, shell, or null";
+  }
+  return null;
+}
+
 async function handleModelRoute0(shared: ModelRouteShared): Promise<Response | null> {
   const ctx = shared.ctx;
   const { req, url, config, deps, convergeCodexCatalog, syncClaudeAgentDefsBestEffort } = ctx;
@@ -188,32 +216,8 @@ if (customPutMatch && req.method === "PUT") {
     const idx = list.findIndex(cm => cm.id === id);
     if (idx === -1) return jsonResponse({ error: "not found" }, 404);
     const cm = { ...list[idx] };
-    if (Object.hasOwn(body, "modelId")) {
-      if (typeof body.modelId !== "string" || body.modelId.length === 0 || body.modelId !== body.modelId.trim()) {
-        return jsonResponse({ error: "modelId must be a non-empty trimmed string" }, 400);
-      }
-      cm.modelId = body.modelId;
-    }
-    if (Object.hasOwn(body, "displayName")) {
-      if (body.displayName === "") {
-        cm.displayName = undefined;
-      } else if (typeof body.displayName !== "string" || body.displayName !== body.displayName.trim()
-        || body.displayName.includes("/")) {
-        return jsonResponse({ error: "displayName must be a trimmed string without /, or empty to clear" }, 400);
-      } else {
-        cm.displayName = body.displayName;
-      }
-    }
-    if (Object.hasOwn(body, "contextWindow")) {
-      if (body.contextWindow === null) {
-        cm.contextWindow = undefined;
-      } else if (typeof body.contextWindow !== "number" || !Number.isFinite(body.contextWindow)
-        || !Number.isInteger(body.contextWindow) || body.contextWindow <= 0) {
-        return jsonResponse({ error: "contextWindow must be a positive integer, or null to clear" }, 400);
-      } else {
-        cm.contextWindow = body.contextWindow;
-      }
-    }
+    const scalarError = applyUpdatedCustomModelScalarFields(body, cm);
+    if (scalarError) return jsonResponse({ error: scalarError }, 400);
     if (body.inputModalities !== undefined) {
       const edited = readInputModalities(body.inputModalities);
       if (edited.error) return jsonResponse({ error: edited.error }, 400);
@@ -235,15 +239,6 @@ if (customPutMatch && req.method === "PUT") {
       const edited = readDefaultReasoningEffort(body.defaultReasoningEffort, cm.reasoningEfforts, true);
       if (edited.error) return jsonResponse({ error: edited.error }, 400);
       cm.defaultReasoningEffort = edited.value;
-    }
-    if (Object.hasOwn(body, "codexToolMode")) {
-      if (body.codexToolMode === null) {
-        delete cm.codexToolMode;
-      } else if (typeof body.codexToolMode === "string" && CUSTOM_MODEL_TOOL_MODES.has(body.codexToolMode)) {
-        cm.codexToolMode = body.codexToolMode as "code_mode_only" | "shell";
-      } else {
-        return jsonResponse({ error: "codexToolMode must be code_mode_only, shell, or null" }, 400);
-      }
     }
     // Mirror of the POST invariant: a default only survives as a member of the final ladder.
     // Without this, a ladder shrink/clear on a row that was created with a default leaves a

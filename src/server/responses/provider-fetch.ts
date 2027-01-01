@@ -32,6 +32,36 @@ export const getProviderFetchPermissions = (
   executor: unknown,
 ): import("../../fork/codex-passthrough-contract").CodexPassthroughPermissions | undefined =>
   typeof executor === "function" ? providerFetchPermissions.get(executor) : undefined;
+
+function invokeBeforeDispatch(
+  beforeDispatch: PhysicalHeaderGuard | undefined,
+  headers: Headers,
+  onFailure?: (error: unknown) => void,
+): void {
+  try { beforeDispatch?.(headers); } catch (error) { onFailure?.(error); throw error; }
+}
+
+function wrapBeforeWsDispatch(
+  account: ProviderFetchOptions["account"],
+  beforeDispatch: PhysicalHeaderGuard | undefined,
+): PhysicalHeaderGuard | undefined {
+  if (!account) return beforeDispatch;
+  return Object.assign((headers: Headers): void => {
+    account();
+    beforeDispatch?.(headers);
+  }, beforeDispatch?.finalCredentials ? { finalCredentials: beforeDispatch.finalCredentials } : {});
+}
+
+function bindProviderFetchPermissions(
+  result: ProviderFetch,
+  permissions: import("../../fork/codex-passthrough-contract").CodexPassthroughPermissions | undefined,
+): ProviderFetch {
+  if (permissions) {
+    providerFetchPermissions.set(result, permissions);
+    if (result.unpacedFetch) providerFetchPermissions.set(result.unpacedFetch, permissions);
+  }
+  return result;
+}
 const WS_FALLBACK_RECEIPT = Symbol.for("opencodex.ws-fallback-receipt");
 
 // Announce once, per provider, that an explicit egress route moved this provider off the WebSocket
@@ -196,7 +226,6 @@ export function providerFetch(
   options: ProviderFetchOptions = {},
 ): ProviderFetch {
   const { providerName, customExecutor, base, transport, egressBinding, egressFor, preconnect, dispatch } = providerTransport(provider, options);
-  const permissions = options.codexPassthroughPermissions;
   // A post-admission observer cannot refuse a send or authorize replay, even on a socket.
   const observe = options.onWireSend && ((event: WireSend) => {
     try { options.onWireSend!(event); } catch { /* best-effort observation */ }
@@ -237,8 +266,7 @@ export function providerFetch(
       const preparing = prepareNanoGptRequestBody(input instanceof Request ? input.url : String(input), init?.body,
         outgoingHeaders, init?.signal ?? (input instanceof Request ? input.signal : undefined));
       const prepared = preparing && await preparing;
-      try { options.beforeDispatch?.(outgoingHeaders); }
-      catch (error) { options.onHttpBeforeDispatchFailure?.(error); throw error; }
+      invokeBeforeDispatch(options.beforeDispatch, outgoingHeaders, options.onHttpBeforeDispatchFailure);
       // No proxy option is attached here: a `dispatchOverride` may rebuild this request against
       // a different destination, so the route is decided at the physical send instead.
       const sharedReceipt = (init as Record<symbol, ((body: BodyInit | null | undefined) => void) | undefined> | undefined)?.[WS_FALLBACK_RECEIPT];
@@ -282,8 +310,7 @@ export function providerFetch(
       && shouldUseCodexWsUpstream(input, init, runtime, upstreamWebsocket)) {
       const keyedPacing = provider.requestPacing?.enabled
         && (provider.requestPacing.keys || provider.requestPacing.keySelection === "round-robin");
-      if (keyedPacing || (permissions?.localErrorPolicies.requestPacingAdmission !== false
-        && options.providerName && requestPacingMaxConcurrentRequests(provider, options.modelId) > 0)) {
+      if (keyedPacing || (options.codexPassthroughPermissions?.localErrorPolicies.requestPacingAdmission !== false && options.providerName && requestPacingMaxConcurrentRequests(provider, options.modelId) > 0)) {
         if (!pacingWebsocketDowngradeWarned.has(providerName)
           && pacingWebsocketDowngradeWarned.size < EGRESS_DOWNGRADE_NOTICE_LIMIT) {
           pacingWebsocketDowngradeWarned.add(providerName);
@@ -326,15 +353,9 @@ export function providerFetch(
         if (!slimmed || slimmed === wsInit) return wsInit;
         return { ...slimmed, ...httpObservation(wsInit, slimmed) };
       };
-      const beforeWsDispatch: PhysicalHeaderGuard | undefined = options.account
-        ? Object.assign((headers: Headers): void => {
-          options.account?.();
-          options.beforeDispatch?.(headers);
-        }, options.beforeDispatch?.finalCredentials ? { finalCredentials: options.beforeDispatch.finalCredentials } : {})
-        : options.beforeDispatch;
       const wsSend = codexWsExecutor((url: Parameters<typeof globalThis.fetch>[0], wsInit?: RequestInit) => codexWsUpstreamFetch(String(url),
         { ...finalWsInit(url, wsInit ?? init), [TURN_STATE_BINDING_INIT]: turnStateBinding(providerName, sendHeaders(wsInit ?? init)) } as RequestInit,
-        fallback, runtime, options.onCodexWsQuota, beforeWsDispatch, options.nativeControl,
+        fallback, runtime, options.onCodexWsQuota, wrapBeforeWsDispatch(options.account, options.beforeDispatch), options.nativeControl,
         async () => { (await waitForPacing(init.signal ?? undefined))?.release(); }, notifyOnce, options.preOutputRefusalHold,
         options.onContinuationDispatch, explicitWsProxy, options.codexWsCaller,
         async (send, estimatedInputTokens) => recoverPhysicalSend ? recoverPhysicalSend(async dispatch => {
@@ -348,7 +369,7 @@ export function providerFetch(
           provider,
           account: options.account,
           turn: cooldownTurn,
-        } : undefined, permissions, options.account),
+        } : undefined, options.codexPassthroughPermissions, options.account),
         { provider, http: markEgressTransparentExecutor(fallback) });
       if (!options.dispatchOverride) return wsSend(input, init);
       const dispatchInit = { ...init, ...httpObservation(init), [PHYSICAL_DISPATCH]: notifyOnce };
@@ -370,7 +391,7 @@ export function providerFetch(
   };
   let pacingSlotAcquired = options.pacingSlotAcquired === true;
   const waitForPacing = async (signal?: AbortSignal): Promise<ProviderRequestSlot | undefined> => {
-    if (permissions?.localErrorPolicies.requestPacingAdmission === false) return undefined;
+    if (options.codexPassthroughPermissions?.localErrorPolicies.requestPacingAdmission === false) return undefined;
     if (pacingSlotAcquired) {
       pacingSlotAcquired = false;
       if (!options.pacingSlot && requestPacingMaxConcurrentRequests(provider, options.modelId) > 0) {
@@ -438,10 +459,5 @@ export function providerFetch(
     registerAdapterSupportExecutor(paceAware as ProviderFetch, getSupport);
     registerAdapterSupportExecutor(paceAware.unpacedFetch, () => getSupport().unpacedFetch ?? getSupport());
   }
-  const result = markPhysicalSendReceiptExecutor(paceAware as ProviderFetch);
-  if (permissions) {
-    providerFetchPermissions.set(result, permissions);
-    if (result.unpacedFetch) providerFetchPermissions.set(result.unpacedFetch, permissions);
-  }
-  return result;
+  return bindProviderFetchPermissions(markPhysicalSendReceiptExecutor(paceAware as ProviderFetch), options.codexPassthroughPermissions);
 }

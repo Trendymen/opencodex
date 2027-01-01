@@ -81,7 +81,7 @@ export type EagerRelayHooks = {
   onClientChunk?: (chunk: Uint8Array) => void;
 };
 
-export type EagerRelayOptions = {
+type EagerRelayOptions = {
   synthesizeTerminalFailure?: boolean;
   /** Caller cancellation, independent of the turn/shutdown controller. */
   clientGoneSignal?: AbortSignal;
