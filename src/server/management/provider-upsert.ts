@@ -239,7 +239,9 @@ function persistProvider(
     enrichProviderFromCatalog(name, replayProv);
     carryProviderSettings(replayProv, rawProvider, live, overwriteSample);
     carryEditorFields(replayProv, submitted, live, live, overwriteSample);
-    carryProviderForkPostFields(replayProv, live, forkPostSample);
+    if (providerOverwriteKeepsDestination(replayProv, live, overwriteSample)) {
+      carryProviderForkPostFields(replayProv, live, forkPostSample);
+    }
     const metadataError = restoreProviderMetadata(name, replayProv, rawProvider, live, overwriteSample);
     if (metadataError) return metadataError;
     // Stage new-registration discovery state in a draft until validation passes.

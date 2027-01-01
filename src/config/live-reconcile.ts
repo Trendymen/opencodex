@@ -541,6 +541,7 @@ function reconcileCustomModels(
   live: ConfigMergeValue,
   persisted: ConfigMergeValue,
 ): ConfigMergeValue | null {
+  if (!Array.isArray(baseline) && !Array.isArray(live) && !Array.isArray(persisted)) return null;
   const baselineRows = indexCustomModels(baseline);
   const liveRows = indexCustomModels(live);
   const persistedRows = indexCustomModels(persisted);
@@ -560,6 +561,7 @@ function reconcileCustomModels(
         );
     if (row !== MISSING_CONFIG_VALUE) merged.push(row as Record<string, unknown>);
   }
+  if (merged.length === 0 && persisted === MISSING_CONFIG_VALUE) return MISSING_CONFIG_VALUE;
   return merged;
 }
 

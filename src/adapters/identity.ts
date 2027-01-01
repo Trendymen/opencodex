@@ -216,6 +216,3 @@ export function stripRoutedIdentity(text: string): string {
 export function identifyRoutedToolPrompt(systemText: string, modelName: string): string {
   return finalizeRoutedToolPrompt(identifyRoutedModel(systemText, modelName));
 }
-
-/** The catalog (static, on-disk) replacement for `base_instructions`. Same neutral wording. */
-export const NEUTRAL_IDENTITY_CATALOG = NEUTRAL_IDENTITY_LINE;
