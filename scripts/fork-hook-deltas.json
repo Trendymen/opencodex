@@ -17,7 +17,7 @@
     "src/codex/routing.ts": 16,
     "src/codex/routing/selection.ts": 17,
     "src/config/diagnostics.ts": 96,
-    "src/config/live-reconcile.ts": 5,
+    "src/config/live-reconcile.ts": 3,
     "src/config/load-degrade.ts": 15,
     "src/config/provider-validation.ts": 1,
     "src/config/schema/config-schema.ts": 14,

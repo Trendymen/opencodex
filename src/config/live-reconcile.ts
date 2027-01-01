@@ -513,9 +513,7 @@ function reconcileDisabledModels(
 }
 
 function indexCustomModels(value: ConfigMergeValue): IndexedCustomModels | null {
-  if (value === MISSING_CONFIG_VALUE || value === undefined) {
-    return { order: [], byId: new Map() };
-  }
+  if (value === MISSING_CONFIG_VALUE || value === undefined) return { order: [], byId: new Map() };
   if (!Array.isArray(value)) return null;
   const order: string[] = [];
   const byId = new Map<string, Record<string, unknown>>();
@@ -561,7 +559,7 @@ function reconcileCustomModels(
         );
     if (row !== MISSING_CONFIG_VALUE) merged.push(row as Record<string, unknown>);
   }
-  if (merged.length === 0 && persisted === MISSING_CONFIG_VALUE) return MISSING_CONFIG_VALUE;
+  if (merged.length === 0 && (persisted === MISSING_CONFIG_VALUE || live === MISSING_CONFIG_VALUE || live === undefined)) return MISSING_CONFIG_VALUE;
   return merged;
 }
 
