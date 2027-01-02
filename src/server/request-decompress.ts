@@ -478,6 +478,7 @@ export async function readBoundedJsonRequestBody(
       return options.emptyBodyFallback;
     }
     const parsed = JSON.parse(text);
+    let capturedText = options?.onDecodedJson ? text : undefined;
     text = undefined;
     // Keep the serialized-size contract: normalization can expand numeric literals. The
     // measurement walks iteratively, so a deeply nested valid body cannot overflow the stack.
@@ -488,7 +489,9 @@ export async function readBoundedJsonRequestBody(
     if (options?.onDecodedJson) {
       const lease = releaseText ?? (() => {});
       let taken = false;
-      options.onDecodedJson({ value: parsed, jsonText: text, textBytes, serializedBytes,
+      const jsonText = capturedText!;
+      capturedText = undefined;
+      options.onDecodedJson({ value: parsed, jsonText, textBytes, serializedBytes,
         takeTextLease() { if (taken) throw new Error("Decoded JSON text lease already transferred"); taken = true; releaseText = undefined; return lease; } });
     }
     return parsed;

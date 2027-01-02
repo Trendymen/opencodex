@@ -87,8 +87,7 @@ export interface WsData {
    * The upgrade came from a loopback peer on a local listener (src/lib/request-peer-scope.ts).
    * Fixed at the handshake; only `true` counts as local, so an absent value is denied.
    */
-  readonly peerLocal?: boolean;
-  readonly unrecognizedApiKeyHeader?: boolean;
+  readonly peerLocal?: boolean; readonly unrecognizedApiKeyHeader?: boolean;
   readonly peerPrimaryLoopback?: boolean;
   /** Discriminator: Responses reframing vs transparent live/realtime sideband relay. */
   kind?: "responses" | "live-sideband" | "remote-workspace-agent";

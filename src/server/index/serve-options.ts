@@ -1164,8 +1164,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           }
           return withCodexResponseHeaders(
             // Buffered native SSE can finalize the request before returning JSON.
-            logged ? response : responseWithDeferredRequestLog(response, requestId, start, logCtx),
-            inboundReq, policy, requestId, true,
+            logged ? response : responseWithDeferredRequestLog(response, requestId, start, logCtx), inboundReq, policy, requestId, true,
           );
         }, { requestId, start, logCtx });
       }
