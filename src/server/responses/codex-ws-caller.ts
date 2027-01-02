@@ -4,6 +4,7 @@ import { connectionReplayScopeForThread, connectionReplayScopeOwnerKey } from ".
 import type { OcxConfig } from "../../types";
 import { resolveContextPrincipal } from "../auth-cors";
 import type { HandleResponsesOptions } from "./core-options";
+import { isLiveReplayPrincipalRevoked } from "../../fork/codex-sidecar-admission";
 import { codexWsAdmittedCaller } from "./provider-fetch";
 import { hasApiKeyHeader } from "./shadow-follow-conversation";
 
@@ -27,7 +28,7 @@ export function resolveCodexWsCaller(
   const admitted = codexWsAdmittedCaller(options.replayPrincipal, () => resolveContextPrincipal(req, config, options.admission));
   if (admitted) return admitted;
   if (options.admission?.kind !== "loopback" || !currentRequestIsLocal()) return undefined;
-  if (options.replayPrincipalRevoked || options.unrecognizedApiKeyHeader || hasApiKeyHeader(req.headers)) return undefined;
+  if (options.replayPrincipalRevoked || isLiveReplayPrincipalRevoked(options.replayPrincipal) || options.unrecognizedApiKeyHeader || hasApiKeyHeader(req.headers)) return undefined;
   if (options.callerDirectAuth) {
     return `loopback-auth:${loopbackCallerDigest(["v1", options.callerDirectAuth.authorization, options.callerDirectAuth.chatgptAccountId ?? ""])}`;
   }

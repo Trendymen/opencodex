@@ -131,6 +131,14 @@ export function beginResponsesHttpSidecarAdmission(
   };
 }
 
+const liveReplayPrincipals = new WeakSet<object>();
+
+export function isLiveReplayPrincipalRevoked(
+  replayPrincipal: Readonly<{ clientPrincipalId: string | undefined }> | undefined,
+): boolean {
+  return Boolean(replayPrincipal && liveReplayPrincipals.has(replayPrincipal) && !replayPrincipal.clientPrincipalId);
+}
+
 /** Bind filtered replay principal and recovery markers onto the promoted `/v1/responses` request. */
 export function completeResponsesHttpSidecarAdmission(
   state: ResponsesHttpSidecarAdmission,
@@ -148,6 +156,7 @@ export function completeResponsesHttpSidecarAdmission(
       return isContextPrincipalCurrent(principal, getLiveConfig()) ? principal : undefined;
     },
   };
+  if (replayPrincipal) liveReplayPrincipals.add(replayPrincipal);
   if (relayUsage) markLoopbackRelayRecoveryRequest(sessionReq);
   if (ingress === "fork-model-api") {
     markForkModelApiRecoveryRequest(sessionReq, resolveForkRecoveryPrincipal(inboundReq, admission, config, getPeerAddress));
@@ -170,6 +179,8 @@ export function resolveWsTurnReplayPrincipal(
       return isContextPrincipalCurrent(principal, getLiveConfig()) ? principal : undefined;
     },
   } : undefined;
-  const replayPrincipalRevoked = Boolean((filteredBearer || retainedPrincipal?.clientPrincipalId) && !replayPrincipal?.clientPrincipalId);
+  const hasAuthenticatedPrincipal = Boolean(filteredBearer || retainedPrincipal?.clientPrincipalId);
+  if (replayPrincipal && hasAuthenticatedPrincipal) liveReplayPrincipals.add(replayPrincipal);
+  const replayPrincipalRevoked = hasAuthenticatedPrincipal && !replayPrincipal?.clientPrincipalId;
   return { replayPrincipal, replayPrincipalRevoked };
 }
