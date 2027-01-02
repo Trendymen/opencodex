@@ -9,6 +9,7 @@ import {
   markLoopbackRelayRecoveryRequest,
   removeLoopbackRelayBearer,
   resolveDataPlaneAdmissionSecret,
+  resolveFilteredLoopbackBearer,
   resolveFilteredReplayPrincipal,
   resolveLoopbackResponsesRelayUsage,
   withLoopbackRelayBearerRemoved,
@@ -152,4 +153,23 @@ export function completeResponsesHttpSidecarAdmission(
     markForkModelApiRecoveryRequest(sessionReq, resolveForkRecoveryPrincipal(inboundReq, admission, config, getPeerAddress));
   }
   return replayPrincipal;
+}
+
+export function resolveWsTurnReplayPrincipal(
+  filteredBearer: string | undefined,
+  retainedPrincipal: Readonly<{ clientPrincipalId: string | undefined }> | undefined,
+  getLiveConfig: () => OcxConfig,
+): {
+  replayPrincipal: Readonly<{ clientPrincipalId: string | undefined }> | undefined;
+  replayPrincipalRevoked: boolean;
+} {
+  const replayPrincipal = filteredBearer || retainedPrincipal ? {
+    get clientPrincipalId() {
+      if (filteredBearer) return resolveFilteredLoopbackBearer(filteredBearer, getLiveConfig());
+      const principal = retainedPrincipal?.clientPrincipalId;
+      return isContextPrincipalCurrent(principal, getLiveConfig()) ? principal : undefined;
+    },
+  } : undefined;
+  const replayPrincipalRevoked = Boolean((filteredBearer || retainedPrincipal?.clientPrincipalId) && !replayPrincipal?.clientPrincipalId);
+  return { replayPrincipal, replayPrincipalRevoked };
 }

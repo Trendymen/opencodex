@@ -88,7 +88,6 @@ import {
   resolveApiAuth,
   resolveResponsesApiAuth,
   isContextPrincipalCurrent,
-  resolveFilteredLoopbackBearer,
   type RequestPolicyView,
   withCors,
   withManagementCors,
@@ -113,6 +112,7 @@ import { detachJson } from "../../lib/detached-json";
 import { noteSettledRequestBytes } from "../memory-watchdog";
 import { handledRequestBytes, requestBodyFactsHolder } from "../request-body-facts";
 import { responseToolOwnership } from "../responses/response-tool-ownership";
+import { resolveWsTurnReplayPrincipal } from "../../fork/codex-sidecar-admission";
 import { runTurnStateCallerScope } from "../turn-state-handles";
 import { runWithRequestPeer } from "../../lib/request-peer-scope";
 import { runWithFeatureSnapshot } from "../../features/kill-switches";
@@ -439,16 +439,9 @@ export function createWebsocketHandler(
             ws.data.nativeControl = nativeControl;
             ws.data.nativeControlTurn = nativeControl && turnAdmissionLease;
             let terminalRecorder: ((status: ResponsesTerminalStatus, httpStatusOverride?: number) => void) | undefined;
-            const retainedPrincipal = ws.data.replayPrincipal;
-            const filteredBearer = ws.data.filteredBearer;
-            const replayPrincipal = filteredBearer || retainedPrincipal ? {
-              get clientPrincipalId() {
-                if (filteredBearer) return resolveFilteredLoopbackBearer(filteredBearer, ctx.config);
-                const principal = retainedPrincipal?.clientPrincipalId;
-                return isContextPrincipalCurrent(principal, ctx.config) ? principal : undefined;
-              },
-            } : undefined;
-            const replayPrincipalRevoked = Boolean((filteredBearer || retainedPrincipal?.clientPrincipalId) && !replayPrincipal?.clientPrincipalId);
+            const { replayPrincipal, replayPrincipalRevoked } = resolveWsTurnReplayPrincipal(
+              ws.data.filteredBearer, ws.data.replayPrincipal, () => ctx.config,
+            );
             // The connection scope is a live-socket capability, not a retained credential:
             // once closed or expired it stops backfilling the replay owner entirely.
             const retainedScope = ws.data.replayScope;

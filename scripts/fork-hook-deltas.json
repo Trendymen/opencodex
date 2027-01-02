@@ -2,7 +2,7 @@
   "version": 1,
   "upstreamBaselines": {
     "fileSize": "13f32d5571928fee10a6febed82792d14d1684300c38d8563025df29e516b806",
-    "functionBudgets": "578e81ba2058768fa69db7f3265443fd26c1bf308312d7b273293e010c62cf10"
+    "functionBudgets": "49f23bc1019f29f9d813bbeb90e23234bcae53d24cad8d918f003228af1b56da"
   },
   "fileSize": {
     "gui/src/components/provider-workspace/ProviderSettings.tsx": 49,
@@ -156,15 +156,15 @@
       "branchesDelta": -1
     },
     "src/server/index/websocket-handler.ts::createWebsocketHandler": {
-      "linesDelta": 13
+      "linesDelta": 6
     },
     "src/server/index/websocket-handler.ts::createWebsocketHandler/message": {
-      "linesDelta": 13,
+      "linesDelta": 6,
       "branchesDelta": 1
     },
     "src/server/index/websocket-handler.ts::createWebsocketHandler/message/runWithRequestPeer[1]/runWithFeatureSnapshot[0]/runTurnStateCallerScope[0]": {
-      "linesDelta": 12,
-      "branchesDelta": 3
+      "linesDelta": 5,
+      "branchesDelta": -2
     },
     "src/server/management/logs-usage-routes.ts::handleLogsUsageRoutes": {
       "linesDelta": 2,
