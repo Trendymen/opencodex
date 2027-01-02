@@ -10,7 +10,7 @@ import { carryCodexOverloadSource } from "./codex-overload-provenance";
 
 declare const turnBrand: unique symbol;
 export type CodexPassthroughTurn = { readonly [turnBrand]: true };
-type TurnState = { overrides: Readonly<Record<string, CodexPassthroughPermissions>>; sourceRequired: boolean; source?: CodexRequestSource; released: boolean };
+type TurnState = { overrides: Readonly<Record<string, CodexPassthroughPermissions>>; sourceRequired: boolean; source?: CodexRequestSource; released: boolean; activeSelections: number; releaseWhenIdle: boolean };
 const turns = new WeakMap<CodexPassthroughTurn, TurnState>();
 const responses = new WeakMap<Response, CodexPassthroughPermissions | null>();
 
@@ -38,7 +38,7 @@ export function captureCodexPassthroughTurn(providers: Readonly<Record<string, O
   const overrides = Object.fromEntries(Object.entries(providers).filter(([name, provider]) => possibleProvider(name, provider))
     .map(([name, provider]) => [name, resolveCodexPassthroughPermissions(readCodexPassthroughConfig(provider?.codexPassthrough).value)]));
   const turn = Object.freeze({}) as CodexPassthroughTurn;
-  turns.set(turn, { overrides: Object.freeze(overrides), sourceRequired, released: false });
+  turns.set(turn, { overrides: Object.freeze(overrides), sourceRequired, released: false, activeSelections: 0, releaseWhenIdle: false });
   return turn;
 }
 
@@ -80,10 +80,35 @@ export function codexPassthroughRequestSource(turn: CodexPassthroughTurn | undef
   return state && !state.released ? state.source : undefined;
 }
 
+export function enterCodexPassthroughSelection(turn: CodexPassthroughTurn | undefined): () => void {
+  const state = turn && turns.get(turn);
+  if (!state || state.released) return () => {};
+  state.activeSelections += 1;
+  let left = false;
+  return () => {
+    if (left) return;
+    left = true;
+    state.activeSelections = Math.max(0, state.activeSelections - 1);
+    if (state.activeSelections === 0 && state.releaseWhenIdle) releaseCodexPassthroughTurnSource(turn);
+  };
+}
+
+export function releaseCodexPassthroughTurnSourceWhenIdle(turn: CodexPassthroughTurn | undefined): boolean {
+  const state = turn && turns.get(turn);
+  if (!state || state.released) return true;
+  if (state.activeSelections > 0) {
+    state.releaseWhenIdle = true;
+    return false;
+  }
+  releaseCodexPassthroughTurnSource(turn);
+  return true;
+}
+
 export function releaseCodexPassthroughTurnSource(turn: CodexPassthroughTurn | undefined): void {
   const state = turn && turns.get(turn);
   if (!state || state.released) return;
   state.released = true;
+  state.releaseWhenIdle = false;
   state.source?.release();
   state.source = undefined;
 }

@@ -2,7 +2,7 @@
   "version": 1,
   "upstreamBaselines": {
     "fileSize": "13f32d5571928fee10a6febed82792d14d1684300c38d8563025df29e516b806",
-    "functionBudgets": "49f23bc1019f29f9d813bbeb90e23234bcae53d24cad8d918f003228af1b56da"
+    "functionBudgets": "cde5e2378368830918f9441c4c86352484a5a14dd89aefed0141315ca88011b3"
   },
   "fileSize": {
     "gui/src/components/provider-workspace/ProviderSettings.tsx": 49,

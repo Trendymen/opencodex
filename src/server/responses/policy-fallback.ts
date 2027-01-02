@@ -23,7 +23,7 @@ import { fallbackTriggerForStatus, guardFallbackHop } from "../../routing/fallba
 import { captureAdmissionPolicy } from "../capture-admission-policy";
 import { captureHostedAdvisorSpendScope } from "./hosted-advisor-spend";
 import { upstreamCodeForComboFailure } from "../../bridge/errors";
-import { captureCodexPassthroughTurn, codexPassthroughSourceRequired, releaseCodexPassthroughTurnSource, carryCodexPassthroughResponse } from "../../fork/codex-passthrough-turn";
+import { captureCodexPassthroughTurn, codexPassthroughSourceRequired, releaseCodexPassthroughTurnSource, releaseCodexPassthroughTurnSourceWhenIdle, carryCodexPassthroughResponse } from "../../fork/codex-passthrough-turn";
 import { codexOverloadSource } from "../../fork/codex-overload-provenance";
 import { relayCodexOverloadRetry } from "../../fork/codex-overload-retry";
 import { isEagerRelaySseResponse, isNativePassthroughSseResponse, markEagerRelaySseResponse, markNativePassthroughSseResponse } from "../relay";
@@ -409,6 +409,7 @@ export async function handleResponsesWithPolicyFallback(
       if (isEagerRelaySseResponse(response)) markEagerRelaySseResponse(clientResponse);
     }
     const final = options.translatorBudget ? clientResponse : finalizeOwnedTranslatorBudget(clientResponse, budget, signal);
+    if (releaseCodexPassthroughTurnSourceWhenIdle(turn)) { release(); return final; }
     return finalizeAccountLease(final, release, release);
   } catch (error) {
     release();

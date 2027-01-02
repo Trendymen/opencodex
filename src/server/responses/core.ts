@@ -5,7 +5,7 @@ import type {
   HandleResponsesOptions,
   ResponsesDispatchers,
 } from "./core-options";
-import { captureCodexPassthroughTurn, codexPassthroughSourceRequired, releaseCodexPassthroughTurnSource } from "../../fork/codex-passthrough-turn";
+import { captureCodexPassthroughTurn, enterCodexPassthroughSelection, releaseCodexPassthroughTurnSource, releaseCodexPassthroughTurnSourceWhenIdle } from "../../fork/codex-passthrough-turn";
 import { createTranslatorBudget } from "../../lib/translator-budget";
 import { captureExplicitOpenAiCallerAuth } from "../../providers/openai-sidecar";
 import { captureCallerDirectAuth } from "../../providers/caller-authorization";
@@ -74,8 +74,9 @@ export async function handleResponses(
     }, (req, config, logCtx, options) => withSendAdmissionScope(
       () => handleResponsesInner(req, config, logCtx, options, requestDispatchers))));
     const finalResponse = ownsBudget ? finalizeOwnedTranslatorBudget(response, translatorBudget, abortSignal) : response;
-    if (!accountLoad.lease && !(ownsTurn && codexPassthroughSourceRequired(codexPassthroughTurn))) { release(); return finalResponse; }
-    return finalizeAccountLease(finalResponse, release, ownsTurn ? () => releaseCodexPassthroughTurnSource(codexPassthroughTurn) : undefined);
+    const sourcePending = ownsTurn && !releaseCodexPassthroughTurnSourceWhenIdle(codexPassthroughTurn);
+    if (!accountLoad.lease && !sourcePending) { release(); return finalResponse; }
+    return finalizeAccountLease(finalResponse, release, sourcePending ? () => releaseCodexPassthroughTurnSource(codexPassthroughTurn) : undefined);
   } catch (error) {
     release();
     if (ownsBudget) translatorBudget.dispose();
@@ -114,9 +115,11 @@ async function runComboLadder(
   // child's stream is bound before this returns and keeps the lease until it ends.
   const ladder = new AbortController();
   registerTurn(ladder, options.turnAdmissionLease);
+  const leaveSelection = enterCodexPassthroughSelection(options.codexPassthroughTurn);
   try {
     return await executeComboResponses(req, rawBody, comboId, config, logCtx, options, requestDispatchers);
   } finally {
+    leaveSelection();
     if (options.turnAdmissionLease && "bindAbortController" in options.turnAdmissionLease) unregisterTurn(ladder);
   }
 }
